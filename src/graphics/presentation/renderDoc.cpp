@@ -1,4 +1,5 @@
 #include "graphics/presentation/renderDoc.h"
+#include "graphics/presentation/window/hostInput.h"
 #include "common/floorStats.h"
 
 #include "common/sampler.h"
@@ -332,6 +333,7 @@ void RenderDocOnGuestFlip(RenderContext& renderer) {
 	}
 	Libs::LibKernel::GuestWait::OnGuestFlip(); // KYTY_GUEST_WAIT_STATS: [guest-wait], [guest-submit]
 	FaultBench::OnGuestFlip(renderer);         // KYTY_FAULT_BENCH: [fault-bench]
+	HostInputOnGuestFlip();                    // KYTY_AUTO_INPUT's clock
 	// KYTY_FPS_LOG=1: guest flips per second, every 5 s, to stderr (for scripted runs).
 	if (static const bool fps_log = std::getenv("KYTY_FPS_LOG") != nullptr; fps_log) {
 		static auto     window_start = std::chrono::steady_clock::now();
