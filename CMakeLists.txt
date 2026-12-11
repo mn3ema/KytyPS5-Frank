@@ -36,6 +36,13 @@ if(CMAKE_SYSTEM_NAME MATCHES ".*Linux")
 	set(LINUX TRUE)
 endif()
 
+# The emulator needs an x86-64 CPU with AVX2 (README). Without a target, GCC and Clang on Linux
+# build for the original x86-64 (SSE2 only), and the SSE4.1 streaming loads in bufferCache.cpp
+# don't compile. x86-64-v3 is the AVX2 level: Intel Haswell and AMD Zen and newer.
+if(LINUX AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+	add_compile_options(-march=x86-64-v3)
+endif()
+
 if (NOT (WIN32 OR LINUX OR APPLE))
     message(FATAL_ERROR "only Windows, Linux, and macOS builds are supported")
 endif()
@@ -972,9 +979,11 @@ if(NOT KYTY_CLANG_CL)
 	endforeach()
 	# Resource tracking gives a shader up by throwing (Fail, caught in TrackResources); utils.cmake
 	# turns exceptions off for clang and GCC, while clang-cl builds have them on (/EHsc). Every
-	# target that compiles the file, the emulator included, needs them on.
+	# target that compiles the file, the emulator included, needs them on. The page manager's
+	# protection helper catches allocation and thread-start failures the same way.
 	set_source_files_properties(
 		"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceTracking.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/pageManager.cpp"
 		PROPERTIES COMPILE_OPTIONS -fexceptions)
 endif()
 
