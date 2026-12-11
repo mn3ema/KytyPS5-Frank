@@ -91,7 +91,22 @@ void SetThreadName(const char* name) {
 	}
 }
 
+namespace {
+std::atomic<uint64_t> g_frames_marked {0};
+} // namespace
+
+uint64_t FramesMarked() {
+	return g_frames_marked.load(std::memory_order_relaxed);
+}
+
+void SendFrameImage(const void* rgba, uint16_t width, uint16_t height, uint8_t frames_ago) {
+	if (Connected()) {
+		tracy::Profiler::SendFrameImage(rgba, width, height, frames_ago, false);
+	}
+}
+
 void MarkFrame() {
+	g_frames_marked.fetch_add(1, std::memory_order_relaxed);
 	if (tracy::ProfilerAvailable()) {
 		FrameMark;
 		if (g_counters) {
