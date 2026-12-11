@@ -104,7 +104,9 @@ public:
 			}
 		}
 #else
-		m_fd = static_cast<int>(syscall(SYS_memfd_create, "KytyDirectMemory", 0));
+		// Sealable, and sealed against shrinking below: the GPU can then use ranges of it without
+		// a copy (/dev/udmabuf, FindBackingFd).
+		m_fd = static_cast<int>(syscall(SYS_memfd_create, "KytyDirectMemory", MFD_ALLOW_SEALING));
 #endif
 		if (m_fd < 0) {
 			LOGF_COLOR(Log::Color::Red, "\t direct-memory backing: shared fd creation failed: %d\n",
@@ -117,6 +119,9 @@ public:
 			m_fd = -1;
 			return;
 		}
+#if !defined(__APPLE__)
+		m_sealed = fcntl(m_fd, F_ADD_SEALS, F_SEAL_SHRINK) == 0;
+#endif
 		auto* backing = mmap(nullptr, m_size, PROT_READ | PROT_WRITE, MAP_SHARED, m_fd, 0);
 		if (backing == MAP_FAILED) {
 			LOGF_COLOR(Log::Color::Red, "\t direct-memory backing: writable alias failed: %d\n",
@@ -234,6 +239,29 @@ public:
 		    vaddr, size, [destination](uint8_t* backing, uint64_t data_offset, size_t bytes) {
 			    std::memcpy(destination + data_offset, backing, bytes);
 		    });
+	}
+
+	// The backing file and the offset in it of [vaddr, vaddr + size) when one mapping holds all of
+	// it (Linux memfd, sealed against shrinking: what /dev/udmabuf takes). False otherwise.
+	bool FindBackingFd(uint64_t vaddr, uint64_t size, int* fd, uint64_t* offset) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
+		if (!m_sealed) {
+			return false;
+		}
+		const auto* bytes = FindBacking(vaddr, size);
+		if (bytes == nullptr) {
+			return false;
+		}
+		*fd     = m_fd;
+		*offset = static_cast<uint64_t>(bytes - m_backing_base);
+		return true;
+#else
+		(void)vaddr;
+		(void)size;
+		(void)fd;
+		(void)offset;
+		return false;
+#endif
 	}
 
 	// The backing bytes of [vaddr, vaddr + size) when one mapping holds all of them, else nullptr.
@@ -847,6 +875,7 @@ private:
 	}
 
 	int m_fd = -1;
+	bool m_sealed = false; // F_SEAL_SHRINK applied (FindBackingFd)
 #endif
 
 	uint8_t*                     m_backing_base = nullptr;
@@ -954,6 +983,9 @@ public:
 		return m_backing->TryReadBacking(vaddr, data, size);
 	}
 
+	bool FindBackingFd(uint64_t vaddr, uint64_t size, int* fd, uint64_t* offset) {
+		return m_backing->FindBackingFd(vaddr, size, fd, offset);
+	}
 	[[nodiscard]] const uint8_t* FindBacking(uint64_t vaddr, uint64_t size) {
 		return m_backing->FindBacking(vaddr, size);
 	}

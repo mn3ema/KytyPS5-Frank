@@ -30,6 +30,16 @@
 #include <unordered_map>
 #include <vector>
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
+#include "kernel/memory.h"
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <linux/udmabuf.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#endif
+
 namespace Libs::Graphics {
 
 namespace {
@@ -774,6 +784,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
 	const auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
 	if (!graphics.external_memory_host_enabled || d.vkGetMemoryHostPointerPropertiesEXT == nullptr ||
 	    host_pointer == nullptr || size == 0) {
+		ImportGuestDmaBuf(graphics, scheduler, cpu_address, flags, size);
 		return;
 	}
 	const auto device = static_cast<VkDevice>(graphics.device);
@@ -782,6 +793,9 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
 	if (d.vkGetMemoryHostPointerPropertiesEXT(device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
 	                                          host_pointer, &host_props) != VK_SUCCESS ||
 	    host_props.memoryTypeBits == 0) {
+		// Linux/RADV: a host pointer into shared memory (the guest's memfd) is refused; the same
+		// pages can still be imported as a dma-buf.
+		ImportGuestDmaBuf(graphics, scheduler, cpu_address, flags, size);
 		return;
 	}
 	VkExternalMemoryBufferCreateInfo external {};
@@ -795,6 +809,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	VkBuffer buffer  = VK_NULL_HANDLE;
 	if (d.vkCreateBuffer(device, &info, nullptr, &buffer) != VK_SUCCESS) {
+		ImportGuestDmaBuf(graphics, scheduler, cpu_address, flags, size);
 		return;
 	}
 	VkMemoryRequirements requirements {};
@@ -810,6 +825,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
 	}
 	if (type == UINT32_MAX || requirements.size > size) {
 		d.vkDestroyBuffer(device, buffer, nullptr);
+		ImportGuestDmaBuf(graphics, scheduler, cpu_address, flags, size);
 		return;
 	}
 	VkImportMemoryHostPointerInfoEXT import {};
@@ -828,6 +844,154 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
 	VkDeviceMemory device_memory = VK_NULL_HANDLE;
 	if (d.vkAllocateMemory(device, &allocate, nullptr, &device_memory) != VK_SUCCESS) {
 		d.vkDestroyBuffer(device, buffer, nullptr);
+		ImportGuestDmaBuf(graphics, scheduler, cpu_address, flags, size);
+		return;
+	}
+	if (d.vkBindBufferMemory(device, buffer, device_memory, 0) != VK_SUCCESS) {
+		d.vkFreeMemory(device, device_memory, nullptr);
+		d.vkDestroyBuffer(device, buffer, nullptr);
+		ImportGuestDmaBuf(graphics, scheduler, cpu_address, flags, size);
+		return;
+	}
+	m_buffer   = vk::Buffer(buffer);
+	m_imported = device_memory;
+	m_coherent = (static_cast<VkMemoryPropertyFlags>(memory.memoryTypes[type].propertyFlags) &
+	              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+	if (flags & vk::BufferUsageFlagBits::eShaderDeviceAddress) {
+		vk::BufferDeviceAddressInfo address_info {};
+		address_info.buffer = m_buffer;
+		m_device_address    = graphics.device.getBufferAddress(address_info);
+		BdaNoteCreated(m_device_address, size, cpu_address, MemoryUsage::DeviceLocal, true,
+		               scheduler.CurrentTick());
+		FaultMapNoteHandle(static_cast<VkBuffer>(m_buffer), nullptr, m_device_address);
+	}
+}
+
+// KYTY_UDMABUF=0: off. The guest memory file's pages of [cpu_address, cpu_address + size) as a
+// dma-buf (/dev/udmabuf), imported as this buffer's memory (VK_EXT_external_memory_dma_buf): the
+// GPU reads and writes the guest's own bytes, as with a host-pointer import. Linux only; needs
+// the range to lie in one mapping of the guest memory file, page-aligned, and /dev/udmabuf
+// openable (a desktop session's seat ACL usually grants it).
+void Buffer::ImportGuestDmaBuf(GraphicContext& graphics, CommandScheduler& scheduler,
+                               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_UDMABUF");
+		return value == nullptr || value[0] != '0';
+	}();
+	const auto& d       = VULKAN_HPP_DEFAULT_DISPATCHER;
+	const auto  why_not = [&](const char* reason) {
+		static std::atomic<int> reported {0};
+		if (reported.fetch_add(1) < 8) {
+			std::fprintf(stderr, "[udmabuf] 0x%llx+0x%llx: not imported: %s\n",
+			             static_cast<unsigned long long>(cpu_address),
+			             static_cast<unsigned long long>(size), reason);
+		}
+	};
+	if (!enabled) {
+		return;
+	}
+	if (!graphics.external_memory_dma_buf_enabled || d.vkGetMemoryFdPropertiesKHR == nullptr) {
+		why_not("the device has no dma-buf import (VK_EXT_external_memory_dma_buf)");
+		return;
+	}
+	if (size == 0 || (cpu_address & 0xfffu) != 0 || (size & 0xfffu) != 0) {
+		why_not("not page-aligned");
+		return;
+	}
+	static const int device_fd = [] {
+		const int fd = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+		if (fd < 0) {
+			std::fprintf(stderr, "[udmabuf] /dev/udmabuf: %s (no zero-copy guest buffers)\n",
+			             std::strerror(errno));
+		}
+		return fd;
+	}();
+	int      memfd  = -1;
+	uint64_t offset = 0;
+	if (device_fd < 0) {
+		return;
+	}
+	if (!LibKernel::Memory::FindGuestBackingFd(cpu_address, size, &memfd, &offset)) {
+		why_not("not in one mapping of the sealed guest memory file");
+		return;
+	}
+	udmabuf_create create {};
+	create.memfd     = static_cast<uint32_t>(memfd);
+	create.flags     = UDMABUF_FLAGS_CLOEXEC;
+	create.offset    = offset;
+	create.size      = size;
+	const int dmabuf = ioctl(device_fd, UDMABUF_CREATE, &create);
+	if (dmabuf < 0) {
+		static std::atomic<int> reported {0};
+		if (reported.fetch_add(1) < 4) {
+			std::fprintf(stderr, "[udmabuf] 0x%llx+0x%llx: UDMABUF_CREATE: %s\n",
+			             static_cast<unsigned long long>(cpu_address),
+			             static_cast<unsigned long long>(size), std::strerror(errno));
+		}
+		return;
+	}
+	const auto              device = static_cast<VkDevice>(graphics.device);
+	VkMemoryFdPropertiesKHR fd_props {};
+	fd_props.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
+	if (d.vkGetMemoryFdPropertiesKHR(device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dmabuf,
+	                                 &fd_props) != VK_SUCCESS ||
+	    fd_props.memoryTypeBits == 0) {
+		why_not("vkGetMemoryFdPropertiesKHR");
+		close(dmabuf);
+		return;
+	}
+	VkExternalMemoryBufferCreateInfo external {};
+	external.sType       = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+	external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+	VkBufferCreateInfo info {};
+	info.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	info.pNext       = &external;
+	info.size        = size;
+	info.usage       = static_cast<VkBufferUsageFlags>(flags);
+	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	VkBuffer buffer  = VK_NULL_HANDLE;
+	if (d.vkCreateBuffer(device, &info, nullptr, &buffer) != VK_SUCCESS) {
+		close(dmabuf);
+		return;
+	}
+	VkMemoryRequirements requirements {};
+	d.vkGetBufferMemoryRequirements(device, buffer, &requirements);
+	const auto& memory = graphics.physical_device_memory_properties;
+	const auto  types  = requirements.memoryTypeBits & fd_props.memoryTypeBits;
+	uint32_t    type   = UINT32_MAX;
+	for (uint32_t i = 0; i < memory.memoryTypeCount; i++) {
+		if ((types & (1u << i)) != 0) {
+			type = i;
+			break;
+		}
+	}
+	if (type == UINT32_MAX || requirements.size > size) {
+		d.vkDestroyBuffer(device, buffer, nullptr);
+		close(dmabuf);
+		return;
+	}
+	VkImportMemoryFdInfoKHR import {};
+	import.sType      = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+	import.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+	import.fd         = dmabuf; // owned by the allocation once it succeeds
+	VkMemoryDedicatedAllocateInfo dedicated {};
+	dedicated.sType  = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+	dedicated.pNext  = &import;
+	dedicated.buffer = buffer;
+	VkMemoryAllocateFlagsInfo allocate_flags {};
+	allocate_flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+	allocate_flags.pNext = &dedicated;
+	allocate_flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+	VkMemoryAllocateInfo allocate {};
+	allocate.sType               = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	allocate.pNext               = &allocate_flags;
+	allocate.allocationSize      = size;
+	allocate.memoryTypeIndex     = type;
+	VkDeviceMemory device_memory = VK_NULL_HANDLE;
+	if (d.vkAllocateMemory(device, &allocate, nullptr, &device_memory) != VK_SUCCESS) {
+		d.vkDestroyBuffer(device, buffer, nullptr);
+		close(dmabuf);
 		return;
 	}
 	if (d.vkBindBufferMemory(device, buffer, device_memory, 0) != VK_SUCCESS) {
@@ -847,6 +1011,16 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
 		               scheduler.CurrentTick());
 		FaultMapNoteHandle(static_cast<VkBuffer>(m_buffer), nullptr, m_device_address);
 	}
+	std::fprintf(
+	    stderr, "[udmabuf] 0x%llx+0x%llx: guest memory imported without a copy (memory type %u)\n",
+	    static_cast<unsigned long long>(cpu_address), static_cast<unsigned long long>(size), type);
+#else
+	(void)graphics;
+	(void)scheduler;
+	(void)cpu_address;
+	(void)flags;
+	(void)size;
+#endif
 }
 
 void Buffer::ReleaseImport() noexcept {
