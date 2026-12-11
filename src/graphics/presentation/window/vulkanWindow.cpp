@@ -1685,6 +1685,14 @@ void WindowContext::CreateVulkan() {
 			device_extensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 			graphic_ctx.external_memory_host_enabled = true;
 		}
+		// Linux: guest RAM ranges imported through /dev/udmabuf (a dma-buf over the guest memory
+		// file's own pages) where the driver refuses a host-pointer import of shared memory.
+		if (HasExtension(available_extensions, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
+		    HasExtension(available_extensions, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
+			device_extensions.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+			device_extensions.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+			graphic_ctx.external_memory_dma_buf_enabled = true;
+		}
 		// A checkpoint is recorded before every draw and dispatch to name the work a lost device was
 		// running. KYTY_NV_CHECKPOINTS=0 leaves them out (they may keep the GPU from overlapping
 		// back-to-back dispatches).
