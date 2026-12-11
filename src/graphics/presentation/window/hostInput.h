@@ -14,6 +14,8 @@ void               HostInputKey(int key_code, bool down);
 void               HostInputMouseButton(uint8_t mouse_button, bool down);
 void               HostInputToggleMouseToJoystick();
 [[nodiscard]] bool HostInputWaitEvent(SDL_Event* event);
+// The game presented a frame (the scripted presses of KYTY_AUTO_INPUT count from the first).
+void HostInputOnGuestFlip();
 
 } // namespace Libs::Graphics
 

@@ -375,8 +375,24 @@ void DefaultKeyboardInput(int key_code, bool down) {
 
 // KYTY_AUTO_INPUT="<seconds>:<button>[*<count>],...": scripted pad presses for unattended test
 // runs (getting from the title screen into a save without anyone at the keyboard). Seconds count
-// from the first input poll; each press holds the button 150 ms, repeated presses 600 ms apart.
-// Buttons: cross, circle, square, triangle, up, down, left, right, options, l1, r1.
+// from the game's first presented frame (after a startup precompile wait, so the same script
+// fits a start with or without one); each press holds the button 150 ms, repeated presses 600 ms
+// apart.
+// Buttons: cross, circle, square, triangle, up, down, left, right, options, l1, r1, l2, r2, l3, r3,
+// touchpad. Buttons joined with '+' are pressed together ("50:l2+square"), and "~<ms>" holds them
+// that long instead of 150 ms ("50:l2+square~400"). The right stick (camera): rleft, rright,
+// held a second per count ("100:rright*2" turns for 2 s); the left stick (movement): lup, ldown,
+// lleft, lright, held the same way.
+static std::atomic<bool> g_guest_flipped {false};
+// Not pad button bits: KYTY_AUTO_INPUT's right-stick holds.
+constexpr uint32_t AutoInputStickLeft  = 0x80000000u;
+constexpr uint32_t AutoInputStickRight = 0x40000000u;
+// The left stick (movement): lup, ldown, lleft, lright, held like the right stick.
+constexpr uint32_t AutoInputMoveUp    = 0x20000000u;
+constexpr uint32_t AutoInputMoveDown  = 0x10000000u;
+constexpr uint32_t AutoInputMoveLeft  = 0x08000000u;
+constexpr uint32_t AutoInputMoveRight = 0x04000000u;
+
 void StartAutoInput() {
 	static bool started = false;
 	if (started) {
@@ -389,8 +405,9 @@ void StartAutoInput() {
 	}
 	struct Press {
 		double   at;
-		uint32_t button;
+		uint32_t button; // pad button bits, or one of the stick holds
 		int      count;
+		int      hold_ms;
 	};
 	std::vector<Press> presses;
 	std::string        text(script);
@@ -400,41 +417,119 @@ void StartAutoInput() {
 		const auto item  = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
 		const auto colon = item.find(':');
 		if (colon != std::string::npos) {
-			std::string name  = item.substr(colon + 1);
-			int         count = 1;
+			std::string name    = item.substr(colon + 1);
+			int         count   = 1;
+			int         hold_ms = 150;
+			if (const auto tilde = name.find('~'); tilde != std::string::npos) {
+				hold_ms = std::max(1, std::atoi(name.c_str() + tilde + 1));
+				name    = name.substr(0, tilde);
+			}
 			if (const auto star = name.find('*'); star != std::string::npos) {
 				count = std::max(1, std::atoi(name.c_str() + star + 1));
 				name  = name.substr(0, star);
 			}
+			const auto bit_of = [](const std::string& one) -> uint32_t {
+				if (one == "cross") return Controller::PAD_BUTTON_CROSS;
+				if (one == "circle") return Controller::PAD_BUTTON_CIRCLE;
+				if (one == "square") return Controller::PAD_BUTTON_SQUARE;
+				if (one == "triangle") return Controller::PAD_BUTTON_TRIANGLE;
+				if (one == "up") return Controller::PAD_BUTTON_UP;
+				if (one == "down") return Controller::PAD_BUTTON_DOWN;
+				if (one == "left") return Controller::PAD_BUTTON_LEFT;
+				if (one == "right") return Controller::PAD_BUTTON_RIGHT;
+				if (one == "options") return Controller::PAD_BUTTON_OPTIONS;
+				if (one == "l1") return Controller::PAD_BUTTON_L1;
+				if (one == "r1") return Controller::PAD_BUTTON_R1;
+				if (one == "l2") return Controller::PAD_BUTTON_L2;
+				if (one == "r2") return Controller::PAD_BUTTON_R2;
+				if (one == "l3") return Controller::PAD_BUTTON_L3;
+				if (one == "r3") return Controller::PAD_BUTTON_R3;
+				if (one == "touchpad") return Controller::PAD_BUTTON_TOUCH_PAD;
+				return 0;
+			};
 			uint32_t button = 0;
-			if (name == "cross") button = Controller::PAD_BUTTON_CROSS;
-			if (name == "circle") button = Controller::PAD_BUTTON_CIRCLE;
-			if (name == "square") button = Controller::PAD_BUTTON_SQUARE;
-			if (name == "triangle") button = Controller::PAD_BUTTON_TRIANGLE;
-			if (name == "up") button = Controller::PAD_BUTTON_UP;
-			if (name == "down") button = Controller::PAD_BUTTON_DOWN;
-			if (name == "left") button = Controller::PAD_BUTTON_LEFT;
-			if (name == "right") button = Controller::PAD_BUTTON_RIGHT;
-			if (name == "options") button = Controller::PAD_BUTTON_OPTIONS;
-			if (name == "l1") button = Controller::PAD_BUTTON_L1;
-			if (name == "r1") button = Controller::PAD_BUTTON_R1;
+			if (name == "rleft") {
+				button = AutoInputStickLeft;
+			} else if (name == "rright") {
+				button = AutoInputStickRight;
+			} else if (name == "lup") {
+				button = AutoInputMoveUp;
+			} else if (name == "ldown") {
+				button = AutoInputMoveDown;
+			} else if (name == "lleft") {
+				button = AutoInputMoveLeft;
+			} else if (name == "lright") {
+				button = AutoInputMoveRight;
+			} else {
+				for (size_t begin = 0; begin <= name.size();) {
+					const auto plus = name.find('+', begin);
+					const auto bit  = bit_of(name.substr(
+					    begin, plus == std::string::npos ? std::string::npos : plus - begin));
+					if (bit == 0) {
+						button = 0;
+						break;
+					}
+					button |= bit;
+					if (plus == std::string::npos) break;
+					begin = plus + 1;
+				}
+			}
 			if (button != 0) {
-				presses.push_back({std::atof(item.substr(0, colon).c_str()), button, count});
+				presses.push_back(
+				    {std::atof(item.substr(0, colon).c_str()), button, count, hold_ms});
+			} else {
+				std::fprintf(stderr, "[auto-input] cannot read \"%s\"; skipped\n", item.c_str());
 			}
 		}
 		if (end == std::string::npos) break;
 		at = end + 1;
 	}
 	std::thread([presses = std::move(presses)] {
+		while (!g_guest_flipped.load(std::memory_order_acquire)) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		}
+		std::fprintf(stderr, "[auto-input] the game's first frame: the script starts\n");
 		const auto start = std::chrono::steady_clock::now();
 		for (const auto& press: presses) {
 			std::this_thread::sleep_until(start + std::chrono::milliseconds(
 			                                          static_cast<int64_t>(press.at * 1000.0)));
+			if (press.button == AutoInputMoveUp || press.button == AutoInputMoveDown ||
+			    press.button == AutoInputMoveLeft || press.button == AutoInputMoveRight) {
+				const bool vertical =
+				    press.button == AutoInputMoveUp || press.button == AutoInputMoveDown;
+				const int value =
+				    press.button == AutoInputMoveUp || press.button == AutoInputMoveLeft ? 0 : 255;
+				const auto axis = vertical ? Controller::Axis::LeftY : Controller::Axis::LeftX;
+				std::fprintf(stderr, "[auto-input] %.1f s: left stick %s for %d s\n", press.at,
+				             press.button == AutoInputMoveUp     ? "up"
+				             : press.button == AutoInputMoveDown ? "down"
+				             : press.button == AutoInputMoveLeft ? "left"
+				                                                 : "right",
+				             press.count);
+				Controller::SetAxis(Controller::HOST_INPUT_CONTROLLER_ID, axis, value);
+				std::this_thread::sleep_for(std::chrono::milliseconds(1000 * press.count));
+				Controller::SetAxis(Controller::HOST_INPUT_CONTROLLER_ID, axis, 128);
+				continue;
+			}
+			if (press.button == AutoInputStickLeft || press.button == AutoInputStickRight) {
+				std::fprintf(stderr, "[auto-input] %.1f s: right stick %s for %d s\n", press.at,
+				             press.button == AutoInputStickLeft ? "left" : "right", press.count);
+				Controller::SetRightStick(Controller::HOST_INPUT_CONTROLLER_ID,
+				                          press.button == AutoInputStickLeft ? 32 : 224, 128);
+				std::this_thread::sleep_for(std::chrono::milliseconds(1000 * press.count));
+				Controller::SetRightStick(Controller::HOST_INPUT_CONTROLLER_ID, 128, 128);
+				continue;
+			}
 			for (int i = 0; i < press.count; i++) {
-				std::fprintf(stderr, "[auto-input] %.1f s: button 0x%x\n", press.at, press.button);
-				SetButton(press.button, true);
-				std::this_thread::sleep_for(std::chrono::milliseconds(150));
-				SetButton(press.button, false);
+				std::fprintf(stderr, "[auto-input] %.1f s: buttons 0x%x for %d ms\n", press.at,
+				             press.button, press.hold_ms);
+				for (uint32_t bits = press.button; bits != 0; bits &= bits - 1) {
+					SetButton(bits & (~bits + 1u), true);
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(press.hold_ms));
+				for (uint32_t bits = press.button; bits != 0; bits &= bits - 1) {
+					SetButton(bits & (~bits + 1u), false);
+				}
 				std::this_thread::sleep_for(std::chrono::milliseconds(450));
 			}
 		}
@@ -614,6 +709,12 @@ bool HostInputWaitEvent(SDL_Event* event) {
 		CenterMouseStick();
 	}
 	return has_event;
+}
+
+void HostInputOnGuestFlip() {
+	if (!g_guest_flipped.load(std::memory_order_relaxed)) {
+		g_guest_flipped.store(true, std::memory_order_release);
+	}
 }
 
 } // namespace Libs::Graphics
