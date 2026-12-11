@@ -7582,7 +7582,11 @@ uint64_t BufferCache::TryCopyQueueReadback(Buffer& buffer, uint64_t window_begin
                                            uint64_t window_end, bool exact_finished) {
 	constexpr uint64_t StagingSize = 8ull * 1024 * 1024;
 	t_copy_refuse = 5; // v445s ([readback-cause]): why the window was not taken
-	if (!CopyQueueReadbackEnabled() || m_graphics.readback_queue == nullptr ||
+	// Either queue copies: the graphics family's second queue, or the copy engine's (DMA). RADV
+	// has one graphics queue, so on AMD the copy engine (with RADV_PERFTEST=transfer_queue, which
+	// exposes it) is the only one, and requiring the second queue left these readbacks off.
+	if (!CopyQueueReadbackEnabled() ||
+	    (m_graphics.readback_queue == nullptr && m_graphics.transfer_queue == nullptr) ||
 	    window_begin >= window_end) {
 		return 0;
 	}
@@ -7674,7 +7678,7 @@ uint64_t BufferCache::TryCopyQueueReadback(Buffer& buffer, uint64_t window_begin
 	// KYTY_DMA_READBACK (v309): on the copy engine's queue when there is one (toggle mode "dma"
 	// chooses per readback when the toggle runs), else the graphics family's second queue.
 	const bool use_dma = m_graphics.transfer_queue != nullptr &&
-	                     (dma_inflight || SyncToggle::PeriodSeconds() == 0 ||
+	                     (m_graphics.readback_queue == nullptr || dma_inflight || SyncToggle::PeriodSeconds() == 0 ||
 	                      (SyncToggle::ModeMask() & SyncToggle::ModeDmaReadback) == 0 ||
 	                      SyncToggle::DmaReadbackWindow());
 	if (use_dma && slot.dma_pool == nullptr) {
