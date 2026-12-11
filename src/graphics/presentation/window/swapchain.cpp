@@ -3,6 +3,7 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/profilerImages.h"
 #include "common/threads.h"
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
@@ -539,6 +540,206 @@ private:
 	void*                                 m_mapped            = nullptr;
 };
 
+// Screenshots in Tracy (the profiling builds' --profile): while a viewer is connected, presented
+// frames are blitted down to 320x180 (linear) into a ring of four host buffers, each read once its
+// present tick completed (never waited for), and sent as Tracy frame images, shown when hovering
+// over a frame in the viewer's frame graph or timeline. KYTY_TRACY_SCREENSHOTS=<per second>
+// (default 30; 0: off) bounds the rate. Nothing is allocated or recorded until a viewer connects.
+class TracyScreenshots final {
+public:
+	static constexpr uint32_t Width = 320, Height = 180, Slots = 4;
+
+	static std::unique_ptr<TracyScreenshots> FromEnvironment(GraphicContext& graphics) {
+		if (!tracy::ProfilerAvailable()) {
+			return nullptr; // no --profile
+		}
+		const char* value = std::getenv("KYTY_TRACY_SCREENSHOTS");
+		const int   rate  = value != nullptr ? std::atoi(value) : 30;
+		if (rate <= 0) {
+			return nullptr;
+		}
+		return std::make_unique<TracyScreenshots>(graphics, rate);
+	}
+
+	TracyScreenshots(GraphicContext& graphics, int rate)
+	    : m_graphics(graphics), m_interval(std::chrono::microseconds(1'000'000 / rate)) {}
+	~TracyScreenshots() {
+		if (m_image.image != nullptr) {
+			m_graphics.DeleteImage(m_image);
+		}
+		for (auto& slot: m_slots) {
+			if (slot.buffer != VK_NULL_HANDLE) {
+				vmaDestroyBuffer(m_graphics.allocator, slot.buffer, slot.allocation);
+			}
+		}
+	}
+	KYTY_CLASS_NO_COPY(TracyScreenshots);
+
+	// Sends the completed slots, then records this frame into a free one when a viewer is
+	// connected and the rate allows. Returns the slot recorded, or -1.
+	int Record(CommandScheduler& scheduler, vk::CommandBuffer command, Presenter::Frame& source) {
+		Harvest(scheduler);
+		if (!Profiler::Connected()) {
+			return -1;
+		}
+		const auto now = std::chrono::steady_clock::now();
+		if (now - m_last < m_interval) {
+			return -1;
+		}
+		int free = -1;
+		for (uint32_t i = 0; i < Slots; i++) {
+			if (!m_slots[i].busy) {
+				free = static_cast<int>(i);
+				break;
+			}
+		}
+		if (free < 0) {
+			return -1;
+		}
+		Allocate();
+		m_last                      = now;
+		auto&                  slot = m_slots[static_cast<size_t>(free)];
+		vk::ImageMemoryBarrier to_transfer {};
+		to_transfer.sType               = vk::StructureType::eImageMemoryBarrier;
+		to_transfer.srcAccessMask       = vk::AccessFlagBits::eTransferRead;
+		to_transfer.dstAccessMask       = vk::AccessFlagBits::eTransferWrite;
+		to_transfer.oldLayout           = vk::ImageLayout::eUndefined;
+		to_transfer.newLayout           = vk::ImageLayout::eTransferDstOptimal;
+		to_transfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		to_transfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		to_transfer.image               = m_image.image;
+		to_transfer.subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+		                        vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags {}, 0,
+		                        nullptr, 0, nullptr, 1, &to_transfer);
+		vk::ImageBlit region {};
+		region.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		region.srcOffsets[1]  = vk::Offset3D {static_cast<int>(source.image.extent.width),
+		                                      static_cast<int>(source.image.extent.height), 1};
+		region.dstSubresource = region.srcSubresource;
+		region.dstOffsets[1]  = vk::Offset3D {static_cast<int>(Width), static_cast<int>(Height), 1};
+		command.blitImage(source.image.image, vk::ImageLayout::eTransferSrcOptimal, m_image.image,
+		                  vk::ImageLayout::eTransferDstOptimal, 1, &region, vk::Filter::eLinear);
+		auto to_source          = to_transfer;
+		to_source.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+		to_source.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+		to_source.oldLayout     = vk::ImageLayout::eTransferDstOptimal;
+		to_source.newLayout     = vk::ImageLayout::eTransferSrcOptimal;
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+		                        vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags {}, 0,
+		                        nullptr, 0, nullptr, 1, &to_source);
+		vk::BufferImageCopy copy {};
+		copy.imageSubresource = region.srcSubresource;
+		copy.imageExtent      = vk::Extent3D {Width, Height, 1};
+		command.copyImageToBuffer(m_image.image, vk::ImageLayout::eTransferSrcOptimal,
+		                          vk::Buffer(slot.buffer), 1, &copy);
+		vk::BufferMemoryBarrier to_host {};
+		to_host.sType               = vk::StructureType::eBufferMemoryBarrier;
+		to_host.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
+		to_host.dstAccessMask       = vk::AccessFlagBits::eHostRead;
+		to_host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		to_host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		to_host.buffer              = vk::Buffer(slot.buffer);
+		to_host.size                = VK_WHOLE_SIZE;
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+		                        vk::PipelineStageFlagBits::eHost, vk::DependencyFlags {}, 0,
+		                        nullptr, 1, &to_host, 0, nullptr);
+		slot.busy   = true;
+		slot.marked = Profiler::FramesMarked();
+		slot.tick   = 0;
+		return free;
+	}
+	void SetTick(int slot, uint64_t tick) {
+		if (slot >= 0) {
+			m_slots[static_cast<size_t>(slot)].tick = tick;
+		}
+	}
+
+private:
+	struct Slot {
+		VkBuffer      buffer     = VK_NULL_HANDLE;
+		VmaAllocation allocation = nullptr;
+		void*         mapped     = nullptr;
+		bool          busy       = false;
+		uint64_t      tick       = 0;
+		uint64_t      marked     = 0;
+	};
+
+	void Allocate() {
+		if (m_image.image != nullptr) {
+			return;
+		}
+		vk::ImageCreateInfo create {};
+		create.sType         = vk::StructureType::eImageCreateInfo;
+		create.imageType     = vk::ImageType::e2D;
+		create.extent        = vk::Extent3D {Width, Height, 1};
+		create.mipLevels     = 1;
+		create.arrayLayers   = 1;
+		create.format        = vk::Format::eR8G8B8A8Unorm;
+		create.tiling        = vk::ImageTiling::eOptimal;
+		create.initialLayout = vk::ImageLayout::eUndefined;
+		create.usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst;
+		create.sharingMode = vk::SharingMode::eExclusive;
+		create.samples     = vk::SampleCountFlagBits::e1;
+		if (!m_graphics.CreateImage(create, m_image)) {
+			EXIT("failed to allocate the Tracy screenshot image\n");
+		}
+		for (auto& slot: m_slots) {
+			vk::BufferCreateInfo buffer {};
+			buffer.size  = static_cast<vk::DeviceSize>(Width) * Height * 4u;
+			buffer.usage = vk::BufferUsageFlagBits::eTransferDst;
+			VmaAllocationCreateInfo allocate {};
+			allocate.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+			allocate.flags =
+			    VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+			VmaAllocationInfo info {};
+			const auto        raw = static_cast<VkBufferCreateInfo>(buffer);
+			RequireVulkanSuccess(
+			    static_cast<vk::Result>(vmaCreateBuffer(m_graphics.allocator, &raw, &allocate,
+				                                        &slot.buffer, &slot.allocation, &info)),
+			    "allocate Tracy screenshot buffer");
+			slot.mapped = info.pMappedData;
+		}
+	}
+
+	// The completed slots, oldest first (the viewer takes images in frame order).
+	void Harvest(CommandScheduler& scheduler) {
+		std::array<Slot*, Slots> done {};
+		uint32_t                 count = 0;
+		for (auto& slot: m_slots) {
+			if (slot.busy && slot.tick != 0 && scheduler.IsFree(slot.tick)) {
+				done[count++] = &slot;
+			}
+		}
+		std::sort(done.begin(), done.begin() + count,
+		          [](const Slot* a, const Slot* b) { return a->marked < b->marked; });
+		for (uint32_t i = 0; i < count; i++) {
+			auto& slot = *done[i];
+			(void)vmaInvalidateAllocation(m_graphics.allocator, slot.allocation, 0, VK_WHOLE_SIZE);
+			const auto ago = std::min<uint64_t>(Profiler::FramesMarked() - slot.marked, 255);
+			Profiler::SendFrameImage(slot.mapped, static_cast<uint16_t>(Width),
+			                         static_cast<uint16_t>(Height), static_cast<uint8_t>(ago));
+			slot.busy = false;
+			m_sent++;
+		}
+		// One line in kyty_log.txt every 5 s while images go out, to confirm they do.
+		const auto now = std::chrono::steady_clock::now();
+		if (m_sent != 0 && now - m_reported > std::chrono::seconds(5)) {
+			std::fprintf(stderr, "[tracy-screenshots] %llu sent (%ux%u)\n",
+			             static_cast<unsigned long long>(m_sent), Width, Height);
+			m_reported = now;
+		}
+	}
+	uint64_t                              m_sent = 0;
+	std::chrono::steady_clock::time_point m_reported {};
+
+	GraphicContext&                       m_graphics;
+	std::chrono::microseconds             m_interval;
+	std::chrono::steady_clock::time_point m_last {};
+	VulkanImage                           m_image;
+	std::array<Slot, Slots>               m_slots {};
+};
+
 // KYTY_FRAME_PROBE=1: every presented frame is blitted down to 128x72 (linear) and copied to a
 // host buffer (a ring of four, read once their present tick completed, never waited for);
 // stderr gets the mean luma of each cell of a 16x9 grid per frame, two hex digits a cell
@@ -785,6 +986,7 @@ struct Presenter::Impl {
 		frames.Initialize(swapchain.ImageCount(), swapchain.Format());
 		frame_dump  = FrameDump::FromEnvironment(owner.graphic_ctx);
 		frame_probe = FrameProbe::FromEnvironment(owner.graphic_ctx);
+		tracy_screenshots = TracyScreenshots::FromEnvironment(owner.graphic_ctx);
 	}
 
 	void RecoverSwapchain(Swapchain::Status status) {
@@ -827,6 +1029,7 @@ struct Presenter::Impl {
 	// Declared last: destroyed first, while the device is still alive.
 	std::unique_ptr<FrameDump>  frame_dump;
 	std::unique_ptr<FrameProbe> frame_probe;
+	std::unique_ptr<TracyScreenshots> tracy_screenshots;
 };
 
 void Swapchain::Create() {
@@ -1623,9 +1826,17 @@ void Presenter::Impl::Present(bool repeat) {
 				    present_scheduler, command.Handle(), *layers[0].frame,
 				    window.graphic_ctx.presented_frames.load(std::memory_order_relaxed));
 			}
+			int screenshot_slot = -1;
+			if (tracy_screenshots != nullptr && layers[0].frame != nullptr) {
+				screenshot_slot = tracy_screenshots->Record(present_scheduler, command.Handle(),
+				                                            *layers[0].frame);
+			}
 			const auto tick = swapchain.Submit(present_scheduler);
 			if (frame_probe != nullptr) {
 				frame_probe->SetTick(probe_slot, tick);
+			}
+			if (tracy_screenshots != nullptr) {
+				tracy_screenshots->SetTick(screenshot_slot, tick);
 			}
 			for (const auto& layer: layers) {
 				if (layer.frame != nullptr) {
