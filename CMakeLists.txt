@@ -1192,6 +1192,10 @@ if(APPLE)
 endif()
 
 install(TARGETS kyty_emulator DESTINATION .)
+if(LINUX)
+	# The Linux counterpart of the Windows release's Play.bat, with the settings for AMD (RADV).
+	install(PROGRAMS "${CMAKE_CURRENT_SOURCE_DIR}/tools/linux/play.sh" DESTINATION .)
+endif()
 if(KYTY_BUILD_LAUNCHER)
 	add_subdirectory("${KYTY_SOURCE_DIR}/launcher" "${CMAKE_CURRENT_BINARY_DIR}/launcher")
 

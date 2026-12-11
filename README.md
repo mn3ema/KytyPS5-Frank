@@ -174,6 +174,28 @@ The settings tuned for Wolverine are built in. To start with plain KytyPS5 setti
 
 Same as KytyPS5 (see their build instructions); this repository is a fork of it. The tuned changes are on the default branch. On Windows, `build-release.bat` (tuned for your own CPU) and `build-portable.bat` (any AVX2 CPU, used for the download) build with Visual Studio Build Tools, clang-cl and Ninja; set `KYTY_QT_DIR` (Qt 6) and `KYTY_GLSLANG` (glslangValidator) first.
 
+### Linux with an AMD GPU
+
+Tested on CachyOS with a Ryzen 9 9950X3D and a Radeon RX 9070 XT (16 GB, Mesa RADV 26.2.6). Build with clang, CMake, Ninja and glslang:
+
+```bash
+cmake -S . -B _Build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DKYTY_BUILD_LAUNCHER=OFF
+cmake --build _Build/linux --target kyty_emulator
+cmake --install _Build/linux --prefix _Build/linux/install
+```
+
+Then set `GAME` in `_Build/linux/install/play.sh` and run it. Like `Play.bat`, it sets the settings for this setup, each explained in the script: RADV's copy engine for readbacks (`RADV_EXPERIMENTAL=transfer_queue`), the workaround for RADV's miscompile of compute shader `dec083415ec94cc6` (huge wedge triangles over characters and plants), the 64 KB write-fault granule, the zero-copy zones' snapshot, the skipped GPU frame pacer and a bigger Mesa shader cache. Each session's log goes to `logs/` (`kyty_log.txt` is the newest).
+
+Measured on the RX 9070 XT with the Linux and AMD changes (frank v0.5.1, same save and scripted input each time):
+
+| | frank | with the change |
+|---|---|---|
+| Telambang fight, paused at the Tornado Spin prompt: copy-engine readbacks | 26.7 / 27.4 fps | 31.0 / 30.2 fps |
+| same scene: zero-copy zones through `/dev/udmabuf` | 26.7 / 27.4 fps | 30.8 / 29.2 fps |
+| same scene: all the Linux and AMD changes together | 26.7 / 27.4 fps | 34.6 fps |
+| Black screen after the logos, first start (`getrandom`) | 24 s | 3 s |
+| Black screen after the logos, with saves (`getrandom`) | 21 s | 7 s |
+
 ## Credits
 
 - [KytyPS5](https://github.com/KytyPS5/KytyPS5): the base emulator.
