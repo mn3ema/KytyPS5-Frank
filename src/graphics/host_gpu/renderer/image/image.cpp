@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/image/image.h"
+#include "common/cachedGetenv.h"
 #include "graphics/host_gpu/renderer/image/imageHistory.h"
 
 #include "common/assert.h"
@@ -167,7 +168,7 @@ vk::ImageAspectFlags Image::FullAspectMask(vk::Format format) noexcept {
 // way of Jetsku/KytyPS5 c7cb1495).
 static bool GuestStorageRepeatEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_GUEST_STORAGE_REPEAT");
+		const char* value = KYTY_ENV("KYTY_GUEST_STORAGE_REPEAT");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -902,7 +903,7 @@ uint64_t Image::HashGuestEdges() const {
 // hook the renderer runs before an image's views are destroyed (bindless slots still holding one).
 bool StaleViewCheckEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_FAULT_MAP");
+		const char* value = KYTY_ENV("KYTY_FAULT_MAP");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -922,6 +923,8 @@ std::unordered_map<VkImageView, std::string>& DeadViews() {
 }
 } // namespace
 void (*g_image_views_destroying)(const Image& image) = nullptr;
+bool (*g_image_view_in_slot)(vk::ImageView view)     = nullptr;
+void NoteViewsFreed(uint64_t count); // imageView.cpp
 
 void NoteImageView(vk::ImageView view, const Image& image, bool live) {
 	if (!StaleViewCheckEnabled() || view == nullptr) {
@@ -1005,7 +1008,7 @@ namespace {
 // KYTY_DESTROY_AUDIT=0 turns it off.
 void AuditDestroy(const Image& image, CommandScheduler& scheduler) {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_DESTROY_AUDIT");
+		const char* value = KYTY_ENV("KYTY_DESTROY_AUDIT");
 		return value == nullptr || value[0] != '0';
 	}();
 	if (!enabled || image.tick_accessed_last == 0 ||
@@ -1042,6 +1045,7 @@ Image::~Image() {
 			m_graphics.device.destroyImageView(cached.view, nullptr);
 		}
 	}
+	NoteViewsFreed(views.size()); // w198
 	if (backing.image != nullptr) {
 		AuditDestroy(*this, m_scheduler);
 		ImageHistory::NoteDestroy(static_cast<VkImage>(backing.image), m_scheduler.CurrentTick());

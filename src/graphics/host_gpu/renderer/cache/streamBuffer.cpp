@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "common/cachedGetenv.h"
 #include "graphics/host_gpu/renderer/staleHooks.h"
 #include "common/fpsLog.h"
 #include "common/floorStats.h"
@@ -178,7 +179,7 @@ void BdaPrint(const char* what, const BdaEntry& e, uint64_t address, uint64_t no
 
 bool FaultMapEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_FAULT_MAP");
+		const char* value = KYTY_ENV("KYTY_FAULT_MAP");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -475,17 +476,12 @@ void FaultForgetRtTable(uint64_t device, uint64_t tick) {
 // bufferCache.cpp (KYTY_FAULT_MAP=1): BDA page-table entries pointing into [lo, hi).
 void BdaShadowDescribe(uint64_t lo, uint64_t hi);
 
-// Declared where it is used (diagnosticCheckpoints.cpp).
-void DescribeDeviceAddress(uint64_t address, uint64_t precision, uint64_t now_tick);
-void DescribeDeviceAddress(uint64_t address, uint64_t precision, uint64_t now_tick) {
-	auto& r = Bda();
+// w99: printed at every device loss (it was printed only with a data address, so a hang never showed
+// the loop caps' counters). Declared where it is used (diagnosticCheckpoints.cpp).
+void DescribeRtTables();
+void DescribeRtTables() {
+	auto&           r = Bda();
 	std::lock_guard lock(r.mutex);
-	const uint64_t lo = address & ~(precision > 0 ? precision - 1 : 0);
-	const uint64_t hi = lo + (precision > 0 ? precision : 1);
-	std::fprintf(stderr,
-	             "[device-fault] address 0x%016" PRIx64 ": %zu live buffers with device addresses "
-	             "(%" PRIu64 " created, %" PRIu64 " destroyed)\n",
-	             address, r.live.size(), r.created_count, r.released_count);
 	// v443: the callable splits' binding tables, and with KYTY_RT_COUNT=1 what their call sites
 	// counted up to the fault ("outside the target set": lanes whose call target the pipeline did
 	// not have).
@@ -497,9 +493,9 @@ void DescribeDeviceAddress(uint64_t address, uint64_t precision, uint64_t now_ti
 		if (e.rt_counters != nullptr) {
 			std::snprintf(counters, sizeof(counters),
 			              ": lanes at the call %u, outside the target set %u, calling %u; intersections %u, no "
-			              "child/invalid %u, triangle missed %u; loop cap hits %u",
+			              "child/invalid %u, triangle missed %u; loop cap hits %u (last: code hash %08x, pc 0x%x)",
 			              e.rt_counters[0], e.rt_counters[1], e.rt_counters[2], e.rt_counters[3], e.rt_counters[4],
-			              e.rt_counters[5], e.rt_counters[7]);
+			              e.rt_counters[5], e.rt_counters[7], e.rt_counters[8], e.rt_counters[9]);
 		}
 		std::fprintf(stderr, "[device-fault]   ray-tracing binding table dev 0x%016" PRIx64 "+0x%" PRIx64
 		                     " of shader %016" PRIx64 "%s\n",
@@ -556,6 +552,19 @@ void DescribeDeviceAddress(uint64_t address, uint64_t precision, uint64_t now_ti
 			}
 		}
 	}
+}
+
+// Declared where it is used (diagnosticCheckpoints.cpp).
+void DescribeDeviceAddress(uint64_t address, uint64_t precision, uint64_t now_tick);
+void DescribeDeviceAddress(uint64_t address, uint64_t precision, uint64_t now_tick) {
+	auto& r = Bda();
+	std::lock_guard lock(r.mutex);
+	const uint64_t lo = address & ~(precision > 0 ? precision - 1 : 0);
+	const uint64_t hi = lo + (precision > 0 ? precision : 1);
+	std::fprintf(stderr,
+	             "[device-fault] address 0x%016" PRIx64 ": %zu live buffers with device addresses "
+	             "(%" PRIu64 " created, %" PRIu64 " destroyed)\n",
+	             address, r.live.size(), r.created_count, r.released_count);
 	bool any = false;
 	auto it  = r.live.upper_bound(hi);
 	if (it != r.live.begin()) {
@@ -1072,6 +1081,20 @@ void StreamBuffer::Commit() {
 	}
 
 	m_offset += m_mapped_size;
+	const auto tick = Scheduler().CurrentTick();
+	if (m_current_watch_cursor != 0 && m_current_watches[m_current_watch_cursor - 1].tick == tick) {
+		m_current_watches[m_current_watch_cursor - 1].upper_bound = m_offset;
+		return;
+	}
+	if (m_current_watch_cursor + 1 >= m_current_watches.size()) {
+		m_current_watches.resize(m_current_watches.size() + WATCHES_RESERVE_CHUNK);
+	}
+	auto& watch       = m_current_watches[m_current_watch_cursor++];
+	watch.upper_bound = m_offset;
+	watch.tick        = tick;
+}
+
+void StreamBuffer::ExtendWatch() {
 	const auto tick = Scheduler().CurrentTick();
 	if (m_current_watch_cursor != 0 && m_current_watches[m_current_watch_cursor - 1].tick == tick) {
 		m_current_watches[m_current_watch_cursor - 1].upper_bound = m_offset;

@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/shader.h"
 
+#include <chrono>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -113,6 +114,8 @@ struct PipelineVertexInputState {
 };
 
 // v440 M3: a callable split's callables (callable index i: call target targets[i]).
+size_t RtKnownTargets(uint64_t shader_hash); // w167
+
 struct RtCallables {
 	std::vector<vk::ShaderModule> modules;
 	std::vector<uint64_t>         targets;
@@ -195,8 +198,13 @@ inline constexpr uint64_t PopsPlainBuffersIdBit = uint64_t {1} << 61u;
 // `out`: `spirv` without the Coherent decoration on its storage buffer arrays. False when the
 // module has no interlock execution mode, fails the SPIR-V conditions above, or has no such
 // decoration. `arrays`: decorations removed; `loads`: loads through those arrays.
+// KYTY_POPS_PLAIN_FORCE / KYTY_POPS_IMAGES_FORCE (v451/v452, measurement only): is the shader in the list?
+[[nodiscard]] bool PopsForceListed(const char* variable, uint64_t shader_hash);
+// w223: the interlock's begin moved to where the guest waits (shaders.cpp); `why`: what was done, or why not.
+[[nodiscard]] bool PopsSinkListed(uint64_t shader_hash);
+[[nodiscard]] bool SinkPixelInterlock(std::span<const uint32_t> spirv, std::vector<uint32_t>& out, std::string& why);
 [[nodiscard]] bool StripBufferCoherent(std::span<const uint32_t> spirv, std::vector<uint32_t>& out,
-                                       uint32_t& arrays, uint32_t& loads);
+                                       uint32_t& arrays, uint32_t& loads, bool force = false, bool images = false);
 // `out`: `spirv` without the interlock: no interlock execution mode, no
 // OpBegin/EndInvocationInterlockEXT, no interlock capability or extension; everything else word
 // for word, but for the Coherent decorations KYTY_POPS_NOINTERLOCK_COHERENT takes out (shaders.cpp).
@@ -332,6 +340,8 @@ public:
 		const uint32_t*                   rt_counters = nullptr;
 		bool                              rt_count     = false;
 		uint32_t                          rt_cap_hits  = 0; // the loop cap hits already reported
+		uint64_t                          rt_changed_seen = 0; // w183: RtDisableChangedTargets
+		uint32_t                          rt_warm_calls = 0; // w105: launches so far, up to the warm-up's end
 		uint32_t                          rt_stack_bytes = 0; // v443q: KYTY_RT_STACK_BYTES (0: the driver's)
 		uint32_t                          rt_trap_hits = 0; // v443j: address-trap reads already reported
 		// Set while a worker builds this ray-tracing pipeline (KYTY_RT_ASYNC, default on): its
@@ -494,9 +504,15 @@ private:
 		bool                   superseded  = false;
 	};
 	std::unordered_map<uint64_t, uint32_t> m_rt_last_ready; // shader hash -> generation
+	std::unordered_map<uint64_t, std::vector<uint32_t>> m_rt_ready; // w190: the ready ones, newest last (8 at most)
 	struct RtGenerationPipelines {
 		uint32_t                                newest = 0;
-		std::vector<std::pair<uint32_t, uint64_t>> used; // generation, program id
+		struct Use { // w190: with the last dispatch, a generation still used as the fallback is not retired
+			uint32_t                              generation = 0;
+			uint64_t                              program_id = 0;
+			std::chrono::steady_clock::time_point last;
+		};
+		std::vector<Use>                        used;
 	};
 	std::unordered_map<uint64_t, RtGenerationPipelines> m_rt_used;     // shader hash ->
 	std::vector<std::pair<uint64_t, uint64_t>>          m_rt_retiring; // program id, tick
@@ -631,6 +647,8 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             vk::ShaderModule compute_module, vk::PipelineCache driver_cache);
 // v440 M3: the ray-tracing pipeline of a callable split (ShaderProgram::rt_callables) and its shader
 // binding table; the layout is the compute one with the ray-generation and callable stages.
+std::pair<size_t, size_t> RtSceneCoverage(uint64_t shader_hash, const RtCallables& callables); // w183: have, called now
+void RtDisableChangedTargets(uint64_t shader_hash, const RtCallables& callables, PipelineCache::Pipeline& pipeline);
 void CreateRtPipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                               const ShaderComputeInputInfo& input_info, const ShaderProgram& program,
                               vk::PipelineCache driver_cache);

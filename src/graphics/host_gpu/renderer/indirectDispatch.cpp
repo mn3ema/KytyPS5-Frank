@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/indirectDispatch.h"
+#include "common/cachedGetenv.h"
 
 #include "common/assert.h"
 #include "gpu_tiler_shaders/dispatch_indirect_groups_spv.h"
@@ -6,6 +7,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/segStats.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <chrono>
@@ -43,7 +45,7 @@ struct ClampReport {
 };
 
 uint32_t MaxIndirectGroups() {
-	const char* value = std::getenv("KYTY_INDIRECT_MAX_GROUPS");
+	const char* value = KYTY_ENV("KYTY_INDIRECT_MAX_GROUPS");
 	return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 0)) : (1u << 22u);
 }
 
@@ -109,6 +111,7 @@ IndirectDispatchGroups::Result IndirectDispatchGroups::Convert(
     const CommandRecorder& command, vk::DeviceAddress threads,
     const std::array<uint32_t, 3>& local_size, bool pre_barrier, bool post_barrier,
     uint64_t shader_hash) {
+	SegStats::NoteConversion(); // KYTY_SEG_STATS
 	if ((++m_converted & 511u) == 0u) {
 		Report();
 	}
@@ -175,6 +178,7 @@ IndirectDispatchGroups::RtLaunch IndirectDispatchGroups::ConvertRt(const Command
                                                                    vk::DeviceAddress              group_counts,
                                                                    const std::array<uint32_t, 3>& local_size,
                                                                    uint64_t                       shader_hash) {
+	SegStats::NoteConversion(); // KYTY_SEG_STATS
 	const auto entry  = NextEntry();
 	const auto offset = vk::DeviceSize {entry} * EntryDwords * sizeof(uint32_t);
 	// The counts come from earlier shader or transfer writes; the entry's previous reads finish
@@ -273,7 +277,8 @@ struct MeshPushConstants {
 MeshIndirectArgs::MeshIndirectArgs(GraphicContext& graphics, CommandScheduler& scheduler)
     : m_graphics(graphics),
       m_commands(graphics, scheduler, MemoryUsage::DeviceLocal, 0,
-                 vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eIndirectBuffer,
+                 vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eIndirectBuffer |
+                     vk::BufferUsageFlagBits::eTransferSrc,
                  Entries * EntryDwords * sizeof(uint32_t)) {
 	SetVulkanObjectNameF(graphics.device, m_commands.Handle(), "Mesh Indirect Commands");
 

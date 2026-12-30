@@ -78,6 +78,17 @@ struct ProtectLineScope {
 	ProtectLineScope& operator=(const ProtectLineScope&) = delete;
 };
 
+// w239: the read-watch bits for code that may use no vector register and call nothing (loader/cleanLoads.cpp).
+struct ReadWatchView {
+	static constexpr uint64_t Limit       = 1ull << 44u;
+	static constexpr uint32_t RegionShift = 22;
+	static constexpr uint64_t RegionMask  = (1ull << RegionShift) - 1;
+	static constexpr uint32_t PageShift   = 12;
+	static constexpr uint64_t PagesOffset = 0;    // one byte per page
+	static constexpr uint8_t  ReadBit     = 0x80; // PageState::access_watchers
+	static const void* const* regions;            // one pointer per region, null while it holds no watched page
+};
+
 class PageManager final {
 public:
 	PageManager();
@@ -96,6 +107,17 @@ public:
 	// Whether the page holding vaddr is read-protected for tracking. Unlocked: a hint that can
 	// be stale by the time the caller acts on it.
 	[[nodiscard]] bool IsReadWatched(uint64_t vaddr) const noexcept;
+
+	// w240: whether the page has exactly one write watcher and no read watcher. Unlocked.
+	[[nodiscard]] static bool HasOneWriteWatcher(uint64_t vaddr) noexcept {
+		const auto* table = ReadWatchView::regions;
+		if (table == nullptr || vaddr >= ReadWatchView::Limit) {
+			return false;
+		}
+		const auto* region = static_cast<const uint8_t*>(__atomic_load_n(table + (vaddr >> ReadWatchView::RegionShift), __ATOMIC_ACQUIRE));
+		return region != nullptr &&
+		       __atomic_load_n(region + ReadWatchView::PagesOffset + ((vaddr & ReadWatchView::RegionMask) >> ReadWatchView::PageShift), __ATOMIC_RELAXED) == 1;
+	}
 
 	// The host protection of [vaddr, vaddr + size) was replaced behind the tracker (a view mapped
 	// again with its own access by a partial unmap, a guest mprotect that allows writes): the

@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_BARRIERREASON_H_
 
 #include <algorithm>
+#include "common/cachedGetenv.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -44,7 +45,7 @@ namespace Libs::Graphics::BarrierReason {
 
 inline bool Enabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_BARRIER_REASON_STATS");
+		const char* value = KYTY_ENV("KYTY_BARRIER_REASON_STATS");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -224,7 +225,7 @@ inline void Report(Shared& shared, double seconds) {
 	const uint64_t frames = shared.frames.exchange(0, std::memory_order_relaxed);
 	const double   f      = frames != 0 ? static_cast<double>(frames) : 1.0;
 	static const size_t top = [] {
-		const char* value = std::getenv("KYTY_BARRIER_REASON_TOP");
+		const char* value = KYTY_ENV("KYTY_BARRIER_REASON_TOP");
 		const auto  n     = value != nullptr ? std::strtoul(value, nullptr, 10) : 0ul;
 		return n != 0 ? static_cast<size_t>(n) : size_t {16};
 	}();

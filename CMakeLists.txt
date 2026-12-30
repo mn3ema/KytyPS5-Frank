@@ -422,6 +422,22 @@ add_custom_command(
 )
 list(APPEND kyty_emulator_src "${dispatch_indirect_groups_shader_header}")
 
+set(rt_bvh_flatten_shader_source "${gpu_tiler_shader_dir}/rt_bvh_flatten.comp")
+set(rt_bvh_flatten_shader_spv "${gpu_tiler_generated_dir}/rt_bvh_flatten.spv")
+set(rt_bvh_flatten_shader_header "${gpu_tiler_generated_dir}/rt_bvh_flatten_spv.h")
+add_custom_command(
+	OUTPUT "${rt_bvh_flatten_shader_header}"
+	COMMAND ${CMAKE_COMMAND} -E make_directory "${gpu_tiler_generated_dir}"
+	COMMAND "${KYTY_GLSLANG_VALIDATOR}" -V --target-env vulkan1.3 -Os
+	        -o "${rt_bvh_flatten_shader_spv}" "${rt_bvh_flatten_shader_source}"
+	COMMAND ${CMAKE_COMMAND} -DINPUT=${rt_bvh_flatten_shader_spv}
+	        -DOUTPUT=${rt_bvh_flatten_shader_header}
+	        -DSYMBOL=RT_BVH_FLATTEN_SPV -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
+	DEPENDS "${rt_bvh_flatten_shader_source}"
+	VERBATIM
+)
+list(APPEND kyty_emulator_src "${rt_bvh_flatten_shader_header}")
+
 set(mesh_indirect_args_shader_source "${gpu_tiler_shader_dir}/mesh_indirect_args.comp")
 set(mesh_indirect_args_shader_spv "${gpu_tiler_generated_dir}/mesh_indirect_args.spv")
 set(mesh_indirect_args_shader_header "${gpu_tiler_generated_dir}/mesh_indirect_args_spv.h")
@@ -674,7 +690,7 @@ if (KYTY_CLANG_CL)
 	set_source_files_properties(${kyty_emulator_src} PROPERTIES COMPILE_FLAGS "-Wno-pragma-pack -Wno-deprecated-declarations -D_TIMESPEC_DEFINED")
 endif()
 
-set(kyty_emulator_link_libraries common Vulkan::Headers fidelityfx_fsr3 spirv-tools-opt spirv-tools SDL3::SDL3-static imgui xxhash FFmpeg::ffmpeg fmt::fmt nlohmann_json::nlohmann_json LibAtrac9 kyty_git_version Zydis::Zydis xbyak::xbyak opus)
+set(kyty_emulator_link_libraries $<$<BOOL:${WIN32}>:kyty_mimalloc> common Vulkan::Headers fidelityfx_fsr3 spirv-tools-opt spirv-tools SDL3::SDL3-static imgui xxhash FFmpeg::ffmpeg fmt::fmt nlohmann_json::nlohmann_json LibAtrac9 kyty_git_version Zydis::Zydis xbyak::xbyak opus)
 
 # Linux system libraries.
 if(LINUX)
@@ -1121,6 +1137,10 @@ if(APPLE AND (CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" OR
 endif()
 
 add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp" ${kyty_emulator_src})
+if(KYTY_PGO_GENERATE)
+	# w229: clang 19 drops the end of BindlessTable::InsertAddressDirectory (an int3 after an erase) in the instrumented LTO build only.
+	set_source_files_properties("${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/bindlessTable.cpp" PROPERTIES COMPILE_OPTIONS "-fno-profile-instr-generate")
+endif()
 configure_macos_guest_address_space(kyty_emulator)
 
 set(KYTY_TROPHY_UNLOCK_SOUND "${CMAKE_CURRENT_SOURCE_DIR}/assets/sounds/trophy-unlock.wav")

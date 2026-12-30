@@ -1,4 +1,6 @@
 #include "graphics/host_gpu/pageManager.h"
+#include "common/cachedGetenv.h"
+#include "graphics/host_gpu/renderer/bookStats.h"
 #include "common/fpsLog.h"
 
 #include "common/alignment.h"
@@ -114,7 +116,7 @@ FaultCensusState* g_fault_census = nullptr; // set once by the first PageManager
 
 bool FaultCensusEnabledSlow() noexcept {
 	static const bool enabled = [] {
-		const char* only = std::getenv("KYTY_PROTECT_STATS");
+		const char* only = KYTY_ENV("KYTY_PROTECT_STATS");
 		return Common::FpsLogDiagnostics() || (only != nullptr && only[0] == '1');
 	}();
 	return enabled;
@@ -234,7 +236,7 @@ std::atomic<uint64_t> g_gap_splits {0};
 // cleared per call). At most 4096.
 uint64_t ProtectGapBytes() noexcept {
 	static const uint64_t bytes = [] {
-		const char*    value = std::getenv("KYTY_PROTECT_GAP");
+		const char*    value = KYTY_ENV("KYTY_PROTECT_GAP");
 		const uint64_t pages = value != nullptr ? std::strtoull(value, nullptr, 10) : 0;
 		if (pages == 0 || SyncToggle::ProtectHelperConfigured() ||
 		    SyncToggle::ProtectHelperAlwaysEnabled()) {
@@ -255,7 +257,7 @@ uint64_t ProtectGapBytes() noexcept {
 // the same before and after it. A difference ends the run with the page.
 bool ProtectVerify() noexcept {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_PROTECT_VERIFY");
+		const char* value = KYTY_ENV("KYTY_PROTECT_VERIFY");
 		const bool  on    = value != nullptr && value[0] == '1';
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 		if (on) {
@@ -331,7 +333,7 @@ bool QueueProtection(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode 
 
 bool LazyReadReleaseEnabled() noexcept {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_LAZY_READ_RELEASE");
+		const char* value = KYTY_ENV("KYTY_LAZY_READ_RELEASE");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -401,8 +403,8 @@ struct PageManager::Impl {
 	static_assert(sizeof(PageState) == 1);
 
 	struct Region {
+		std::array<PageState, REGION_PAGES> pages; // first: ReadWatchView::PagesOffset
 		std::atomic_flag                    lock = ATOMIC_FLAG_INIT;
-		std::array<PageState, REGION_PAGES> pages;
 		// Pages left no-access when their last read watcher went (LazyReadRelease): the host
 		// protection is stricter than the counts ask for until a fault or a new watcher.
 		RegionBits                          stale;
@@ -502,7 +504,7 @@ struct PageManager::Impl {
 		// so the shader disk cache keys on it: turning it on for a play session recompiles every
 		// shader; this switch is not named there.
 		static ProtectStats* stats = [] {
-			const char* only = std::getenv("KYTY_PROTECT_STATS");
+			const char* only = KYTY_ENV("KYTY_PROTECT_STATS");
 			return Common::FpsLogDiagnostics() || (only != nullptr && only[0] == '1')
 			           ? new ProtectStats
 			           : nullptr;
@@ -1218,8 +1220,8 @@ public:
 private:
 	static bool StatsEnabled() noexcept {
 		static const bool enabled = [] {
-			const char* gpu = std::getenv("KYTY_GPU_THREAD_STATS");
-			const char* protect = std::getenv("KYTY_PROTECT_STATS");
+			const char* gpu = KYTY_ENV("KYTY_GPU_THREAD_STATS");
+			const char* protect = KYTY_ENV("KYTY_PROTECT_STATS");
 			return (gpu != nullptr && gpu[0] == '1') || (protect != nullptr && protect[0] == '1');
 		}();
 		return enabled;
@@ -1351,7 +1353,24 @@ void DrainProtectionHelperBeforeToggleOff() noexcept {
 
 static_assert(std::atomic<void*>::is_always_lock_free);
 
+const void* const* ReadWatchView::regions = nullptr;
+
 PageManager::PageManager(): m_impl(std::make_unique<Impl>()) {
+	{ // w239
+		static_assert(sizeof(Impl::PageState) == 1 && sizeof(std::atomic<Impl::Region*>) == sizeof(void*));
+		static_assert(REGION_SIZE == 1ull << ReadWatchView::RegionShift && PAGE_SIZE == 1ull << ReadWatchView::PageShift &&
+		              ADDRESS_SIZE == ReadWatchView::Limit);
+		auto            probe = std::make_unique<Impl::Region>();
+		Impl::PageState state;
+		state.access_watchers = 1;
+		uint8_t byte          = 0;
+		std::memcpy(&byte, &state, 1);
+		if (byte == ReadWatchView::ReadBit && static_cast<const void*>(probe->pages.data()) == static_cast<const void*>(probe.get())) {
+			ReadWatchView::regions = reinterpret_cast<const void* const*>(m_impl->regions.get());
+		} else {
+			std::fprintf(stderr, "[clean-loads] page bits differ: not used\n");
+		}
+	}
 	// [fault-census]: the table exists before the first fault is counted (none is made in a handler).
 	if (FaultCensusEnabledSlow() && g_fault_census == nullptr) {
 		g_fault_census = new FaultCensusState;
@@ -1482,6 +1501,7 @@ void FaultCensus::Report(void* context, Describe describe) {
 }
 
 PageManager::~PageManager() {
+	ReadWatchView::regions = nullptr; // w239
 	DrainProtectionHelper(ProtectDrainReason::Mapping);
 }
 
@@ -1589,6 +1609,8 @@ void PageManager::UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& ma
 	}
 	const auto first = start_range.first;
 	const auto last  = end_range.second;
+	const BookStats::Timer book_timer_(1); // v500
+	BookStats::NoteWatch(base_addr + first * PAGE_SIZE, (last - first) * PAGE_SIZE);
 	if (start_range.second == end_range.second) {
 		m_impl->UpdatePageWatchers<track, is_read>(base_addr + first * PAGE_SIZE,
 		                                           (last - first) * PAGE_SIZE);

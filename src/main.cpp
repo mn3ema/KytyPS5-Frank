@@ -1,4 +1,5 @@
 #include "common/proConfig.h"
+#include "common/cachedGetenv.h"
 #include "common/archive.h"
 #include "common/common.h"
 #include "common/cpuAffinity.h"
@@ -11,6 +12,7 @@
 #include "emulator.h"
 #include "kytyGitVersion.h"
 
+#include <io.h>
 #include <charconv>
 #include <cstdio>
 #include <filesystem>
@@ -681,6 +683,13 @@ static void ApplyFrankOptionDefaults(RunOptions& options) {
 }
 
 static int Main(int argc, char* argv[]) {
+	// w158, KYTY_LOG_TO=<file>: stdout and stderr go to that file, for launchers whose console is lost (Nsight).
+	if (const char* log_to = std::getenv("KYTY_LOG_TO"); log_to != nullptr && log_to[0] != '\0') {
+		if (std::freopen(log_to, "w", stderr) != nullptr) {
+			(void)std::setvbuf(stderr, nullptr, _IONBF, 0);
+			(void)_dup2(_fileno(stderr), _fileno(stdout));
+		}
+	}
 	ApplyFrankEnvironmentDefaults();
 	Common::OptOutOfPowerThrottling();
 	VirtualMemory::Init();
@@ -709,6 +718,7 @@ static int Main(int argc, char* argv[]) {
 		return 0;
 	}
 
+	Common::FreezeEnvironment();
 	Run(options);
 
 	return 0;

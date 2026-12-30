@@ -267,3 +267,13 @@ endif()
 if (CLANG AND MSVC)
 add_subdirectory(winpthread)
 endif()
+
+# w254: the allocator behind the emulator's operator new/delete on Windows (src/graphics/allocStats.cpp). MIT license.
+if(WIN32)
+	add_library(kyty_mimalloc STATIC mimalloc/src/static.c)
+	set_source_files_properties(mimalloc/src/static.c PROPERTIES LANGUAGE CXX)
+	target_include_directories(kyty_mimalloc PUBLIC mimalloc/include)
+	target_compile_definitions(kyty_mimalloc PUBLIC MI_STATIC_LIB PRIVATE MI_BUILD_RELEASE MI_SKIP_COLLECT_ON_EXIT=1)
+	target_link_libraries(kyty_mimalloc PUBLIC psapi advapi32 bcrypt)
+	install(FILES mimalloc/LICENSE DESTINATION "licenses/mimalloc")
+endif()

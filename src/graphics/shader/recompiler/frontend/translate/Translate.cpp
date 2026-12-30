@@ -1,4 +1,6 @@
+#include "graphics/shader/recompiler/ir/RtHw.h"
 #include "common/assert.h"
+#include "common/cachedGetenv.h"
 #include "graphics/shader/recompiler/frontend/translate/Translator.h"
 #include "graphics/shader/shader.h"
 
@@ -942,6 +944,7 @@ void IncludeInstructionVectorRegisters(const Decoder::Instruction& inst, uint32_
 		case Decoder::Opcode::V_CMP_NE_U64:
 		case Decoder::Opcode::V_CMP_GE_U64:
 		case Decoder::Opcode::V_CMPX_NE_I64:
+		case Decoder::Opcode::V_CMPX_LT_U64:
 		case Decoder::Opcode::V_CMPX_LE_U64:
 		case Decoder::Opcode::V_CMPX_NE_U64:
 			include_vector(inst.src0, 2u);
@@ -1469,7 +1472,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	// as KYTY_FORCE_PC; a title-specific stopgap when a game-side multiplier is not applied.
 	static const ForcedResults scaled = [] {
 		ForcedResults result;
-		const char*   value = std::getenv("KYTY_SCALE_PC");
+		const char*   value = KYTY_ENV("KYTY_SCALE_PC");
 		if (value == nullptr) {
 			return result;
 		}
@@ -1487,7 +1490,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	}();
 	static const ForcedResults forced = [] {
 		ForcedResults result;
-		const char*   value = std::getenv("KYTY_FORCE_PC");
+		const char*   value = KYTY_ENV("KYTY_FORCE_PC");
 		if (value == nullptr) {
 			return result;
 		}
@@ -1518,6 +1521,77 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	if (patch_uv.valid && patch_uv.hash == result.shader_hash) {
 		vector_limit = IR::NumVectorRegs;
 	}
+	{ // w131: a VGPR both written and read at the lane one SGPR names is a wave-wide stack.
+		std::vector<std::pair<uint32_t, uint32_t>> pairs;
+		static const bool wave_stack = [] {
+			const char* value = KYTY_ENV("KYTY_RT_WAVE_STACK");
+			return value == nullptr || value[0] != '0';
+		}();
+		if (wave_stack && options.rt_call != nullptr && options.rt_call->role == IR::RtRole::Raygen && options.wave_size == 32u) {
+			for (const auto& write: decoded.instructions) {
+				if (write.opcode != Decoder::Opcode::V_WRITELANE_B32 || write.src1.kind != Decoder::OperandKind::Sgpr ||
+				    write.dst.kind != Decoder::OperandKind::Vgpr) {
+					continue;
+				}
+				const std::pair<uint32_t, uint32_t> pair {static_cast<uint32_t>(write.dst.reg), static_cast<uint32_t>(write.src1.reg)};
+				if (std::ranges::find(pairs, pair) != pairs.end()) {
+					continue;
+				}
+				for (const auto& read: decoded.instructions) {
+					if (read.opcode == Decoder::Opcode::V_READLANE_B32 && read.src0.kind == Decoder::OperandKind::Vgpr &&
+					    read.src1.kind == Decoder::OperandKind::Sgpr && read.src0.reg == pair.first && read.src1.reg == pair.second) {
+						pairs.push_back(pair);
+						break;
+					}
+				}
+			}
+			std::string line;
+			for (const auto& [reg, sgpr]: pairs) {
+				line += " v" + std::to_string(reg) + "[s" + std::to_string(sgpr) + "]";
+			}
+			std::fprintf(stderr, "[rt-stack-array] %016llx:%s\n", static_cast<unsigned long long>(result.shader_hash), line.c_str());
+		}
+		Translator::SetRtStackPairs(std::move(pairs));
+		// w132: VGPRs written by v_writelane only, and used by v_readlane only.
+		std::vector<uint32_t> spills;
+		static const bool keep_spills = [] {
+			const char* value = KYTY_ENV("KYTY_RT_KEEP_SPILLS");
+			return value == nullptr || value[0] != '0';
+		}();
+		if (keep_spills && options.rt_call != nullptr && options.rt_call->role == IR::RtRole::Raygen) {
+			std::vector<bool> written(256), other(256);
+			for (const auto& inst: decoded.instructions) {
+				const bool write = inst.opcode == Decoder::Opcode::V_WRITELANE_B32;
+				const bool read  = inst.opcode == Decoder::Opcode::V_READLANE_B32;
+				if (inst.dst.kind == Decoder::OperandKind::Vgpr && inst.dst.reg < 256u) {
+					if (write) {
+						written[inst.dst.reg] = true;
+					} else {
+						for (uint32_t i = 0; i < std::max(inst.data_dwords, 1u) && inst.dst.reg + i < 256u; i++) {
+							other[inst.dst.reg + i] = true;
+						}
+					}
+				}
+				if (!read) {
+					for (const auto* src: {&inst.src0, &inst.src1, &inst.src2}) {
+						if (src->kind == Decoder::OperandKind::Vgpr && src->reg < 256u) {
+							other[src->reg] = true;
+						}
+					}
+				}
+			}
+			std::string line;
+			for (uint32_t reg = 0; reg < 256u; reg++) {
+				if (written[reg] && !other[reg]) {
+					spills.push_back(reg);
+					line += " v" + std::to_string(reg);
+				}
+			}
+			std::fprintf(stderr, "[rt-spills] %016llx kept across the call:%s\n",
+			             static_cast<unsigned long long>(result.shader_hash), line.c_str());
+		}
+		Translator::SetRtSpillRegs(std::move(spills));
+	}
 	for (const auto& cfg_block: cfg.blocks) {
 		const auto typed_index = block_indices.at(cfg_block.id);
 		Translator translator(result, result.blocks[typed_index], vector_limit, flush_f32_inputs);
@@ -1545,7 +1619,14 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				// Sentinel grey 0.25: pixels whose path skips the probed instruction.
 				translator.ForceVectorRegisters(ProbeVgpr, {0x3e800000u, 0x3e800000u, 0x3e800000u});
 			}
+			if (options.rt_call != nullptr && options.rt_call->role == IR::RtRole::Raygen && IR::RtHwEnabled() &&
+			    result.shader_hash == IR::RtHwShader && instruction.pc == IR::RtHwTracePc) {
+				translator.EmitRtHwTrace(); // w31: then the patched branch (pipelineCache.cpp)
+			}
 			if (options.rt_call != nullptr) {
+				if (options.rt_call->role == IR::RtRole::Raygen) {
+					translator.EmitRtProbes(instruction.pc); // w108
+				}
 				if (options.rt_call->role == IR::RtRole::Raygen && instruction.pc == options.rt_call->call_pc) {
 					translator.EmitCallableCall(*options.rt_call);
 					continue;

@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_COMMON_FLOORSTATS_H_
 
 #include <atomic>
+#include "common/cachedGetenv.h"
 #include <cstdint>
 #include <cstdlib>
 
@@ -14,7 +15,7 @@ namespace Common::FloorStats {
 
 [[nodiscard]] inline bool Enabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_FLOOR_LOG");
+		const char* value = KYTY_ENV("KYTY_FLOOR_LOG");
 		return value != nullptr && value[0] != '0';
 	}();
 	return enabled;
@@ -60,6 +61,8 @@ struct Counters {
 	std::atomic<uint64_t> amm_batches {0};       // the game's map/unmap batches (any thread)
 	std::atomic<uint64_t> amm_batch_ns {0};      //   time in them
 	std::atomic<uint64_t> amm_wait_ns {0};       //   of it: waiting on an address or a counter
+	std::atomic<uint64_t> aspace_wait_ns {0};     // protection changes waiting for the address-space lock (w247)
+	std::atomic<uint64_t> aspace_wait_gpu_ns {0}; //   of it on the GPU thread
 	std::atomic<uint64_t> buf_created {0};       // guest buffers made (a new range, or a merge of older ones)
 	std::atomic<uint64_t> buf_created_bytes {0};
 	// Which wall binds (review 9, 11-16): the stages behind the GPU thread, per second in [floor].

@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/drawPipe.h"
+#include "common/cachedGetenv.h"
 
 #include "common/assert.h"
 #include "common/cpuAffinity.h"
@@ -107,6 +108,7 @@ void RunPacket(Pipe& pipe, Packet& packet) {
 
 void StageBMain(Pipe* pipe) {
 	KYTY_PROFILER_THREAD("Thread_GpuDraw");
+	Libs::Graphics::HeapOwnThread(); // w258
 	Common::PreferPerformanceCores("GPU draw thread (KYTY_DRAW_PIPE)");
 	Common::RaiseGpuThreadPriority();
 	Common::Sampler::RegisterCurrentThread("gpu-draw");
@@ -209,7 +211,7 @@ void MaybeLog(Pipe& pipe) {
 
 bool Enabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_DRAW_PIPE");
+		const char* value = KYTY_ENV("KYTY_DRAW_PIPE");
 		if (value == nullptr || value[0] != '1') {
 			return false;
 		}
@@ -353,7 +355,7 @@ bool HasPendingWrites() {
 
 bool RangesEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_DRAW_PIPE_RANGES");
+		const char* value = KYTY_ENV("KYTY_DRAW_PIPE_RANGES");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;

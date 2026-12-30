@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/samplerCache.h"
+#include "common/cachedGetenv.h"
 
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -136,7 +137,7 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool intege
 	sampler_info.maxLod                  = max_lod;
 	// KYTY_FORCE_MIP0=1: diagnostic, every sampler reads only the top mip (is a surface flat
 	// because of the LOD it samples at?).
-	static const bool force_mip0 = std::getenv("KYTY_FORCE_MIP0") != nullptr;
+	static const bool force_mip0 = KYTY_ENV("KYTY_FORCE_MIP0") != nullptr;
 	if (force_mip0) {
 		sampler_info.minLod     = 0.0f;
 		sampler_info.maxLod     = 0.0f;
@@ -163,6 +164,16 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool intege
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess || vk_sampler == nullptr);
 
 	m_samplers.emplace(key, vk_sampler);
+	// w94: every sampler the emulator makes ([sampler-new]): the RT device losses fault in a callable's
+	// sample, and a compare or unnormalized sampler used by a plain or array sample is undefined.
+	std::fprintf(stderr,
+	             "[sampler-new] #%zu %p unnorm=%d compare=%d aniso=%.0f min/mag/mip=%d/%d/%d lod=%.2f-%.2f border=%d "
+	             "words=%08x %08x %08x %08x\n",
+	             m_samplers.size(), static_cast<void*>(static_cast<VkSampler>(vk_sampler)),
+	             sampler_info.unnormalizedCoordinates ? 1 : 0, sampler_info.compareEnable ? 1 : 0, aniso_ratio,
+	             static_cast<int>(sampler_info.minFilter), static_cast<int>(sampler_info.magFilter),
+	             static_cast<int>(sampler_info.mipmapMode), sampler_info.minLod, sampler_info.maxLod,
+	             static_cast<int>(sampler_info.borderColor), r.fields[0], r.fields[1], r.fields[2], r.fields[3]);
 	return vk_sampler;
 }
 

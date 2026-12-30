@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/frontend/translate/Translator.h"
+#include "common/cachedGetenv.h"
 #include <cstdlib>
 
 #include <array>
@@ -339,7 +340,7 @@ void Translator::V_MBCNT_U32_B32(const Decoder::Instruction& inst, bool low) {
 	// export a position (strand geometry exploded). Wrapping the lane index at 32 keeps them
 	// all active; on a 32-wide subgroup it changes nothing. KYTY_VS_LANE_WRAP32=0 turns it off.
 	static const bool wrap_lane32 = [] {
-		const char* value = std::getenv("KYTY_VS_LANE_WRAP32");
+		const char* value = KYTY_ENV("KYTY_VS_LANE_WRAP32");
 		return value == nullptr || value[0] != '0';
 	}();
 	auto lane = IR::U32(ir.Emit(IR::ValueOpcode::LaneId));
@@ -395,6 +396,25 @@ void Translator::S_QUADMASK_B64(const Decoder::Instruction& inst) {
 	const auto result = ir.ConstructU64(quads, IR::U32(IR::Value(0u)));
 	WriteOperand(DestinationOperand(inst), result);
 	ir.SetScc(IR::U1(ir.Emit(IR::ValueOpcode::INotEqual64, {result, IR::Value(uint64_t {0})})));
+}
+
+void Translator::S_QUADMASK_B32(const Decoder::Instruction& inst) {
+	const auto compact = [&](IR::U32 value) {
+		auto bits = ir.BitwiseOr(value, ir.ShiftRightLogical(value, IR::U32(IR::Value(1u))));
+		bits      = ir.BitwiseOr(bits, ir.ShiftRightLogical(bits, IR::U32(IR::Value(2u))));
+		bits      = ir.BitwiseAnd(bits, IR::U32(IR::Value(0x11111111u)));
+		bits = ir.BitwiseAnd(ir.BitwiseOr(bits, ir.ShiftRightLogical(bits, IR::U32(IR::Value(3u)))),
+		                     IR::U32(IR::Value(0x03030303u)));
+		bits = ir.BitwiseAnd(ir.BitwiseOr(bits, ir.ShiftRightLogical(bits, IR::U32(IR::Value(6u)))),
+		                     IR::U32(IR::Value(0x000f000fu)));
+		return ir.BitwiseAnd(
+		    ir.BitwiseOr(bits, ir.ShiftRightLogical(bits, IR::U32(IR::Value(12u)))),
+		    IR::U32(IR::Value(0xffu)));
+	};
+	// Each quad of the 32 lane bits collapses to one bit: 8 result bits.
+	const auto quads = compact(ReadU32(inst.src0));
+	WriteOperand(DestinationOperand(inst), quads);
+	ir.SetScc(ir.INotEqual(quads, IR::U32(IR::Value(0u))));
 }
 
 void Translator::BFM_B32(const Decoder::Instruction& inst) {

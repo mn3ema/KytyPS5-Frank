@@ -60,7 +60,7 @@ constexpr Vop2OpcodeInfo VOP2_OPCODE_LIST[] = {
     {0x23u, Opcode::V_MBCNT_LO_U32_B32},
     {0x24u, Opcode::V_MBCNT_HI_U32_B32},
     {0x25u, Opcode::V_ADD_NC_U32, Vop2SdwaProfile::IntegerPartialDestination},
-    {0x28u, Opcode::V_ADDC_U32, Vop2SdwaProfile::IntegerFullDestination},
+    {0x28u, Opcode::V_ADDC_U32, Vop2SdwaProfile::IntegerPartialDestination},
     {0x29u, Opcode::V_SUB_CO_CI_U32},
     {0x2au, Opcode::V_SUBREV_CO_CI_U32},
     {0x26u, Opcode::V_SUB_NC_U32, Vop2SdwaProfile::IntegerPartialDestination},
@@ -270,12 +270,12 @@ constexpr VopcOpcodeInfo VOPC_OPCODE_LIST[] = {
     {0xd6u, Opcode::V_CMPX_GE_U32},        {0xe1u, Opcode::V_CMP_LT_U64, false},
     {0xe2u, Opcode::V_CMP_EQ_U64, false},  {0xe3u, Opcode::V_CMP_LE_U64, false},
     {0xe4u, Opcode::V_CMP_GT_U64, false},  {0xe5u, Opcode::V_CMP_NE_U64, false},
-    {0xe6u, Opcode::V_CMP_GE_U64, false},  {0xf3u, Opcode::V_CMPX_LE_U64, false},
+    {0xe6u, Opcode::V_CMP_GE_U64, false},  {0xf3u, Opcode::V_CMPX_LE_U64, false}, {0xf1u, Opcode::V_CMPX_LT_U64, false},
     {0xf5u, Opcode::V_CMPX_NE_U64, false}, {0xc9u, Opcode::V_CMP_LT_F16},
     {0xcau, Opcode::V_CMP_EQ_F16},         {0xcbu, Opcode::V_CMP_LE_F16},
     {0xccu, Opcode::V_CMP_GT_F16},         {0xcdu, Opcode::V_CMP_LG_F16},
     {0xceu, Opcode::V_CMP_GE_F16},         {0xe9u, Opcode::V_CMP_NGE_F16},
-    {0xebu, Opcode::V_CMP_NGT_F16},
+    {0xebu, Opcode::V_CMP_NGT_F16},        {0xecu, Opcode::V_CMP_NLE_F16},
     {0xedu, Opcode::V_CMP_NEQ_F16},        {0xeeu, Opcode::V_CMP_NLT_F16},
     {0xd9u, Opcode::V_CMPX_LT_F16},        {0xdau, Opcode::V_CMPX_EQ_F16},
     {0xdbu, Opcode::V_CMPX_LE_F16},        {0xdcu, Opcode::V_CMPX_GT_F16},
@@ -348,6 +348,8 @@ constexpr OpcodeMap VOP3_OPCODE_LIST[] = {
     {0x346u, Opcode::V_LSHL_ADD_U32},
     {0x347u, Opcode::V_ADD_LSHL_U32},
     {0x35eu, Opcode::V_MAD_I16},
+    {0x342u, Opcode::V_INTERP_P1LL_F16},
+    {0x35au, Opcode::V_INTERP_P2_F16},
     {0x360u, Opcode::V_READLANE_B32},
     {0x361u, Opcode::V_WRITELANE_B32},
     {0x362u, Opcode::V_LDEXP_F32},
@@ -905,6 +907,7 @@ bool IsVopcFloatCompareOpcode(Opcode opcode) {
 		case Opcode::V_CMP_GE_F16:
 		case Opcode::V_CMP_NGE_F16:
 		case Opcode::V_CMP_NGT_F16:
+		case Opcode::V_CMP_NLE_F16:
 		case Opcode::V_CMP_NEQ_F16:
 		case Opcode::V_CMP_NLT_F16:
 		case Opcode::V_CMPX_LT_F16:
@@ -1491,6 +1494,10 @@ bool HasUnsupportedNativeVop3Modifiers(Opcode opcode, bool permlane, bool mad_mi
 		return clamp != 0u || omod != 0u || neg != 0u;
 	}
 	switch (opcode) {
+		case Opcode::V_INTERP_P1LL_F16:
+		case Opcode::V_INTERP_P2_F16:
+			// op_sel[3] picks the destination half; nothing else is modelled.
+			return abs != 0u || (op_sel & 0x7u) != 0u || clamp != 0u || omod != 0u || neg != 0u;
 		case Opcode::V_LDEXP_F32: return (abs & ~1u) != 0u || op_sel != 0u || (neg & ~1u) != 0u;
 		case Opcode::V_CNDMASK_B32:
 			return (abs & ~0x3u) != 0u || op_sel != 0u || clamp != 0u || omod != 0u ||
@@ -1549,6 +1556,7 @@ bool IsVopcCompareExec(Opcode opcode) {
 		case Opcode::V_CMPX_NE_U32:
 		case Opcode::V_CMPX_GE_U32:
 		case Opcode::V_CMPX_NE_I64:
+		case Opcode::V_CMPX_LT_U64:
 		case Opcode::V_CMPX_LE_U64:
 		case Opcode::V_CMPX_NE_U64:
 		case Opcode::V_CMPX_LT_I16:
@@ -1736,6 +1744,24 @@ void DecodeVop3(uint32_t pc, std::span<const uint32_t> code, uint32_t word_index
 	if (inst.opcode == Opcode::V_NOP) {
 		inst.dst.kind  = OperandKind::Null;
 		inst.src_count = 0;
+		return;
+	}
+	if (inst.opcode == Opcode::V_INTERP_P1LL_F16 || inst.opcode == Opcode::V_INTERP_P2_F16) {
+		// Same layout as VINTRP: src0 = I/J VGPR, src1 = attr, src2 = chan. SRC0 packs
+		// {attr_word[8], attr_chan[7:6], attr[5:0]}; attr_word selects the high f16 of the dword.
+		DecodeVectorGpr(vdst, inst.dst);
+		DecodeScalarSource(src1, pc, inst.src0);
+		const uint32_t attr  = src0 & 0x3fu;
+		const uint32_t chan  = (src0 >> 6u) & 0x3u;
+		inst.src1.kind       = OperandKind::IntegerInlineConstant;
+		inst.src1.value      = attr;
+		inst.src1.signed_val = static_cast<int32_t>(attr);
+		inst.src1.op_sel     = (src0 & 0x100u) != 0u;
+		inst.src2.kind       = OperandKind::IntegerInlineConstant;
+		inst.src2.value      = chan;
+		inst.src2.signed_val = static_cast<int32_t>(chan);
+		inst.src_count       = 3;
+		inst.dst.sdwa_sel    = (op_sel & 0x8u) != 0u ? 5u : 4u;
 		return;
 	}
 	if (compare_exec) {

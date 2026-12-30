@@ -9,7 +9,26 @@
 namespace Libs::Graphics::ShaderRecompiler::IR {
 namespace {
 
+// w89: the program being collected, so a failure names it (shader hash, stage, exports).
+thread_local const Program* g_collecting = nullptr;
+
 [[noreturn]] void Fail(std::string_view message) {
+	if (const auto* program = g_collecting; program != nullptr) {
+		std::fprintf(stderr, "[info-collect-fail] shader %016llx stage %u: %s (%zu exports, %zu memory infos, %zu blocks)\n",
+		             static_cast<unsigned long long>(program->shader_hash), static_cast<uint32_t>(program->stage),
+		             std::string(message).c_str(), program->export_info.size(), program->memory_info.size(),
+		             program->blocks.size());
+		for (const auto* block: program->blocks) {
+			for (const auto& inst: *block) {
+				if (inst.GetOpcode() == ValueOpcode::SetAttribute) {
+					const auto flags = inst.Flags<ExportFlags>();
+					std::fprintf(stderr, "[info-collect-fail]   SetAttribute export %u pc 0x%x%s\n", flags.index, flags.pc,
+					             flags.index >= program->export_info.size() ? "  <- out of range" : "");
+				}
+			}
+		}
+		std::fflush(stderr);
+	}
 	EXIT("shader info collection failed: %s", std::string(message).c_str());
 	std::abort();
 }
@@ -79,6 +98,11 @@ void ValidateValueReferences(const Program& program, ShaderStageInputInfo input_
 	for (const auto* block: program.blocks) {
 		for (const auto& inst: *block) {
 			switch (inst.GetOpcode()) {
+				case ValueOpcode::GetAttributeF16:
+					if (program.stage != ShaderType::Pixel || !inst.Arg(2).IsImmediate()) {
+						return Fail("f16 attribute reference is invalid");
+					}
+					[[fallthrough]];
 				case ValueOpcode::GetAttribute: {
 					if (!inst.Arg(0).IsImmediate() || inst.Arg(0).GetType() != Type::U32 ||
 					    !inst.Arg(1).IsImmediate() || inst.Arg(1).GetType() != Type::U32) {
@@ -219,6 +243,12 @@ void CollectPixelInputs(const Program& program, const ShaderPixelInputInfo* pixe
 		for (const auto& inst: *block) {
 			if (inst.GetOpcode() == ValueOpcode::GetAttribute) {
 				interpolated[inst.Arg(0).U32()] = true;
+			} else if (inst.GetOpcode() == ValueOpcode::GetAttributeF16) {
+				// Packed f16 halves cannot be blended as one f32: smooth inputs blend the unpacked
+				// vertices; flat inputs unpack the provoking vertex.
+				const auto input    = inst.Arg(0).U32();
+				interpolated[input] = true;
+				per_vertex[input]   = per_vertex[input] || !ShaderPixelParameterIsFlat(*pixel, input);
 			} else if (inst.GetOpcode() == ValueOpcode::GetInterpolationParameter) {
 				const auto input = inst.Arg(0).U32();
 				const auto mode  = inst.Arg(2).U32();
@@ -407,6 +437,7 @@ void CollectOutputs(const Program& program, ShaderStageInputInfo input_info, Sha
 } // namespace
 
 void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
+	g_collecting = &program; // w89 (Fail names the program)
 	if (!program.resource_tracking_complete || program.shader_info_complete) {
 		return Fail(!program.resource_tracking_complete ? "shader resources were not tracked"
 		                                                : "shader info already collected");

@@ -226,6 +226,7 @@ uint32_t              EmitReadLane(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitWriteLane(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitPermlane16U32(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitGetAttribute(ValueEmitContext& ctx, const IR::Inst& inst);
+uint32_t              EmitGetAttributeF16(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitGetInterpolationParameter(ValueEmitContext& ctx, const IR::Inst& inst);
 void                  EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitGetShaderBase(ValueEmitContext& ctx);
@@ -234,7 +235,12 @@ uint32_t              EmitReadClockRealtime64(ValueEmitContext& ctx);
 uint32_t              EmitPayloadLoad(ValueEmitContext& ctx, const IR::Inst& inst);
 void                  EmitPayloadStore(ValueEmitContext& ctx, const IR::Inst& inst);
 void                  EmitExecuteCallable(ValueEmitContext& ctx, const IR::Inst& inst);
+void                  EmitRtProbe(ValueEmitContext& ctx, const IR::Inst& inst); // w108
+uint32_t              EmitRtStackLoad(ValueEmitContext& ctx, const IR::Inst& inst); // w131
+void                  EmitRtStackStore(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitRtCallableIndex(ValueEmitContext& ctx, const IR::Inst& inst);
+void                  EmitRtHwTrace(ValueEmitContext& ctx, const IR::Inst& inst); // w31
+uint32_t              EmitRtHwResult(ValueEmitContext& ctx, const IR::Inst& inst);
 inline constexpr auto EmitGetSrtResource     = EmitVoid;
 inline constexpr auto EmitGetBufferResource  = EmitGetSrtResource;
 inline constexpr auto EmitGetAddressResource = EmitGetSrtResource;

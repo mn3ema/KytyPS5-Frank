@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_SHADER_RECOMPILER_IR_LOOPGUARD_H_
 
 #include <cstdint>
+#include "common/cachedGetenv.h"
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -17,7 +18,7 @@ namespace Libs::Graphics::ShaderRecompiler::IR {
 // The binding layout (BindingLayout::loop_guard) and the SPIR-V emitter both ask here. Both
 // variables are read in the recompiler's sources, so they are part of the shader cache key.
 inline bool LoopGuardApplies(uint64_t shader_hash) {
-	static const char* const list = std::getenv("KYTY_LOOP_GUARD_HASHES");
+	static const char* const list = KYTY_ENV("KYTY_LOOP_GUARD_HASHES");
 	if (list == nullptr || list[0] == '\0') {
 		return false;
 	}
@@ -72,12 +73,12 @@ inline uint32_t LoopGuardParseLimit(const char* text, uint64_t shader_hash, uint
 }
 
 inline uint32_t LoopGuardLimit(uint64_t shader_hash) {
-	static const char* const text = std::getenv("KYTY_LOOP_GUARD_LIMIT");
+	static const char* const text = KYTY_ENV("KYTY_LOOP_GUARD_LIMIT");
 	return LoopGuardParseLimit(text, shader_hash, 1u << 16u);
 }
 
 inline uint32_t LoopGuardReport(uint64_t shader_hash) {
-	static const char* const text = std::getenv("KYTY_LOOP_GUARD_REPORT");
+	static const char* const text = KYTY_ENV("KYTY_LOOP_GUARD_REPORT");
 	return LoopGuardParseLimit(text, shader_hash, LoopGuardLimit(shader_hash));
 }
 

@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/cachedGetenv.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
@@ -368,11 +369,11 @@ void Presenter::Frame::Clear(CommandBuffer& command_buffer, const vk::ClearColor
 class FrameDump final {
 public:
 	static std::unique_ptr<FrameDump> FromEnvironment(GraphicContext& graphics) {
-		const char* folder = std::getenv("KYTY_FRAME_DUMP");
+		const char* folder = KYTY_ENV("KYTY_FRAME_DUMP");
 		if (folder == nullptr || *folder == '\0') {
 			return nullptr;
 		}
-		const char* every    = std::getenv("KYTY_FRAME_DUMP_EVERY");
+		const char* every    = KYTY_ENV("KYTY_FRAME_DUMP_EVERY");
 		const int   parsed   = every != nullptr ? std::atoi(every) : 0;
 		const int   interval = parsed > 0 ? parsed : 15;
 		std::error_code error;
@@ -549,7 +550,7 @@ public:
 	static constexpr uint32_t Width = 128, Height = 72, CellsX = 16, CellsY = 9, Slots = 4;
 
 	static std::unique_ptr<FrameProbe> FromEnvironment(GraphicContext& graphics) {
-		const char* value = std::getenv("KYTY_FRAME_PROBE");
+		const char* value = KYTY_ENV("KYTY_FRAME_PROBE");
 		if (value == nullptr || value[0] != '1') {
 			return nullptr;
 		}
@@ -914,7 +915,7 @@ void Swapchain::Create() {
 	// reported on an RX 7900 XT, Immediate and Fifo present fine). KYTY_AMD_MAILBOX=1 keeps it.
 	if (create_info.presentMode == vk::PresentModeKHR::eMailbox &&
 	    graphics.GetPhysicalDeviceProperties().vendorID == 0x1002u) {
-		const char* keep = std::getenv("KYTY_AMD_MAILBOX");
+		const char* keep = KYTY_ENV("KYTY_AMD_MAILBOX");
 		if (keep == nullptr || keep[0] != '1') {
 			LOGF("AMD GPU: presenting with Fifo instead of Mailbox (KYTY_AMD_MAILBOX=1 keeps "
 			     "Mailbox)\n");
@@ -1102,7 +1103,7 @@ namespace {
 // overlay layers use the same rectangle. Off: the frame fills the window, as before.
 bool KeepAspect() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_KEEP_ASPECT");
+		const char* value = KYTY_ENV("KYTY_KEEP_ASPECT");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;

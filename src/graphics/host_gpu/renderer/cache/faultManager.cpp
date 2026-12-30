@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 
 #include "common/assert.h"
+#include "common/cachedGetenv.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "gpu_tiler_shaders/fault_buffer_process_spv.h"
@@ -209,12 +210,27 @@ void FaultManager::ProcessFaultBufferImpl(ShaderFaultReport* report) {
 		if (report != nullptr) {
 			report->page_count = faults[0];
 			report->trap       = trap;
-		} else if (faults[0] != 0) {
-			m_unattributed_faults.fetch_add(1, std::memory_order_release);
 		}
 		// The parser's counter can exceed its bounded output array. Never consume
 		// unrecorded addresses as pages (or read beyond the mapped readback area).
 		const auto count = std::min<uint64_t>(faults[0], MaxPageFaults - 1);
+		if (report == nullptr && faults[0] != 0) {
+			// w50: reads of the null page (a guest null pointer + small offset; the RT reflection
+			// shader e6d76d24 makes a few a second) can never be made resident and change nothing:
+			// they no longer re-arm dispatch recovery, which saved ~20 GB/s of buffers with RT on.
+			// KYTY_FAULT_NULL_COUNTS=1: count them, as before.
+			static const bool null_counts = [] {
+				const char* value = KYTY_ENV("KYTY_FAULT_NULL_COUNTS");
+				return value != nullptr && value[0] == '1';
+			}();
+			bool only_null = !null_counts && faults[0] == count;
+			for (uint32_t index = 1; only_null && index <= count; ++index) {
+				only_null = BufferCache::GuestAddress(faults[index]) < 0x10000u;
+			}
+			if (!only_null) {
+				m_unattributed_faults.fetch_add(1, std::memory_order_release);
+			}
+		}
 		if (faults[0] > count) {
 			LOGF("GPU page-fault report truncated: %" PRIu64 " entries, %" PRIu64 " recorded\n",
 			     faults[0], count);
@@ -226,6 +242,9 @@ void FaultManager::ProcessFaultBufferImpl(ShaderFaultReport* report) {
 		}
 		fault_ranges.ForEach([this, report](uint64_t start, uint64_t end) {
 			EXIT_IF(end - start > std::numeric_limits<uint32_t>::max());
+			if (end <= 0x10000u) {
+				return; // w70: the null page can never be made resident (see only_null above)
+			}
 			const auto id = m_buffer_cache.FindBuffer(start, end - start);
 			// Window buffers: the faulting pages become resident (page-table entries) now.
 			m_buffer_cache.MakeRangeResident(start, end - start);
@@ -253,6 +272,9 @@ void FaultManager::ProcessFaultBufferImpl(ShaderFaultReport* report) {
 		});
 		if (report != nullptr) {
 			fault_ranges.ForEach([this](uint64_t start, uint64_t end) {
+				if (end <= 0x10000u) {
+					return; // w70: the null page
+				}
 				m_buffer_cache.SynchronizeBuffersInRange(start, end - start);
 			});
 		}

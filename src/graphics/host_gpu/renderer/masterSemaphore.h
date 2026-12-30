@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_MASTERSEMAPHORE_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_MASTERSEMAPHORE_H_
 
+#include <source_location>
 #include "common/common.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
@@ -29,9 +30,10 @@ public:
 	[[nodiscard]] vk::Semaphore Handle() const noexcept { return m_semaphore; }
 
 	void Refresh();
-	void Wait(uint64_t tick);
+	// site: the caller, for KYTY_WAIT_STATS (waitStats.h).
+	void Wait(uint64_t tick, std::source_location site = std::source_location::current());
 	// Waits at most timeout_ns for the GPU to reach tick; true when it has.
-	bool WaitFor(uint64_t tick, uint64_t timeout_ns);
+	bool WaitFor(uint64_t tick, uint64_t timeout_ns, std::source_location site = std::source_location::current());
 
 private:
 	GraphicContext&       m_graphics;

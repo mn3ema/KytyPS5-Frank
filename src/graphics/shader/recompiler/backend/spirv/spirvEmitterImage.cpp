@@ -1,4 +1,8 @@
+#include <functional>
+#include <atomic>
+#include <cstdio>
 #include "graphics/guest_gpu/gpu_format.h"
+#include "common/cachedGetenv.h"
 #include "graphics/shader/recompiler/ir/BindlessBindings.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
@@ -1016,16 +1020,16 @@ uint32_t StoreTexel(ValueEmitContext& ctx, const IR::MemoryInfo& mem, uint32_t d
 // probe); also off with KYTY_KEY_CAPTURE.
 static bool BindlessFeedbackSparse() {
 	static const bool enabled = [] {
-		if (const char* value = std::getenv("KYTY_BINDLESS_FEEDBACK_SPARSE");
+		if (const char* value = KYTY_ENV("KYTY_BINDLESS_FEEDBACK_SPARSE");
 		    value != nullptr && value[0] == '0') {
 			return false;
 		}
-		const char* evict = std::getenv("KYTY_BINDLESS_EVICT");
+		const char* evict = KYTY_ENV("KYTY_BINDLESS_EVICT");
 		if (evict == nullptr || evict[0] != '0') {
 			return false;
 		}
-		return std::getenv("KYTY_DUMP_TEXTURES_TRIGGER") == nullptr &&
-		       std::getenv("KYTY_KEY_CAPTURE") == nullptr;
+		return KYTY_ENV("KYTY_DUMP_TEXTURES_TRIGGER") == nullptr &&
+		       KYTY_ENV("KYTY_KEY_CAPTURE") == nullptr;
 	}();
 	return enabled;
 }
@@ -1035,6 +1039,40 @@ static bool BindlessFeedbackSparse() {
 // the texture is pending, slot 0 (the placeholder). A pending key is flagged in the feedback
 // buffer for the host to resolve; every lane that reads an entry sees the same translation, so
 // the store never races with a different value.
+// w157, KYTY_BINDLESS_FIRST=1: a lookup's later candidates are read only when the first is not the one
+// (nearly always it is); before, all four were read and compared at every texture access.
+static uint32_t BindlessProbeEarly(EmitterState& state, const std::function<uint32_t(uint32_t, uint32_t&)>& probe,
+                                   uint32_t count, uint32_t& found) {
+	const auto u32 = TypeU32(state);
+	uint32_t   first_match = 0;
+	const auto first       = probe(0u, first_match);
+	constexpr uint32_t Hit = 0x80000000u;
+	const auto packed = [&](uint32_t match, uint32_t value, uint32_t otherwise) {
+		return Select(state, u32, match, Binary(state, spv::OpBitwiseOr, u32, value, ConstantU32(state, Hit)), otherwise);
+	};
+	const auto start  = packed(first_match, first, ConstantU32(state, 0u));
+	const auto result = EmitValueOrDefaultIfCondition(
+	    state, Unary(state, spv::OpLogicalNot, TypeBool(state), first_match), u32, start, [&]() {
+		    auto best = ConstantU32(state, 0u);
+		    for (uint32_t i = 1; i < count; i++) {
+			    uint32_t   match = 0;
+			    const auto value = probe(i, match);
+			    best             = packed(match, value, best);
+		    }
+		    return best;
+	    });
+	found = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), result, ConstantU32(state, Hit));
+	return Binary(state, spv::OpBitwiseAnd, u32, result, ConstantU32(state, Hit - 1u));
+}
+
+static bool BindlessFirst() {
+	static const bool enabled = [] {
+		const char* value = KYTY_ENV("KYTY_BINDLESS_FIRST");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+
 static uint32_t BindlessSlot(ValueEmitContext& ctx, const IR::ImageResource& image, uint32_t image_index,
                              IR::Value image_arg) {
 	auto&       state  = ctx.state;
@@ -1101,7 +1139,7 @@ static uint32_t BindlessSlot(ValueEmitContext& ctx, const IR::ImageResource& ima
 		const auto directory = IR::BindlessValueDirectoryBase + binding * IR::BindlessValueWords;
 		uint32_t   found     = 0;
 		uint32_t   entry     = ConstantU32(state, 0u);
-		for (uint32_t probe = 0; probe < IR::BindlessAddressProbes; probe++) {
+		const auto compare   = [&](uint32_t probe, uint32_t& matched) {
 			const auto slot = Binary(state, spv::OpBitwiseAnd, u32,
 			                         Binary(state, spv::OpIAdd, u32, h, ConstantU32(state, probe)), mask);
 			const auto word = Binary(state, spv::OpIAdd, u32,
@@ -1114,7 +1152,16 @@ static uint32_t BindlessSlot(ValueEmitContext& ctx, const IR::ImageResource& ima
 				const auto same = Binary(state, spv::OpIEqual, boolean, e, words[i]);
 				match = match == 0 ? same : Binary(state, spv::OpLogicalAnd, boolean, match, same);
 			}
-			const auto next = state.builder.AllocateId();
+			matched = match;
+			return slot;
+		};
+		if (BindlessFirst()) {
+			entry = BindlessProbeEarly(state, compare, IR::BindlessAddressProbes, found);
+		}
+		for (uint32_t probe = 0; probe < IR::BindlessAddressProbes && !BindlessFirst(); probe++) {
+			uint32_t   match = 0;
+			const auto slot  = compare(probe, match);
+			const auto next  = state.builder.AllocateId();
 			state.builder.AddFunction(spv::OpSelect, u32, next, match, slot, entry);
 			entry = next;
 			found = found == 0 ? match : Binary(state, spv::OpLogicalOr, boolean, found, match);
@@ -1195,7 +1242,7 @@ static uint32_t BindlessSlot(ValueEmitContext& ctx, const IR::ImageResource& ima
 		h                = Binary(state, spv::OpBitwiseAnd, u32, h, mask);
 		uint32_t found   = 0;
 		uint32_t region  = ConstantU32(state, 0u);
-		for (uint32_t probe = 0; probe < IR::BindlessAddressProbes; probe++) {
+		const auto compare = [&](uint32_t probe, uint32_t& matched) {
 			const auto slot  = Binary(state, spv::OpBitwiseAnd, u32,
 			                          Binary(state, spv::OpIAdd, u32, h, ConstantU32(state, probe)), mask);
 			const auto word  = Binary(state, spv::OpIAdd, u32,
@@ -1213,7 +1260,16 @@ static uint32_t BindlessSlot(ValueEmitContext& ctx, const IR::ImageResource& ima
 			                    Binary(state, spv::OpIEqual, boolean, e_high, high));
 			match      = Binary(state, spv::OpLogicalAnd, boolean, match,
 			                    Binary(state, spv::OpIEqual, boolean, e_tag, tag));
-			const auto next = state.builder.AllocateId();
+			matched = match;
+			return e_reg;
+		};
+		if (BindlessFirst()) {
+			region = BindlessProbeEarly(state, compare, IR::BindlessAddressProbes, found);
+		}
+		for (uint32_t probe = 0; probe < IR::BindlessAddressProbes && !BindlessFirst(); probe++) {
+			uint32_t   match = 0;
+			const auto e_reg = compare(probe, match);
+			const auto next  = state.builder.AllocateId();
 			state.builder.AddFunction(spv::OpSelect, u32, next, match, e_reg, region);
 			region = next;
 			found  = found == 0 ? match : Binary(state, spv::OpLogicalOr, boolean, found, match);
@@ -1261,6 +1317,15 @@ static uint32_t BindlessSlot(ValueEmitContext& ctx, const IR::ImageResource& ima
 	const auto raw     = Load(state.bindless_translation_variable, index);
 	const auto pending = Binary(state, spv::OpIEqual, TypeBool(state), raw,
 	                            ConstantU32(state, IR::BindlessPending));
+	if (RtTexTallyOn(state)) { // w110
+		const auto word = (IR::RtTexTally + (state.program.rt_role == IR::RtRole::Callable ? 3u : 0u) +
+		                   (image.bindless_value ? 0u : image.bindless_address ? 1u : 2u)) * 4u;
+		EmitRtTally(state, word, 0u);
+		EmitRtTally(state, word + 1u, Unary(state, spv::OpLogicalNot, TypeBool(state), in_range));
+		EmitRtTally(state, word + 2u, pending);
+		EmitRtTally(state, word + 3u, Binary(state, spv::OpLogicalAnd, TypeBool(state), in_range,
+		                                    Binary(state, spv::OpIEqual, TypeBool(state), raw, ConstantU32(state, 0u))));
+	}
 	// v127: a value that names no slot of the array (or carries flag bits where none belong)
 	// samples slot 0 and is reported, instead of indexing past the descriptor array.
 	const auto max_slots = ConstantU32(state, IR::BindlessMaxSlots);
@@ -1348,7 +1413,7 @@ static uint32_t BindlessSlot(ValueEmitContext& ctx, const IR::ImageResource& ima
 		// and the count it compared it with (BindlessOobInfoWord). In-range lookups store to a
 		// scratch word after them.
 		static const bool oob_info = [] {
-			const char* value = std::getenv("KYTY_BINDLESS_OOB_INFO");
+			const char* value = KYTY_ENV("KYTY_BINDLESS_OOB_INFO");
 			return value != nullptr && value[0] == '1';
 		}();
 		if (oob_info) {
@@ -1372,7 +1437,7 @@ static uint32_t BindlessSlot(ValueEmitContext& ctx, const IR::ImageResource& ima
 	// 0x80000000, or 0xfffffffe for a pending key), so a device loss can compare what the GPU read
 	// with what the host wrote (BindlessTable::CompareSlotCapture).
 	static const bool slot_capture = [] {
-		const char* value = std::getenv("KYTY_SLOT_CAPTURE");
+		const char* value = KYTY_ENV("KYTY_SLOT_CAPTURE");
 		return value != nullptr && value[0] == '1';
 	}();
 	if (slot_capture && state.bindless_feedback_variable != 0) {
@@ -1449,7 +1514,7 @@ static void EmitBindlessVolumeOrArray(ValueEmitContext& ctx, const IR::Inst& ins
 static void EmitCanaryDetect(EmitterState& state, uint32_t sample,
                              Prospero::TextureNumericClass numeric_class, uint32_t resource) {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_CANARY_DETECT");
+		const char* value = KYTY_ENV("KYTY_CANARY_DETECT");
 		return value != nullptr && value[0] == '1';
 	}();
 	if (!enabled || state.bindless_feedback_variable == 0 || state.bindless_slot == 0) {
@@ -1584,8 +1649,27 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto  image_arg = inst.Arg(0);
 	ctx.ResourceIndex(image_arg, IR::ValueOpcode::GetImageResource);
 	const auto& image   = ImageResourceAt(state, mem.resource);
+	// w157, KYTY_RT_NO_TEX=1 (a measurement only): the material callables sample nothing, every sample is 0.5.
+	static const bool no_tex = [] {
+		const char* value = KYTY_ENV("KYTY_RT_NO_TEX");
+		return value != nullptr && value[0] == '1';
+	}();
+	if (no_tex && state.program.rt_role == IR::RtRole::Callable && image_info.needs_sampler &&
+	    TypeId(state, inst.GetType()) == TypeU32Vector(state, 4)) {
+		const auto half   = ConstantU32(state, 0x3f000000u);
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, half, half, half, half);
+		ctx.Define(inst, result);
+		return;
+	}
 	state.bindless_cube = 0u;
 	state.bindless_slot = image.bindless ? BindlessSlot(ctx, image, mem.resource, image_arg) : 0u;
+	// w98, KYTY_RT_SAMPLE_PROBE=image (a test): in a callable every bindless image instruction reads
+	// slot 0 (the grey placeholder, always a valid view) instead of the slot its key resolved to.
+	if (state.program.rt_role == IR::RtRole::Callable && image.bindless && RtSampleProbe() == 1u) {
+		state.bindless_slot = ConstantU32(state, 0u);
+		state.bindless_cube = 0u;
+	}
 	state.bindless_sampler_slot = 0u;
 	if (image_info.needs_sampler && inst.NumArgs() > 1u &&
 	    mem.sampler < state.program.info.samplers.size() &&
@@ -1593,9 +1677,61 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 		state.bindless_sampler_slot =
 		    BindlessSamplerSlot(ctx, state.program.info.samplers[mem.sampler], mem.sampler, inst.Arg(1));
 	}
+	// w95, KYTY_RT_CRUMBS=1 (diagnostics): every image instruction of a callable leaves a record in a
+	// ring in the host-visible feedback buffer (IR::RtCrumbBase) before it runs and marks it done
+	// after: at a device loss the host prints the newest ones ([rt-crumbs]), so a fault in an image
+	// instruction shows as a record that never got its "done" mark.
+	struct Crumb {
+		EmitterState& s;
+		uint32_t      done_word = 0;
+		~Crumb() {
+			if (done_word != 0) {
+				const auto pointer = s.builder.AllocateId();
+				s.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(s), pointer,
+				                      s.bindless_feedback_variable, ConstantU32(s, 0), done_word);
+				s.builder.AddFunction(spv::OpStore, pointer, ConstantU32(s, 0xd0e0d0e0u));
+			}
+		}
+	} crumb {state};
+	static const bool rt_crumbs = [] {
+		const char* value = KYTY_ENV("KYTY_RT_CRUMBS");
+		return value != nullptr && value[0] == '1';
+	}();
+	if (rt_crumbs && state.program.rt_role == IR::RtRole::Callable && state.bindless_feedback_variable != 0) {
+		const auto u32     = TypeU32(state);
+		const auto counter = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), counter,
+		                          state.bindless_feedback_variable, ConstantU32(state, 0), ConstantU32(state, IR::RtCrumbBase));
+		const auto seq = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAtomicIAdd, u32, seq, counter, ConstantU32(state, spv::ScopeDevice),
+		                          ConstantU32(state, 0), ConstantU32(state, 1u));
+		const auto base = Binary(state, spv::OpIAdd, u32,
+		                         Binary(state, spv::OpShiftLeftLogical, u32,
+		                                Binary(state, spv::OpBitwiseAnd, u32, seq, ConstantU32(state, IR::RtCrumbEntries - 1u)),
+		                                ConstantU32(state, 3u)),
+		                         ConstantU32(state, IR::RtCrumbBase + 8u));
+		const auto store = [&](uint32_t word, uint32_t value) {
+			const auto pointer = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), pointer,
+			                          state.bindless_feedback_variable, ConstantU32(state, 0),
+			                          Binary(state, spv::OpIAdd, u32, base, ConstantU32(state, word)));
+			state.builder.AddFunction(spv::OpStore, pointer, value);
+		};
+		store(1u, ConstantU32(state, state.program.rt_code_hash));
+		store(2u, ConstantU32(state, (static_cast<uint32_t>(op) << 16u) | (mem.resource & 0xffffu)));
+		store(3u, image.bindless ? state.bindless_slot : ConstantU32(state, 0xeeeeeeeeu));
+		store(4u, image.bindless && state.bindless_translation_raw != 0 ? state.bindless_translation_raw
+		                                                                 : ConstantU32(state, 0xeeeeeeeeu));
+		store(5u, ConstantU32(state, (mem.sampler & 0xffffu) |
+		                                 (state.bindless_sampler_slot != 0 ? 0x10000u : 0u) |
+		                                 (image_info.needs_sampler ? 0x20000u : 0u)));
+		store(6u, ConstantU32(state, 0u));
+		store(0u, Binary(state, spv::OpIAdd, u32, seq, ConstantU32(state, 1u)));
+		crumb.done_word = Binary(state, spv::OpIAdd, u32, base, ConstantU32(state, 6u));
+	}
 	// Diagnostics: KYTY_KEY_CAPTURE=<hash> marks the keys this shader samples (BindlessCapture*).
 	static const uint64_t capture_hash = [] {
-		const char* value = std::getenv("KYTY_KEY_CAPTURE");
+		const char* value = KYTY_ENV("KYTY_KEY_CAPTURE");
 		return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
 	}();
 	if (capture_hash != 0 && state.program.shader_hash == capture_hash &&
@@ -1908,7 +2044,51 @@ static void EmitImageOperation(ValueEmitContext& ctx, const IR::Inst& inst) {
 			        ? LodU32(ctx, mem, *address, dimension)
 			        : 0u;
 			const auto coord = CoordU32(ctx, mem, *address, dimension);
-			const auto texel = StoreTexel(ctx, mem, ctx.Arg(inst, 2), uint_image);
+			auto texel = StoreTexel(ctx, mem, ctx.Arg(inst, 2), uint_image);
+			// w118, KYTY_IMAGE_STORE_PRESERVE=1 (ray-tracing modules) or =all: a guest image_store
+			// whose dmask leaves out components keeps the texel's other components (read, merge,
+			// write) instead of writing 0 there. Only for images without a format conversion.
+			static const uint32_t preserve = [] {
+				const char* v = KYTY_ENV("KYTY_IMAGE_STORE_PRESERVE");
+				return v == nullptr ? 0u : v[0] == '1' ? 1u : v[0] == 'a' ? 2u : 0u;
+			}();
+			const auto& store_image = ImageResourceAt(state, mem.resource);
+			const auto  store_dmask = mem.dmask != 0u ? mem.dmask : 1u;
+			// w119: one line per partial store seen at translation (first 400): kept or why not.
+			if (preserve != 0u && (preserve == 2u || state.program.rt_role != IR::RtRole::None) &&
+			    (store_dmask & 0xfu) != 0xfu) {
+				static std::atomic<uint32_t> told {0};
+				if (told.fetch_add(1, std::memory_order_relaxed) < 400u) {
+					const char* why = store_image.mip_mode == IR::ImageMipMode::Dynamic ? "SKIP dynamic mip"
+					                  : store_image.conversion_format != Prospero::BufferFormat::kInvalid ? "SKIP converted format"
+					                  : store_image.atomic ? "SKIP atomic image"
+					                                       : "kept";
+					std::fprintf(stderr, "[store-preserve] %016llx role %u resource %u dmask %x d16 %u uint %u: %s\n",
+					             static_cast<unsigned long long>(state.program.shader_hash),
+					             static_cast<unsigned>(state.program.rt_role), mem.resource, store_dmask,
+					             mem.data_bits == 16u ? 1u : 0u, uint_image ? 1u : 0u, why);
+				}
+			}
+			if (preserve != 0u && (preserve == 2u || state.program.rt_role != IR::RtRole::None) &&
+			    (store_dmask & 0xfu) != 0xfu && store_image.mip_mode != IR::ImageMipMode::Dynamic &&
+			    store_image.conversion_format == Prospero::BufferFormat::kInvalid && !store_image.atomic) {
+				state.builder.RequireCapability(spv::CapabilityStorageImageReadWithoutFormat);
+				const auto vec  = uint_image ? TypeU32Vector(state, 4) : TypeF32Vector(state, 4);
+				const auto elem = uint_image ? TypeU32(state) : TypeF32(state);
+				const auto old  = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpImageRead, vec, old,
+				                          LoadImageDescriptor(state, mem.resource, 0), coord);
+				uint32_t parts[4] {};
+				for (uint32_t c = 0; c < 4u; c++) {
+					const auto source  = InverseSwizzle(store_image.shader_swizzle, c);
+					const bool written = source < 4u && ((store_dmask >> source) & 1u) != 0u;
+					parts[c]           = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpCompositeExtract, elem, parts[c], written ? texel : old, c);
+				}
+				const auto merged = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpCompositeConstruct, vec, merged, parts[0], parts[1], parts[2], parts[3]);
+				texel = merged;
+			}
 			EmitStorageImageWrite(state, mem.resource, mip_lod, coord, texel);
 		});
 		return;
@@ -2308,6 +2488,7 @@ static void EmitImageOperation(ValueEmitContext& ctx, const IR::Inst& inst) {
 			                                     ImageDescriptorPointer(state, mem.resource),
 			                                     CoordU32(ctx, mem, *address, dimension),
 			                                     ConstantU32(state, 0));
+			           MarkRtNonUniform(state, pointer, spv::CapabilityStorageImageArrayNonUniformIndexing); // w87
 			           if (op == IR::ValueOpcode::ImageAtomicFMin32 ||
 			               op == IR::ValueOpcode::ImageAtomicFMax32) {
 				           return AtomicUpdate(state, pointer, IR::ResourceKind::Image,

@@ -1,4 +1,7 @@
 #include "graphics/host_gpu/renderer/renderDraw.h"
+#include "graphics/host_gpu/renderer/segRun.h"
+#include "common/cachedGetenv.h"
+#include "graphics/host_gpu/renderer/itemPlan.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/shader/shaderBindings.h"
@@ -9,6 +12,7 @@
 #include "graphics/host_gpu/renderer/image/imageHistory.h"
 #include "graphics/host_gpu/timeline.h"
 #include "common/fpsLog.h"
+#include "common/drawLedger.h"
 
 #include "common/assert.h"
 #include "common/common.h"
@@ -29,6 +33,7 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/dispatchRun.h"
+#include "graphics/host_gpu/renderer/emptyDraws.h"
 #include "graphics/host_gpu/renderer/indirectDispatch.h"
 #include "graphics/host_gpu/renderer/gpuProfiler.h"
 #include "graphics/host_gpu/renderer/gpuTiming.h"
@@ -50,6 +55,7 @@
 #include "graphics/host_gpu/renderer/imgTrace.h"
 #include "graphics/host_gpu/renderer/sync.h"
 #include "graphics/host_gpu/renderer/rtSnap.h"
+#include "graphics/host_gpu/renderer/addrWatch.h"
 #include "graphics/host_gpu/renderer/drawStats.h"
 #include "graphics/host_gpu/renderer/occlusionQueries.h"
 #include "graphics/host_gpu/renderer/paintDraws.h"
@@ -83,6 +89,7 @@
 #include <span>
 #include <unordered_map>
 #include <vector>
+#include <vulkan/vulkan_format_traits.hpp>
 
 namespace Libs::Graphics {
 
@@ -172,7 +179,7 @@ std::string GpuCopyText(BufferCache& cache, uint64_t address, uint64_t size) {
 // KYTY_MESH_WALK=2: GpuCopyText for the mesh walk.
 std::string WalkGpuCopy(BufferCache& cache, uint64_t address, uint64_t size) {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_MESH_WALK");
+		const char* value = KYTY_ENV("KYTY_MESH_WALK");
 		return value != nullptr && value[0] == '2';
 	}();
 	return enabled ? GpuCopyText(cache, address, size) : std::string();
@@ -198,7 +205,7 @@ struct SlotDump {
 const std::vector<SlotDump>& SlotDumps() {
 	static const std::vector<SlotDump> dumps = [] {
 		std::vector<SlotDump> result;
-		const char*           value = std::getenv("KYTY_SLOT_DUMP");
+		const char*           value = KYTY_ENV("KYTY_SLOT_DUMP");
 		if (value == nullptr) {
 			return result;
 		}
@@ -278,7 +285,7 @@ void LogSlotDumps(uint64_t flip, const uint32_t* users, uint32_t user_count, Buf
 // device address of the cached buffer that should be there.
 std::string WalkBdaEntry(BufferCache& cache, uint64_t address) {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_MESH_WALK");
+		const char* value = KYTY_ENV("KYTY_MESH_WALK");
 		return value != nullptr && value[0] == '2';
 	}();
 	if (!enabled) {
@@ -294,7 +301,7 @@ std::string WalkBdaEntry(BufferCache& cache, uint64_t address) {
 
 bool MeshWalkEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_MESH_WALK");
+		const char* value = KYTY_ENV("KYTY_MESH_WALK");
 		return value != nullptr && (value[0] == '1' || value[0] == '2');
 	}();
 	return enabled;
@@ -308,7 +315,7 @@ void LogMeshNear(uint64_t flip, const uint32_t* users, uint32_t user_count, uint
                  uint32_t first_instance, uint64_t vs_hash, uint64_t ps_hash) {
 	static const std::vector<float> near_point = [] {
 		std::vector<float> v;
-		if (const char* value = std::getenv("KYTY_MESH_NEAR"); value != nullptr) {
+		if (const char* value = KYTY_ENV("KYTY_MESH_NEAR"); value != nullptr) {
 			std::string text(value);
 			size_t      start = 0;
 			while (start <= text.size() && v.size() < 4) {
@@ -892,13 +899,13 @@ static void LogDrawInputState(const CommandBuffer& buffer, const RenderColorInfo
 static void LogAndDiagnoseFacing(const CommandBuffer& buffer, const CommandRecorder& vk_buffer,
                                  uint64_t ps_hash) {
 	static const uint64_t log_ps = [] {
-		const char* value = std::getenv("KYTY_LOG_FACE_STATE");
+		const char* value = KYTY_ENV("KYTY_LOG_FACE_STATE");
 		return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
 	}();
-	static const char* flip_file     = std::getenv("KYTY_DIAG_FLIP_TESS_FACE_FILE");
-	static const char* flip_all_file = std::getenv("KYTY_DIAG_FLIP_ALL_FACE_FILE");
+	static const char* flip_file     = KYTY_ENV("KYTY_DIAG_FLIP_TESS_FACE_FILE");
+	static const char* flip_all_file = KYTY_ENV("KYTY_DIAG_FLIP_ALL_FACE_FILE");
 	static const bool  census        = [] {
-		const char* value = std::getenv("KYTY_FACE_CENSUS");
+		const char* value = KYTY_ENV("KYTY_FACE_CENSUS");
 		return value != nullptr && value[0] == '1';
 	}();
 	if (log_ps == 0 && flip_file == nullptr && flip_all_file == nullptr && !census) {
@@ -1007,6 +1014,39 @@ static void SetGraphicsDynamicParams(const CommandBuffer& buffer, const CommandR
 			viewport.y      = guest.yoffset - guest.yscale;
 			viewport.width  = guest.xscale * 2.0f;
 			viewport.height = guest.yscale * 2.0f;
+			// w71: a horizontally mirrored viewport (negative X scale; a mirror's view of the scene
+			// may be drawn this way). Vulkan has no negative viewport width: logged to see if any
+			// draw of the game does it.
+			if (guest.xscale < 0.0f) {
+				static std::atomic<uint32_t> mirrored {0};
+				const auto n = mirrored.fetch_add(1, std::memory_order_relaxed);
+				if (n < 24u || (n & 0xffffu) == 0u) {
+					std::fprintf(stderr,
+					             "[vp-mirror] draw #%u: viewport %u xscale=%f xoffset=%f yscale=%f yoffset=%f vs=%016llx\n",
+					             n, i, guest.xscale, guest.xoffset, guest.yscale, guest.yoffset,
+					             static_cast<unsigned long long>(vs_input_info.stage.program->shader_hash));
+				}
+			}
+		}
+		// w81: PA_SU_SC_MODE_CNTL.VTX_WINDOW_OFFSET_ENABLE adds PA_SC_WINDOW_OFFSET to the
+		// screen position of every vertex (after the viewport transform). The scissors already
+		// take the offset (calc_final_scissor); without it on the vertices, a view the game places
+		// with the window offset (the mirror's view) is drawn at the wrong place and cut by its
+		// own, correctly moved, scissor.
+		if (ctx.GetModeControl().vtx_window_offset_enable &&
+		    (vp.window_offset_x != 0 || vp.window_offset_y != 0)) {
+			viewport.x += static_cast<float>(vp.window_offset_x);
+			viewport.y += static_cast<float>(vp.window_offset_y);
+			static std::atomic<uint32_t> offset_logged {0};
+			if (offset_logged.fetch_add(1, std::memory_order_relaxed) < 16u) {
+				std::fprintf(stderr,
+				             "[vtx-window-offset] viewport %u moved by (%d,%d): x=%f y=%f w=%f h=%f "
+				             "scissor-base %ux%u vs=%016llx\n",
+				             i, vp.window_offset_x, vp.window_offset_y, viewport.x, viewport.y,
+				             viewport.width, viewport.height, framebuffer_extent.width,
+				             framebuffer_extent.height,
+				             static_cast<unsigned long long>(vs_input_info.stage.program->shader_hash));
+			}
 		}
 		viewport.minDepth =
 		    guest.zoffset - (ctx.GetClipControl().dx_clip_space ? 0.0f : guest.zscale);
@@ -1022,6 +1062,30 @@ static void SetGraphicsDynamicParams(const CommandBuffer& buffer, const CommandR
 			// Keep empty slots at their guest index; Vulkan requires a positive viewport width.
 			viewport.width = 1.0f;
 			scissor.extent = {0, 0};
+		}
+	}
+	if (viewport_count != 0) {
+		Sync::NoteViewport(static_cast<uint32_t>(std::abs(viewports[0].width)), static_cast<uint32_t>(std::abs(viewports[0].height)));
+	}
+	// v449 (KYTY_RES_LOG=1, diagnostics): once a second, the viewport sizes guest draws used most
+	// (by times set), so a run shows the 3D resolution the game's dynamic resolution chose.
+	if (static const bool res_log = KYTY_ENV("KYTY_RES_LOG") != nullptr; res_log && viewport_count != 0) {
+		static std::map<uint64_t, uint32_t> seen;
+		static auto                         last = std::chrono::steady_clock::now();
+		const auto w = static_cast<uint32_t>(std::abs(viewports[0].width));
+		const auto h = static_cast<uint32_t>(std::abs(viewports[0].height));
+		seen[(static_cast<uint64_t>(w) << 32u) | h]++;
+		if (const auto now = std::chrono::steady_clock::now(); now - last >= std::chrono::seconds(1)) {
+			last = now;
+			std::vector<std::pair<uint32_t, uint64_t>> order;
+			for (const auto& [size, count]: seen) order.emplace_back(count, size);
+			std::sort(order.rbegin(), order.rend());
+			std::string text = "[res]";
+			for (size_t i = 0; i < order.size() && i < 5u; i++) {
+				text += fmt::format(" {}x{}:{}", order[i].second >> 32u, order[i].second & 0xffffffffu, order[i].first);
+			}
+			std::fprintf(stderr, "%s\n", text.c_str());
+			seen.clear();
 		}
 	}
 	vk_buffer.setViewportWithCount(viewport_count, viewports.data());
@@ -1152,7 +1216,7 @@ struct DrawRenderState {
 // byte for byte, at every draw; an exit on a difference) has run clean in a soak.
 static int DrawStateReuseMode() {
 	static const int mode = [] {
-		const char* value = std::getenv("KYTY_DRAW_STATE_REUSE");
+		const char* value = KYTY_ENV("KYTY_DRAW_STATE_REUSE");
 		if (value == nullptr || value[0] == '0' || value[0] == 0) {
 			return 0;
 		}
@@ -1326,6 +1390,12 @@ static bool ConvertMeshArgsRun(RenderContext& context, MeshIndirectArgs& convert
 	recorder.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
 	                         vk::PipelineStageFlagBits::eDrawIndirect, {}, 1, &command_ready, 0,
 	                         nullptr, 0, nullptr);
+	if (EmptyDraws::Enabled()) { // w248
+		std::vector<uint64_t> offsets;
+		for (const auto& entry: run.converted) offsets.push_back(entry.offset);
+		EmptyDraws::Converted(context.GetGraphics(), context.GetCommandScheduler(), recorder, converter.RingHandle(),
+		                      MeshIndirectArgs::RingBytes(), offsets);
+	}
 	run.batches++;
 	run.batched += run.converted.size();
 	run.upcoming.clear();
@@ -1583,6 +1653,7 @@ struct DrawEmitInfo {
 	uint64_t gpu_instance_count_address = 0;
 	// With gpu_args_address: START_INST_LOC's user SGPR + 1 (0 = none), see DrawAutoArgs.
 	uint32_t start_instance_sgpr = 0;
+	bool     start_instance_unused = false; // w225
 	const uint32_t* indirect_packet = nullptr;
 };
 
@@ -1698,6 +1769,7 @@ static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&               b
 		    Libs::LibKernel::Memory::ClampRangeSize(range.base_address, range.RequestedSize());
 		range.acquired_end = range.base_address + size;
 		range.binding      = cache.ObtainBuffer(range.base_address, size, false);
+		SegStats::Touch(range.base_address, size, SegStats::Read); // KYTY_SEG_STATS
 	}
 
 	// Rebuild slot bindings, offsetting non-empty slots into their acquired merged range.
@@ -1854,6 +1926,19 @@ static void SelectDrawPrograms(RenderContext& context, const HW::Context& ctx, c
 	auto& pipeline_cache = context.GetPipelineCache();
 	if (indexed) {
 		LogDrawPhase(name, "GetGraphicsPrograms");
+	}
+	// v479 (KYTY_GFX_LOOKUP_UNLOCKED=1, default off; P3a): with the async thread running, the graphics
+	// thread selects its programs without the renderer mutex (only the graphics thread uses this
+	// program cache; the async thread has its own), so the async thread's dispatches need not wait
+	// for it ([apply-locks]: ~175 ms/s of the async thread's waits were on these lookups).
+	static const bool gfx_unlocked = [] {
+		const char* value = KYTY_ENV("KYTY_GFX_LOOKUP_UNLOCKED");
+		return value != nullptr && value[0] == '1';
+	}();
+	std::optional<RenderContext::UnlockedScope> unlocked;
+	if (gfx_unlocked && GuestGpu::AsyncThreadActiveNow() && !GuestGpu::IsAsyncThread() &&
+	    RenderContext::HoldsRenderer() && pipeline_cache.HasAsyncProgramCache() && DrawPipe::CurrentPrepared() == nullptr) {
+		unlocked.emplace(context);
 	}
 	programs = pipeline_cache.GetGraphicsPrograms(vertex_shader_info, pixel_shader_info, shader_regs,
 	                                              ctx, ucfg, target_export_mapping, ps_active,
@@ -2022,7 +2107,7 @@ static void LogDrawCensusLine(CommandBuffer& buffer, const char* kind, uint32_t 
 			uint64_t first_frame = 0;
 			uint32_t count       = 0;
 		} result;
-		if (const char* value = std::getenv("KYTY_LOG_DRAWS"); value != nullptr) {
+		if (const char* value = KYTY_ENV("KYTY_LOG_DRAWS"); value != nullptr) {
 			char* end          = nullptr;
 			result.first_frame = std::strtoull(value, &end, 10);
 			if (end != nullptr && *end == ':') {
@@ -2034,7 +2119,7 @@ static void LogDrawCensusLine(CommandBuffer& buffer, const char* kind, uint32_t 
 	static std::atomic<uint32_t> used {0};
 	// KYTY_LOG_DRAWS_WITH_COUNT=<n>: log the first 64 draws of exactly n vertices/indices.
 	static const uint32_t with_count = [] {
-		const char* value = std::getenv("KYTY_LOG_DRAWS_WITH_COUNT");
+		const char* value = KYTY_ENV("KYTY_LOG_DRAWS_WITH_COUNT");
 		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
 	}();
 	if (with_count != 0 && count == with_count) {
@@ -2053,7 +2138,7 @@ static void LogDrawCensusLine(CommandBuffer& buffer, const char* kind, uint32_t 
 	// KYTY_LOG_GS_SLOTS=<es hash>: each draw of that ES/VS shader with its pixel shader and GS
 	// user-data slots 24..30 as the context holds them at the draw (first 200 draws).
 	if (static const uint64_t watch = [] {
-		    const char* value = std::getenv("KYTY_LOG_GS_SLOTS");
+		    const char* value = KYTY_ENV("KYTY_LOG_GS_SLOTS");
 		    return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
 	    }();
 	    watch != 0) {
@@ -2065,7 +2150,7 @@ static void LogDrawCensusLine(CommandBuffer& buffer, const char* kind, uint32_t 
 		const bool ps_match =
 		    !es_match && sh.GetPs().ps_regs.data_addr != 0 && ShaderDeclaredHash(sh.GetPs().ps_regs.data_addr) == watch;
 		static std::atomic<uint32_t> logged {0};
-		if ((es_match || ps_match) && std::getenv("KYTY_TRACE_GS_SLOT_SEQ") != nullptr) {
+		if ((es_match || ps_match) && KYTY_ENV("KYTY_TRACE_GS_SLOT_SEQ") != nullptr) {
 			// The command-buffer dwords these draws' slot came from, read again a few frames later:
 			// does the game write them after the submission was parsed?
 			struct Pending {
@@ -2134,9 +2219,9 @@ static void LogDrawCensusLine(CommandBuffer& buffer, const char* kind, uint32_t 
 		    uint32_t value = 0;
 	    } bad = [] {
 		    BadSlot     b;
-		    const char* seq   = std::getenv("KYTY_TRACE_GS_SLOT_SEQ");
-		    const char* slot  = std::getenv("KYTY_TRACE_GS_SLOT");
-		    const char* value = std::getenv("KYTY_TRACE_GS_SLOT_VALUE");
+		    const char* seq   = KYTY_ENV("KYTY_TRACE_GS_SLOT_SEQ");
+		    const char* slot  = KYTY_ENV("KYTY_TRACE_GS_SLOT");
+		    const char* value = KYTY_ENV("KYTY_TRACE_GS_SLOT_VALUE");
 		    if (seq != nullptr && slot != nullptr && value != nullptr) {
 			    b.slot  = static_cast<int32_t>(std::strtol(slot, nullptr, 10));
 			    b.value = static_cast<uint32_t>(std::strtoul(value, nullptr, 16));
@@ -2209,7 +2294,7 @@ static void LogDrawCensusLine(CommandBuffer& buffer, const char* kind, uint32_t 
 		}
 	}
 	// KYTY_LOG_DRAW_PAIRS=1: each new (es, gs, ps) combination once, with its first draw's shape.
-	if (static const bool log_pairs = std::getenv("KYTY_LOG_DRAW_PAIRS") != nullptr; log_pairs) {
+	if (static const bool log_pairs = KYTY_ENV("KYTY_LOG_DRAW_PAIRS") != nullptr; log_pairs) {
 		static std::mutex                   pairs_mutex;
 		static std::unordered_set<uint64_t> pairs;
 		const auto& sh = buffer.GetShaders();
@@ -2269,7 +2354,7 @@ static void LogDrawCensusLine(CommandBuffer& buffer, const char* kind, uint32_t 
 	const auto frame = static_cast<uint64_t>(buffer.GetContext().GetGpu().GetFrameNum());
 	// KYTY_LOG_DRAWS_TRIGGER=<file>: also wait until that file exists (checked once per frame), so
 	// the census can start at a screen reached by hand.
-	static const char*           trigger    = std::getenv("KYTY_LOG_DRAWS_TRIGGER");
+	static const char*           trigger    = KYTY_ENV("KYTY_LOG_DRAWS_TRIGGER");
 	// Polled every 1024 draws: the GPU frame number does not advance in every mode.
 	static std::atomic<uint32_t> checked    = 0;
 	static std::atomic_bool      triggered  = trigger == nullptr;
@@ -2282,7 +2367,7 @@ static void LogDrawCensusLine(CommandBuffer& buffer, const char* kind, uint32_t 
 	}
 	// KYTY_LOG_DRAWS_FLIP=<guest flip>: start at that guest flip instead of the GPU frame.
 	static const uint64_t first_flip = [] {
-		const char* value = std::getenv("KYTY_LOG_DRAWS_FLIP");
+		const char* value = KYTY_ENV("KYTY_LOG_DRAWS_FLIP");
 		return value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
 	}();
 	if (first_flip != 0 && Sync::GuestFlipCount() < first_flip) {
@@ -2330,7 +2415,7 @@ void SeqNote(char kind, uint64_t shader_addr, int queue, uint64_t frame, uint64_
 // whether a draw reads or writes something a missing barrier leaves racing.
 static bool FullBarrierPs(uint64_t hash) {
 	static const std::string list = [] {
-		const char* value = std::getenv("KYTY_FULL_BARRIER_PS");
+		const char* value = KYTY_ENV("KYTY_FULL_BARRIER_PS");
 		return value != nullptr ? std::string(value) : std::string();
 	}();
 	return !list.empty() && hash != 0 &&
@@ -2445,6 +2530,7 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 	} else {
 		auto [buffer_ptr, offset] =
 		    buffer.GetContext().GetBufferCache().ObtainBuffer(source.address, source.size, false);
+		SegStats::Touch(source.address, source.size, SegStats::Read); // KYTY_SEG_STATS
 		prepared.buffer = buffer_ptr->Handle();
 		prepared.offset = offset;
 	}
@@ -2595,10 +2681,10 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 static void WatchStencilAfterDraw(RenderContext& context, const CommandBuffer& buffer,
                                   const DrawRenderState& state) {
 	static const std::string hashes = [] {
-		const char* value = std::getenv("KYTY_WATCH_STENCIL_PS");
+		const char* value = KYTY_ENV("KYTY_WATCH_STENCIL_PS");
 		return value != nullptr ? std::string(value) : std::string();
 	}();
-	static const char* trigger = std::getenv("KYTY_WATCH_SHADER_TRIGGER");
+	static const char* trigger = KYTY_ENV("KYTY_WATCH_SHADER_TRIGGER");
 	if (hashes.empty() || trigger == nullptr || !state.depth_info.image_id) {
 		return;
 	}
@@ -2763,6 +2849,54 @@ static void NotePopsPlainBuffers(bool taken, const char* kept, uint64_t ps, uint
 	original  = 0;
 }
 
+// w79 (KYTY_PROBE_LIST_DUMP=1 with KYTY_PROBE_LIST_PS, diagnostics): the first listed draws after a
+// trigger write each sampled image's level 0 to _dump_<ps>_<draw>_s<stage>i<image>_<w>x<h>_f<format>.raw
+// (raw texels as the host image holds them; depth images: the depth aspect as float).
+static void DumpProbeImage(RenderContext& context, Image* image, uint32_t draw, size_t stage, size_t index,
+                           uint64_t ps) {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_PROBE_LIST_DUMP");
+		return v != nullptr && v[0] == '1';
+	}();
+	if (!on || image == nullptr || draw > 2u) {
+		return;
+	}
+	const auto     format = image->backing.format;
+	const bool     depth  = image->info.IsDepth();
+	const uint32_t w      = image->backing.extent.width;
+	const uint32_t h      = image->backing.extent.height;
+	if (w > 4096 || h > 4096 || w * h < 2 || (!depth && vk::blockExtent(format)[0] != 1)) {
+		return;
+	}
+	const uint32_t texel = depth ? 4u : vk::blockSize(format);
+	const uint64_t bytes = uint64_t {w} * h * texel;
+	auto readback = std::make_shared<Buffer>(context.GetGraphics(), context.GetCommandScheduler(), MemoryUsage::Download, 0,
+	                                         AllFlags, bytes);
+	vk::BufferImageCopy region {};
+	region.imageSubresource = {depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+	region.imageExtent      = vk::Extent3D {w, h, 1};
+	image->Download(std::span(&region, 1), readback->Handle(), 0, bytes);
+	vk::MemoryBarrier to_host {};
+	to_host.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+	to_host.dstAccessMask = vk::AccessFlagBits::eHostRead;
+	context.GetCommandScheduler().Current().Recorder().pipelineBarrier(
+	    vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {}, 1, &to_host, 0, nullptr, 0, nullptr);
+	const auto name = fmt::format("_dump_{:016x}_{}_s{}i{}_{}x{}_f{}.raw", ps, draw, stage, index, w, h,
+	                              static_cast<int>(format));
+	context.GetCommandScheduler().DeferOperation([readback, bytes, name] {
+		readback->Invalidate(0, bytes);
+		if (FILE* file = std::fopen(name.c_str(), "wb"); file != nullptr) {
+			std::fwrite(readback->Mapped().data(), 1, bytes, file);
+			std::fclose(file);
+		}
+		std::fprintf(stderr, "[probe-dump] %s\n", name.c_str());
+	});
+}
+
+bool RenderExecutor::AskEmptyDraw(uint64_t args) {
+	return EmptySkip::Ask(m_context.GetBufferCache(), m_context.GetCommandScheduler(), args) == EmptySkip::Answer::Empty;
+}
+
 void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buffer,
                                          const DrawCallInfo& draw, DrawRenderState& state,
                                          vk::PrimitiveTopology topology, const DrawEmitInfo& emit,
@@ -2833,6 +2967,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		const auto [args_buffer, args_offset] = m_context.GetBufferCache().ObtainBuffer(
 		    emit.gpu_args_address, 16u, false, false, {}, true);
 		gpu_args_buffer = args_buffer;
+		SegStats::Touch(emit.gpu_args_address, 16u, SegStats::Read); // KYTY_SEG_STATS
 		if (mesh_active && args_buffer != nullptr && args_buffer->HasDeviceAddress()) {
 			// The counts become the mesh-tasks command on the GPU, validated against the device's
 			// limits (MeshIndirectArgs), before the draw's bindings are committed.
@@ -2848,12 +2983,22 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 				mesh_command_buffer = converted.buffer;
 				mesh_command_offset = converted.offset;
 				MeshArgsRun().single++;
+				if (EmptyDraws::Enabled()) { // w248
+					EmptyDraws::Converted(m_context.GetGraphics(), m_context.GetCommandScheduler(), buffer.Recorder(),
+					                      m_mesh_args->RingHandle(), MeshIndirectArgs::RingBytes(), {converted.offset});
+				}
+			}
+			if (EmptyDraws::Enabled()) {
+				EmptyDraws::Drawn(m_context.GetCommandScheduler(), mesh_command_offset,
+				                  state.vertex_info[0].stage.program->shader_hash,
+				                  m_context.GetBufferCache().LatestGpuWriteTick(emit.gpu_args_address, emit.gpu_args_address + 16u));
 			}
 		}
 	}
 	if (emit.gpu_instance_count_address != 0) {
 		(void)m_context.GetBufferCache().ObtainBuffer(emit.gpu_instance_count_address, 4u, false,
 		                                              false, {}, true);
+		SegStats::Touch(emit.gpu_instance_count_address, 4u, SegStats::Read); // KYTY_SEG_STATS
 	}
 	if (mesh_active && draw.IsIndexed()) {
 		// Register the original guest indices for shader reads; PrepareGraphicsBindings
@@ -2863,7 +3008,30 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		                              index_source.guest_element_size);
 	}
 	LogDrawPhase(draw.Name(), "PrepareBindings");
-	auto&                            bindings = m_graphics_bindings;
+	if (ItemPlan::DoubleNow()) { // v520 ceiling test: the same preparation into scratch bindings, discarded
+		static thread_local GraphicsBindings scratch;
+		std::array<PreparedBindings*, 4>     scratch_stages {};
+		uint32_t                             scratch_count = 0;
+		ItemPlan::Doubling()                               = true;
+		for (uint32_t i = 0; i < vertex_stages.size(); i++) {
+			scratch.vertex[i].clip_space = Rec().graphics_bindings.vertex[i].clip_space;
+			PrepareBindings(state.vertex_info[i].stage, scratch.vertex[i]);
+			scratch_stages[scratch_count++] = &scratch.vertex[i];
+		}
+		if (state.ps_active) {
+			if (!scratch.pixel) scratch.pixel.emplace();
+			PrepareBindings(state.ps_input_info.stage, *scratch.pixel);
+			scratch_stages[scratch_count++] = &*scratch.pixel;
+		}
+		if (!ItemPlan::DoublePrepareOnly()) {
+			std::array<RenderColorInfo, RENDER_COLOR_ATTACHMENTS_MAX> scratch_colors {};
+			std::copy_n(state.color_info, state.color_count, scratch_colors.begin());
+			PrepareGraphicsBindings(std::span {scratch_stages.data(), scratch_count},
+			                        std::span {scratch_colors.data(), state.color_count});
+		}
+		ItemPlan::Doubling() = false;
+	}
+	auto&                            bindings = Rec().graphics_bindings;
 	std::array<PreparedBindings*, 4> descriptor_stages {};
 	uint32_t                         stage_count = 0;
 	for (uint32_t i = 0; i < vertex_stages.size(); i++) {
@@ -2901,10 +3069,10 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	// KYTY_REBIND_AFTER_JOIN: a lookup after the bindings (another stage's, the vertex or index
 	// range) joined a buffer they resolved; resolve them and the per-draw ranges again.
-	if (RebindAfterJoin(stages, m_rebind_epoch, "draw") && !mesh_active) {
+	if (RebindAfterJoin(stages, Rec().rebind_epoch, "draw") && !mesh_active) {
 		vertex_bindings = AcquireVertexBuffers(buffer, state.vertex_info[0]);
 		index_binding   = PrepareIndexBuffer(buffer, index_source);
-		(void)RebindAfterJoin(stages, m_rebind_epoch, "draw (after its vertex/index ranges)");
+		(void)RebindAfterJoin(stages, Rec().rebind_epoch, "draw (after its vertex/index ranges)");
 	}
 	if (vertex_verify.cache != nullptr && vertex_verify.cache->VertexVerifyArmed() && !mesh_active) {
 		const auto& input  = state.vertex_info[0];
@@ -2940,6 +3108,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	for (const auto& stage: vertex_stages) {
 		may_defer = may_defer && !writes_memory(stage.stage);
 	}
+	SegRun::t_item_writes = !may_defer; // KYTY_SEG_RUN (w09)
 	// Glyphs and cached layers: drawn once into small targets (SmallColorTargetDraw).
 	may_defer = may_defer && !SmallColorTargetDraw(buffer.GetRegisters());
 	// KYTY_POPS_NOINTERLOCK=1 (v438zh, experiment, off by default). A fragment interlock orders
@@ -2969,7 +3138,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	PipelineCache::GraphicsPrograms pops_programs;
 	if (PopsNoInterlockEnabled() && state.ps_active && state.programs.pixel.no_interlock_module) {
 		static const uint64_t max_triangles = [] {
-			const char* value = std::getenv("KYTY_POPS_NOINTERLOCK_MAX");
+			const char* value = KYTY_ENV("KYTY_POPS_NOINTERLOCK_MAX");
 			return value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {16};
 		}();
 		// v438zi: at most this many triangles per instance (default 2: a quad). m15: with every
@@ -2979,11 +3148,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		// overlaps itself by design; the draws worth taking are the screen-sized ones, which are
 		// drawn as one or two triangles.
 		static const uint64_t max_per_instance = [] {
-			const char* value = std::getenv("KYTY_POPS_NOINTERLOCK_TRIS");
+			const char* value = KYTY_ENV("KYTY_POPS_NOINTERLOCK_TRIS");
 			return value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {2};
 		}();
 		static const bool write_barrier = [] {
-			const char* value = std::getenv("KYTY_DRAW_WRITE_BARRIER");
+			const char* value = KYTY_ENV("KYTY_DRAW_WRITE_BARRIER");
 			return value == nullptr || value[0] != '0';
 		}();
 		const auto samples = [&] {
@@ -3066,12 +3235,28 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// whose buffer arrays are not Coherent (pipelineCache.h). The interlock stays and the draw is
 	// recorded as it is: mesh pipelines, GPU-read arguments and any topology included. Not when a
 	// vertex stage of the draw writes memory (then something in the draw does write).
+	// KYTY_POPS_DRAW_LOG=<ps hashes> (v452, diagnostics): the first 200 draws of these pixel shaders.
+	if (state.ps_active && PopsForceListed("KYTY_POPS_DRAW_LOG", state.ps_input_info.stage.program->shader_hash)) {
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 200u) {
+			std::fprintf(stderr,
+			             "[pops-draw] ps=%016" PRIx64 " vs=%016" PRIx64 " indices %u instances %u mesh %d gpu-args %d "
+			             "stages %zu\n",
+			             state.ps_input_info.stage.program->shader_hash,
+			             vertex_stages.back().stage.program->shader_hash, draw.index_count, draw.instance_count,
+			             mesh_active ? 1 : 0, emit.gpu_args_address != 0 ? 1 : 0, vertex_stages.size());
+		}
+	}
 	bool        pops_plain_buffers = false;
+	bool        pops_dropped       = false; // w222
 	const char* pops_plain_kept    = nullptr;
 	if (pops_triangles == 0 && PopsPlainBuffersEnabled() && state.ps_active &&
 	    state.programs.pixel.plain_buffers_module) {
+		const auto pops_ps_hash = state.ps_input_info.stage.program->shader_hash;
+		const bool pops_forced  = PopsForceListed("KYTY_POPS_PLAIN_FORCE", pops_ps_hash) ||
+		                          PopsForceListed("KYTY_POPS_IMAGES_FORCE", pops_ps_hash);
 		for (const auto& stage: vertex_stages) {
-			if (writes_memory(stage.stage) || stage.stage.program->has_address_writes) {
+			if (!pops_forced && (writes_memory(stage.stage) || stage.stage.program->has_address_writes)) {
 				pops_plain_kept = "a vertex stage writes memory";
 			}
 		}
@@ -3081,6 +3266,14 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			auto& pixel        = pops_programs.pixel;
 			pixel.module       = pixel.plain_buffers_module;
 			pixel.id |= PopsPlainBuffersIdBit;
+			if (!PopsNoInterlockEnabled() && pixel.no_interlock_module && PopsForceListed("KYTY_POPS_DROP", pops_ps_hash)) { // w222
+				static std::atomic<uint32_t> turn {0};
+				pops_dropped = (turn.fetch_add(1, std::memory_order_relaxed) & 1u) != 0;
+				if (pops_dropped) {
+					pixel.module = pixel.no_interlock_module;
+					pixel.id |= PopsNoInterlockIdBit;
+				}
+			}
 			pixel.no_interlock_module  = nullptr;
 			pixel.plain_buffers_module = nullptr;
 		}
@@ -3109,7 +3302,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	// Only the generic meshlet shader has the user-data layout LogMeshNear walks; other mesh shaders
 	// would make it read through unrelated descriptors.
-	if (static const bool mesh_near = std::getenv("KYTY_MESH_NEAR") != nullptr;
+	if (static const bool mesh_near = KYTY_ENV("KYTY_MESH_NEAR") != nullptr;
 	    mesh_near && mesh_active && state.vertex_info[0].stage.program->shader_hash == 0x8fb896cb9412ab56ull) {
 		const auto& vs = buffer.GetShaders().GetVs();
 		LogMeshNear(Sync::GuestFlipCount(), vs.gs_user_sgpr.value, vs.gs_user_sgpr.count, draw.index_count,
@@ -3120,7 +3313,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// flip, its counts, whether the GPU reads its arguments, and the NGG user data slots 16..18
 	// (30 lines a flip at most).
 	if (static const std::string log_ps = [] {
-		    const char* value = std::getenv("KYTY_LOG_PS_DRAWS");
+		    const char* value = KYTY_ENV("KYTY_LOG_PS_DRAWS");
 		    return value != nullptr ? std::string(value) : std::string();
 	    }();
 	    !log_ps.empty() && state.ps_active &&
@@ -3229,7 +3422,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			// KYTY_WATCH_DRAW=<flip>:<ES user sgpr>:<offset> (dec:hex:hex): at the first logged draw
 			// from that guest flip on, put a hardware write watch on the buffer the V# in that user
 			// sgpr pair points at, + offset (who on the CPU writes this draw's constants).
-			if (static const char* watch_draw = std::getenv("KYTY_WATCH_DRAW"); watch_draw != nullptr) {
+			if (static const char* watch_draw = KYTY_ENV("KYTY_WATCH_DRAW"); watch_draw != nullptr) {
 				static std::atomic_bool done {false};
 				unsigned long long      from = 0;
 				unsigned                sgpr = 0;
@@ -3282,6 +3475,15 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		}
 	}
 	if (deferred_pipeline == nullptr) {
+		{ // w197
+			uint64_t vs = 0;
+			for (const auto& stage: state.vertex_info) {
+				if (stage.stage.program != nullptr) vs = stage.stage.program->shader_hash;
+			}
+			Common::DrawLedger::Note(Common::DrawLedger::NoPipeline, vs,
+			                         state.ps_active && state.ps_input_info.stage.program != nullptr ? state.ps_input_info.stage.program->shader_hash : 0,
+			                         draw.index_count, draw.instance_count, 0);
+		}
 		if (Common::FrameSkips::Enabled()) {
 			Common::FrameSkips::Skip(Common::FrameSkips::NoPipeline);
 			if (state.ps_active && Common::FrameSkips::Watched(state.ps_input_info.stage.program->shader_hash)) {
@@ -3303,6 +3505,10 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		return AcquireRenderTargets(buffer, state.color_info, state.color_count, state.depth_info,
 		                            feedback_aspects, stages);
 	}();
+	if (HazardDiag::Enabled()) { // v491: render targets are written
+		for (uint32_t i = 0; i < state.color_count; i++) HazardDiag::NoteImage(state.color_info[i].image_id.index, true, true);
+		if (state.depth_info.image_id) HazardDiag::NoteImage(state.depth_info.image_id.index, true, true);
+	}
 
 	// Resource preparation above may synchronously finish and restart the scheduler. From this
 	// point onward, every operation targets the current command buffer and cannot touch guest
@@ -3326,7 +3532,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// with an incompatible layout), and linked pipelines read garbage set addresses (v436q,
 	// fixed-address faults). KYTY_GPL_BIND_FIRST=0 restores the old order.
 	static const bool bind_first = [] {
-		const char* value = std::getenv("KYTY_GPL_BIND_FIRST");
+		const char* value = KYTY_ENV("KYTY_GPL_BIND_FIRST");
 		return value == nullptr || value[0] != '0';
 	}();
 	if (bind_first && pipeline.independent_sets) {
@@ -3358,10 +3564,26 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 
 	SetGraphicsDynamicParams(buffer, vk_buffer, vertex_stages.back(), state.depth_info, rendering);
+	{
+		// w65 (KYTY_DEPTH_OP_PS=<ps hash>:<VkCompareOp>, diagnostics): that pixel shader's draws use
+		// this depth compare op instead of the game's (to test whether a depth-equal pass loses
+		// pixels to depth values that differ).
+		static const std::pair<uint64_t, int> depth_op_ps = [] {
+			const char* v = std::getenv("KYTY_DEPTH_OP_PS");
+			if (v == nullptr) return std::pair<uint64_t, int> {0, -1};
+			char* end = nullptr;
+			const uint64_t h = std::strtoull(v, &end, 16);
+			return std::pair<uint64_t, int> {h, end != nullptr && *end == ':' ? std::atoi(end + 1) : 7};
+		}();
+		if (depth_op_ps.first != 0 && state.ps_active &&
+		    state.ps_input_info.stage.program->shader_hash == depth_op_ps.first) {
+			vk_buffer.setDepthCompareOp(static_cast<vk::CompareOp>(depth_op_ps.second));
+		}
+	}
 	// Diagnostics: KYTY_LOG_TESS_DRAWS=1 prints each distinct tessellated draw once ([tess-draw]:
 	// every vertex-stage hash, the pixel shader, depth state, colour targets, sizes), then counts
 	// per combination every 10 s, to find all passes that draw a tessellated surface.
-	if (static const bool log_tess = std::getenv("KYTY_LOG_TESS_DRAWS") != nullptr;
+	if (static const bool log_tess = KYTY_ENV("KYTY_LOG_TESS_DRAWS") != nullptr;
 	    log_tess && buffer.GetUserConfig().GetPrimType() == Prospero::PrimitiveType::kPatch) {
 		std::string stages_text;
 		for (const auto& stage: vertex_stages) {
@@ -3403,6 +3625,153 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	                     state.ps_active && state.ps_input_info.stage.program != nullptr
 	                         ? state.ps_input_info.stage.program->shader_hash
 	                         : 0ull);
+	// w82 (diagnostics): KYTY_LOG_VP_PS=<pixel shader hash>: for the first 400 draws of that pixel
+	// shader, the viewport and every scissor register as the guest set them, the window offset,
+	// and the scissor the host ends up with. Changes nothing.
+	if (static const uint64_t vp_ps = [] {
+		    const char* value = KYTY_ENV("KYTY_LOG_VP_PS");
+		    return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
+	    }();
+	    vp_ps != 0 && state.ps_active && state.ps_input_info.stage.program != nullptr &&
+	    state.ps_input_info.stage.program->shader_hash == vp_ps) {
+		static std::atomic<uint32_t> vp_logged {0};
+		const auto n = vp_logged.fetch_add(1, std::memory_order_relaxed);
+		if (n < 400u) {
+			const auto& ctx = buffer.GetRegisters();
+			const auto& vp  = ctx.GetScreenViewport();
+			const auto& v0  = vp.viewports[0];
+			const auto& v1  = vp.viewports[1];
+			const auto  sc  = calc_final_scissor(vp, ctx.GetScanModeControl(),
+			                                     vk::Extent2D {rendering.width, rendering.height}, 0);
+			const auto& outputs = vertex_stages.back().stage.program->info.outputs;
+			const bool  vpi     = std::any_of(outputs.begin(), outputs.end(), [](const auto& output) {
+                return output.kind == ShaderRecompiler::IR::StageOutputKind::ViewportIndex;
+            });
+			std::fprintf(stderr,
+			             "[vp-log] #%u f=%d rt=%ux%u vp0 x=%.1f y=%.1f w=%.1f h=%.1f vp1 x=%.1f y=%.1f w=%.1f h=%.1f "
+			             "vpidx=%d vte=0x%x clipdis=%d vsc0=(%d,%d)-(%d,%d) screen=(%d,%d)-(%d,%d) "
+			             "window=(%d,%d)-(%d,%d)%s generic=(%d,%d)-(%d,%d)%s woff=(%d,%d) vtxwoff=%d "
+			             "hwoff=(%u,%u) final=(%d,%d)-(%d,%d) scan_vpsc=%d\n",
+			             n, buffer.GetContext().GetGpu().GetFrameNum(), rendering.width,
+			             rendering.height, v0.xoffset - v0.xscale, v0.yoffset - v0.yscale,
+			             v0.xscale * 2.0f, v0.yscale * 2.0f, v1.xoffset - v1.xscale, v1.yoffset - v1.yscale,
+			             v1.xscale * 2.0f, v1.yscale * 2.0f, vpi ? 1 : 0, vp.transform_control,
+			             ctx.GetClipControl().clip_disable ? 1 : 0, v0.viewport_scissor_left,
+			             v0.viewport_scissor_top, v0.viewport_scissor_right, v0.viewport_scissor_bottom,
+			             vp.screen_scissor_left, vp.screen_scissor_top, vp.screen_scissor_right,
+			             vp.screen_scissor_bottom, vp.window_scissor_left, vp.window_scissor_top,
+			             vp.window_scissor_right, vp.window_scissor_bottom,
+			             vp.window_scissor_window_offset_enable ? "+w" : "", vp.generic_scissor_left,
+			             vp.generic_scissor_top, vp.generic_scissor_right, vp.generic_scissor_bottom,
+			             vp.generic_scissor_window_offset_enable ? "+w" : "", vp.window_offset_x,
+			             vp.window_offset_y, ctx.GetModeControl().vtx_window_offset_enable ? 1 : 0,
+			             vp.hw_offset_x, vp.hw_offset_y, sc.left, sc.top, sc.right, sc.bottom,
+			             ctx.GetScanModeControl().vport_scissor_enable ? 1 : 0);
+			std::fprintf(stderr,
+			             "[vp-log]   #%u depth=0x%010llx dclear=%d dloadclear=%d sclear=%d zw=%d color0=0x%010llx "
+			             "colors=%u\n",
+			             n, static_cast<unsigned long long>(state.depth_info.desc.info.data.address),
+			             state.depth_info.depth_clear_enable ? 1 : 0,
+			             state.depth_info.depth_load_clear_enable ? 1 : 0,
+			             state.depth_info.stencil_clear_enable ? 1 : 0,
+			             state.depth_info.depth_write_enable ? 1 : 0,
+			             static_cast<unsigned long long>(state.color_count != 0
+			                                                 ? state.color_info[0].desc.info.data.address
+			                                                 : 0ull),
+			             state.color_count);
+		}
+	}
+	// w82b (diagnostics): KYTY_LOG_DEPTH_CLEARS=1: draws that clear depth (DB_RENDER_CONTROL
+	// DEPTH_CLEAR_ENABLE or an HTile clear) with a scissor smaller than the target. The host
+	// clears the whole render area with loadOp CLEAR; the guest clears only what the draw covers.
+	if (static const bool log_clears = KYTY_ENV("KYTY_LOG_DEPTH_CLEARS") != nullptr;
+	    log_clears && state.depth_info.image_id && state.depth_info.depth_load_clear_enable) {
+		const auto& ctx = buffer.GetRegisters();
+		const auto  sc  = calc_final_scissor(ctx.GetScreenViewport(), ctx.GetScanModeControl(),
+		                                     vk::Extent2D {rendering.width, rendering.height}, 0);
+		const bool partial = sc.left > 0 || sc.top > 0 || sc.right < static_cast<int>(rendering.width) ||
+		                     sc.bottom < static_cast<int>(rendering.height);
+		static std::atomic<uint32_t> clears_logged {0};
+		if (partial && rendering.width > 1 && clears_logged.fetch_add(1, std::memory_order_relaxed) < 200u) {
+			std::fprintf(stderr,
+			             "[depth-clear-partial] f=%d ps=%016llx depth=0x%010llx %ux%u scissor=(%d,%d)-(%d,%d) "
+			             "dclear=%d value=%f colors=%u\n",
+			             buffer.GetContext().GetGpu().GetFrameNum(),
+			             static_cast<unsigned long long>(state.ps_active && state.ps_input_info.stage.program != nullptr
+			                                                 ? state.ps_input_info.stage.program->shader_hash
+			                                                 : 0ull),
+			             static_cast<unsigned long long>(state.depth_info.desc.info.data.address),
+			             rendering.width, rendering.height, sc.left, sc.top, sc.right, sc.bottom,
+			             state.depth_info.depth_clear_enable ? 1 : 0, state.depth_info.depth_clear_value,
+			             state.color_count);
+		}
+	}
+	// w83 (diagnostics): KYTY_LOG_DEPTH_ADDR=<hex address>: every draw (first 600) whose depth
+	// target is at that address and whose scissor is smaller than the target, or that writes depth
+	// with the test ALWAYS: the pixel shader, the depth state and the scissor. Finds what resets
+	// the depth inside the mirror's rectangle before the mirror's view is drawn.
+	if (static const uint64_t watch_depth = [] {
+		    const char* value = KYTY_ENV("KYTY_LOG_DEPTH_ADDR");
+		    return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
+	    }();
+	    watch_depth != 0 &&
+	    ((state.depth_info.image_id && state.depth_info.desc.info.data.address == watch_depth) ||
+	     [&] {
+		     // w85c: or a colour target at that address
+		     for (uint32_t c = 0; c < state.color_count; c++) {
+			     if (state.color_info[c].desc.info.data.address == watch_depth) return true;
+		     }
+		     return false;
+	     }())) {
+		const auto& ctx = buffer.GetRegisters();
+		const auto& dc  = ctx.GetDepthControl();
+		const auto  sc  = calc_final_scissor(ctx.GetScreenViewport(), ctx.GetScanModeControl(),
+		                                     vk::Extent2D {rendering.width, rendering.height}, 0);
+		const bool partial = sc.left > 0 || sc.top > 0 || sc.right < static_cast<int>(rendering.width) ||
+		                     sc.bottom < static_cast<int>(rendering.height);
+		// w84: with KYTY_LOG_DEPTH_TRIGGER=<file>, nothing is logged until that file appears; then
+		// every draw on that depth target (no filter) for 3 frames, in order.
+		static const char*           depth_go = KYTY_ENV("KYTY_LOG_DEPTH_TRIGGER");
+		static std::atomic<int64_t>  depth_until {-1};
+		const int64_t                frame_now = buffer.GetContext().GetGpu().GetFrameNum();
+		bool                         log_this  = false;
+		if (depth_go != nullptr) {
+			static std::atomic<int64_t> checked {-1};
+			if (checked.exchange(frame_now) != frame_now) {
+				std::error_code ec;
+				if (std::filesystem::exists(depth_go, ec)) {
+					std::filesystem::rename(depth_go, std::string(depth_go) + ".done", ec);
+					depth_until.store(frame_now + 3);
+					std::fprintf(stderr, "[depth-addr] armed at f=%lld\n", static_cast<long long>(frame_now));
+				}
+			}
+			log_this = frame_now <= depth_until.load();
+		} else {
+			log_this = partial || (dc.z_write_enable && dc.zfunc == 7);
+		}
+		static std::atomic<uint32_t> depth_draws_logged {0};
+		if (log_this && depth_draws_logged.fetch_add(1, std::memory_order_relaxed) < 3000u) {
+			const auto& sh = ctx.GetShaderRegisters();
+			std::fprintf(stderr,
+			             "[depth-addr] f=%d ps=%016llx vs=%016llx z=%d zw=%d zfunc=%u stencil=%d "
+			             "zexport=%d kill=%d scissor=(%d,%d)-(%d,%d) colors=%u color0=0x%010llx mask=0x%x "
+			             "prim=%u tf=0x%x\n",
+			             buffer.GetContext().GetGpu().GetFrameNum(),
+			             static_cast<unsigned long long>(state.ps_active && state.ps_input_info.stage.program != nullptr
+			                                                 ? state.ps_input_info.stage.program->shader_hash
+			                                                 : 0ull),
+			             static_cast<unsigned long long>(vertex_stages.back().stage.program->shader_hash),
+			             dc.z_enable ? 1 : 0, dc.z_write_enable ? 1 : 0, dc.zfunc,
+			             dc.stencil_enable ? 1 : 0, state.ps_input_info.ps_depth_export_enable ? 1 : 0,
+			             state.ps_input_info.ps_pixel_kill_enable ? 1 : 0, sc.left, sc.top, sc.right,
+			             sc.bottom, state.color_count,
+			             static_cast<unsigned long long>(state.color_count != 0
+			                                                 ? state.color_info[0].desc.info.data.address
+			                                                 : 0ull),
+			             ctx.GetRenderTargetMask(),
+			             static_cast<uint32_t>(buffer.GetUserConfig().GetPrimType()), sh.m_vgtTfParam);
+		}
+	}
 	if (state.ps_active) {
 		if (const int paint = PaintDraws::Index(state.ps_input_info.stage.program->shader_hash);
 		    paint >= 0) {
@@ -3493,11 +3862,46 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 		                          vk::PipelineStageFlagBits::eDrawIndirect, {}, 1, &after, 0,
 		                          nullptr, 0, nullptr);
+	} else if (!mesh_active && emit.gpu_args_address != 0 && emit.start_instance_unused) {
+		// w225: the packet names no register for the start instance, so its dword means nothing: the GPU copies the three others
+		// into a ring entry whose start instance is 0.
+		auto& cache = m_context.GetBufferCache();
+		auto& args  = cache.GetBuffer(cache.FindBuffer(emit.gpu_args_address, 16u));
+		if (m_mesh_indirect == nullptr) {
+			m_mesh_indirect = std::make_unique<Buffer>(
+			    m_context.GetGraphics(), m_context.GetCommandScheduler(), MemoryUsage::DeviceLocal,
+			    0, vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eIndirectBuffer,
+			    MeshIndirectEntries * 16u);
+		}
+		vertex_indirect_buffer = m_mesh_indirect->Handle();
+		vertex_indirect_offset = (m_mesh_indirect_next++ % MeshIndirectEntries) * 16u;
+		m_context.GetCommandScheduler().EndRendering();
+		vk::MemoryBarrier before {};
+		before.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite | vk::AccessFlagBits::eIndirectCommandRead;
+		before.dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
+		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 1, &before, 0, nullptr, 0, nullptr);
+		const vk::BufferCopy copy {args.Offset(emit.gpu_args_address), vertex_indirect_offset, 12u};
+		vk_buffer.copyBuffer(args.Handle(), vertex_indirect_buffer, 1, &copy);
+		vk_buffer.fillBuffer(vertex_indirect_buffer, vertex_indirect_offset + 12u, 4u, 0u);
+		vk::MemoryBarrier after {};
+		after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+		after.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;
+		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eDrawIndirect, {}, 1, &after, 0, nullptr, 0, nullptr);
+		static std::atomic<uint64_t> copies {0};
+		if (const auto n = copies.fetch_add(1, std::memory_order_relaxed) + 1u; n == 1u || n % 20000u == 0u) {
+			std::fprintf(stderr, "[start-inst-unused] arguments copied on the GPU: %llu draws so far\n", static_cast<unsigned long long>(n));
+		}
 	} else if (!mesh_active && emit.gpu_args_address != 0) {
 		auto& cache = m_context.GetBufferCache();
 		auto& args  = cache.GetBuffer(cache.FindBuffer(emit.gpu_args_address, 16u));
 		vertex_indirect_buffer = args.Handle();
 		vertex_indirect_offset = args.Offset(emit.gpu_args_address);
+		// v490 (indgate, indirectGate.h): no GPU write marked on the argument bytes since a barrier
+		// that made such writes visible to indirect reads: rendering goes on, no barrier.
+		const bool gate = SyncToggle::IndGate();
+		const bool skip = gate && !IndirectGate::NeedsBarrier(emit.gpu_args_address, 20u);
+		if (gate) IndirectGate::NoteDecision(skip);
+		if (!skip) {
 		m_context.GetCommandScheduler().EndRendering();
 		vk::MemoryBarrier ready {};
 		ready.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
@@ -3505,6 +3909,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 		                          vk::PipelineStageFlagBits::eDrawIndirect, {}, 1, &ready, 0,
 		                          nullptr, 0, nullptr);
+		}
 	}
 
 	const bool full_barrier =
@@ -3537,14 +3942,14 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// v446t, diagnostics: KYTY_LOG_DRAW_TARGETS=<vertex or pixel hash,...>: the render targets of
 	// that shader's draws (first 64), for a device loss checkpoints pin on such a draw.
 	if (static const std::string targets_hashes = [] {
-		    const char* env = std::getenv("KYTY_LOG_DRAW_TARGETS");
+		    const char* env = KYTY_ENV("KYTY_LOG_DRAW_TARGETS");
 		    return env != nullptr ? std::string(env) : std::string();
 	    }();
 	    !targets_hashes.empty()) {
 		const auto vs = vertex_stages.back().stage.program->shader_hash;
 		const auto ps = state.ps_active ? state.ps_input_info.stage.program->shader_hash : 0ull;
 		// KYTY_LOG_DRAW_TARGETS_NOPS=1: only the draws without a pixel shader.
-		static const bool only_no_ps = std::getenv("KYTY_LOG_DRAW_TARGETS_NOPS") != nullptr;
+		static const bool only_no_ps = KYTY_ENV("KYTY_LOG_DRAW_TARGETS_NOPS") != nullptr;
 		if ((targets_hashes.find(fmt::format("{:016x}", vs)) != std::string::npos ||
 		     (ps != 0 && targets_hashes.find(fmt::format("{:016x}", ps)) != std::string::npos)) &&
 		    (!only_no_ps || ps == 0)) {
@@ -3619,7 +4024,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	if (static const bool fault_map = EnvSwitchOn("KYTY_FAULT_MAP"); fault_map) {
 		std::array<uint64_t, 24> views {};
 		size_t                   count = 0;
-		for (const auto& info: m_descriptor_images) {
+		for (const auto& info: Rec().descriptor_images) {
 			if (count < views.size()) views[count++] = reinterpret_cast<uint64_t>(static_cast<VkImageView>(info.imageView));
 		}
 		for (uint32_t i = 0; i < rendering.num_color_attachments && count < views.size(); i++) {
@@ -3630,7 +4035,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		}
 		std::array<uint32_t, 6> regions {};
 		size_t                  num_regions = 0;
-		for (const auto& stage: m_draw_bindless_regions) {
+		for (const auto& stage: Rec().draw_bindless_regions) {
 			if (num_regions < regions.size()) regions[num_regions++] = stage;
 		}
 		NoteTickWorkViews(views.data(), count, regions.data(), num_regions);
@@ -3735,12 +4140,12 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// KYTY_XRAY_MODE=<bits>: 1 depth test, 2 stencil test, 4 culling (default 7: all).
 	// Every 100 guest flips [xray] lists the (vs, ps) pairs X-rayed in that flip with their draws.
 	if (static const std::string xray = [] {
-		    const char* value = std::getenv("KYTY_XRAY_PS");
+		    const char* value = KYTY_ENV("KYTY_XRAY_PS");
 		    return value != nullptr ? std::string(value) : std::string();
 	    }();
 	    !xray.empty() && state.ps_active) {
 		static const std::string xray_vs = [] {
-			const char* value = std::getenv("KYTY_XRAY_VS");
+			const char* value = KYTY_ENV("KYTY_XRAY_VS");
 			return value != nullptr ? std::string(value) : std::string();
 		}();
 		const uint64_t vs_hash = vertex_stages.back().stage.program->shader_hash;
@@ -3753,7 +4158,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			match = xray_vs.find(fmt::format("{:016x}", vs_hash)) != std::string::npos;
 		}
 		static const uint32_t mode = [] {
-			const char* value = std::getenv("KYTY_XRAY_MODE");
+			const char* value = KYTY_ENV("KYTY_XRAY_MODE");
 			return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 7u;
 		}();
 		if (match) {
@@ -3800,15 +4205,15 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// draw (a query cannot span rendering instances), and runs without the barrier after such
 	// draws. [pops-split]: the first 16 candidates and what happened to them.
 	static const bool split_enabled = [] {
-		const char* value = std::getenv("KYTY_POPS_SPLIT_INSTANCES");
+		const char* value = KYTY_ENV("KYTY_POPS_SPLIT_INSTANCES");
 		return value != nullptr && value[0] == '1';
 	}();
 	static const uint32_t split_max = [] {
-		const char* value = std::getenv("KYTY_POPS_SPLIT_MAX");
+		const char* value = KYTY_ENV("KYTY_POPS_SPLIT_MAX");
 		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 8u;
 	}();
 	static const bool split_barrier = [] {
-		const char* value = std::getenv("KYTY_DRAW_WRITE_BARRIER");
+		const char* value = KYTY_ENV("KYTY_DRAW_WRITE_BARRIER");
 		return value == nullptr || value[0] != '0';
 	}();
 	const bool split_candidate = split_enabled && draw.instance_count > 1 && state.ps_active &&
@@ -3822,7 +4227,12 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			             draw.Name(), draw.index_count, draw.instance_count, what);
 		}
 	};
-	DrawStats::Begin(m_context, buffer);
+	static const uint64_t stats_ps = [] { // w224
+		const char* value = KYTY_ENV("KYTY_DRAW_STATS_PS");
+		return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
+	}();
+	const uint64_t this_draw_ps = state.ps_active ? state.ps_input_info.stage.program->shader_hash : 0;
+	if (stats_ps == 0 || stats_ps == this_draw_ps) DrawStats::Begin(m_context, buffer);
 	Occlusion::Begin(m_context, buffer);
 	if (mesh_active) {
 		if (split_candidate) note_split("mesh pipeline");
@@ -3958,6 +4368,53 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		DrawStats::End(m_context, buffer, info);
 	}
 	SetNextDrawSafe(false);
+	static const uint64_t probe_ps = [] { // w224
+		const char* value = KYTY_ENV("KYTY_DRAW_PROBE_PS");
+		return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
+	}();
+	if (probe_ps != 0 && probe_ps == this_draw_ps) {
+		static std::atomic<uint32_t> probed {0};
+		if (const uint32_t n = probed.fetch_add(1, std::memory_order_relaxed); n < 48u) {
+			static const char* dir = KYTY_ENV("KYTY_BUFFER_PROBE_DIR");
+			std::fprintf(stderr, "[draw-probe] draw %u flip=%llu tick=%llu\n", n, static_cast<unsigned long long>(Sync::GuestFlipCount()),
+			             static_cast<unsigned long long>(m_context.GetCommandScheduler().CurrentTick()));
+			buffer.EndRendering();
+			for (size_t s = 0; s < stages.size(); s++) {
+				if (stages[s] == nullptr || stages[s]->runtime == nullptr || !*stages[s]->runtime) continue;
+				const auto& program   = *stages[s]->runtime->program;
+				const auto& resources = *stages[s]->runtime->resources;
+				std::string line      = fmt::format("[draw-probe] draw {} stage {} {:016x}:", n, s, program.shader_hash);
+				for (size_t b = 0; b < stages[s]->buffer_sources.size(); b++) {
+					const auto& source   = stages[s]->buffer_sources[b];
+					const auto  resource = program.bindings.descriptors.front().resources[b];
+					line += fmt::format(" b{}{} {:x}+{:x}{}", b, program.info.buffers[resource].written ? "W" : "", source.address, source.size,
+					                    source.size != 0 && m_context.GetBufferCache().HasGpuDirtyBytes(source.address, source.size) ? " gpu" : "");
+				}
+				line += fmt::format(" | dma {} flat {} fills {} verify {}", program.info.uses_dma ? 1 : 0, resources.flattened_srt.size(),
+				                    resources.gpu_fills.size(), resources.srt_verify.size());
+				std::fprintf(stderr, "%s\n", line.c_str());
+				if (dir != nullptr) {
+					const auto save = [&](const char* what, const std::vector<uint32_t>& words) {
+						if (FILE* file = std::fopen(fmt::format("{}/dp_{:02}_{:016x}_{}.bin", dir, n, program.shader_hash, what).c_str(), "wb"); file != nullptr) {
+							std::fwrite(words.data(), 4, words.size(), file);
+							std::fclose(file);
+						}
+					};
+					save("user", resources.user_data);
+					save("flat", resources.flattened_srt);
+					std::vector<uint32_t> fills;
+					for (const auto& fill: resources.gpu_fills) {
+						fills.push_back(fill.flat_offset);
+						fills.push_back(static_cast<uint32_t>(fill.address));
+						fills.push_back(static_cast<uint32_t>(fill.address >> 32u));
+					}
+					save("fills", fills);
+				}
+				if (s + 1u < stages.size()) RtSnap::BufferProbeAfterDispatch(m_context, program.shader_hash, *stages[s], resources.user_data.data(),
+				                                                             static_cast<uint32_t>(resources.user_data.size()));
+			}
+		}
+	}
 	if (RtSnap::Enabled()) {
 		RtSnap::AfterCommand(m_context, "draw", stages);
 	}
@@ -3971,10 +4428,87 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		                       state.ps_active ? state.ps_input_info.stage.program->shader_hash : 0,
 		                       draw.Name());
 	}
+	{
+		// w64 (KYTY_PROBE_LIST_PS=<ps hash>, diagnostics): every image that draw binds, with its size,
+		// format and guest address, and its depth state, for the first draws in 40 frames.
+		static const uint64_t list_ps = [] {
+			const char* v = std::getenv("KYTY_PROBE_LIST_PS");
+			return v != nullptr ? std::strtoull(v, nullptr, 16) : 0ull;
+		}();
+		const uint64_t this_ps = state.ps_active ? state.ps_input_info.stage.program->shader_hash : 0;
+		static std::atomic<uint32_t> listed {12};
+		static const char* list_go = std::getenv("KYTY_PROBE_LIST_TRIGGER");
+		if (list_ps != 0 && this_ps == list_ps && list_go != nullptr && listed.load() >= 12) {
+			std::error_code ec;
+			if (std::filesystem::exists(list_go, ec)) {
+				listed.store(0);
+				std::filesystem::rename(list_go, std::string(list_go) + ".done", ec);
+			}
+		}
+		if (list_ps != 0 && this_ps == list_ps && listed.fetch_add(1, std::memory_order_relaxed) < 12) {
+			const auto& dc = buffer.GetRegisters().GetDepthControl();
+			std::fprintf(stderr, "[probe-list] ps=%016llx vs=%016llx draw %s: z=%d zw=%d zfunc=%u kill=%d colors=%u\n",
+			             static_cast<unsigned long long>(this_ps),
+			             static_cast<unsigned long long>(vertex_stages.back().stage.program->shader_hash), draw.Name(),
+			             dc.z_enable ? 1 : 0, dc.z_write_enable ? 1 : 0, static_cast<uint32_t>(dc.zfunc),
+			             state.ps_input_info.ps_pixel_kill_enable ? 1 : 0, state.color_count);
+			auto& cache = m_context.GetTextureCache();
+			for (uint32_t c = 0; c < state.color_count; c++) {
+				auto* im = cache.TryGetImage(state.color_info[c].image_id);
+				std::fprintf(stderr, "[probe-list]   color %u: img %u %ux%u fmt=%d addr=0x%llx mask=0x%08x outmode=%u\n", c,
+				             static_cast<unsigned>(state.color_info[c].image_id.index), im ? im->backing.extent.width : 0,
+				             im ? im->backing.extent.height : 0, im ? static_cast<int>(im->backing.format) : -1,
+				             im ? static_cast<unsigned long long>(im->info.data.address) : 0ull, buffer.GetRegisters().GetRenderTargetMask(), c < 8 ? static_cast<unsigned>(state.ps_input_info.target_output_mode[c]) : 0u);
+			}
+			if (auto* im = cache.TryGetImage(state.depth_info.image_id)) {
+				std::fprintf(stderr, "[probe-list]   depth: img %u %ux%u fmt=%d addr=0x%llx\n",
+				             static_cast<unsigned>(state.depth_info.image_id.index), im->backing.extent.width,
+				             im->backing.extent.height, static_cast<int>(im->backing.format),
+				             static_cast<unsigned long long>(im->info.data.address));
+			}
+			for (size_t s = 0; s < stages.size(); s++) {
+				if (stages[s] == nullptr) continue;
+				for (size_t i = 0; i < stages[s]->images.size(); i++) {
+					auto* im = cache.TryGetImage(stages[s]->images[i].image_id);
+					std::fprintf(stderr, "[probe-list]   stage %zu image %zu: img %u %ux%u fmt=%d addr=0x%llx\n", s, i,
+					             static_cast<unsigned>(stages[s]->images[i].image_id.index),
+					             im ? im->backing.extent.width : 0, im ? im->backing.extent.height : 0,
+					             im ? static_cast<int>(im->backing.format) : -1,
+					             im ? static_cast<unsigned long long>(im->info.data.address) : 0ull);
+					DumpProbeImage(m_context, im, listed.load(), s, i, this_ps); // w79
+				}
+			}
+		}
+	}
+	if (AddrWatch::Enabled() &&
+	    AddrWatch::Active(m_context.GetGraphics().presented_frames.load(std::memory_order_relaxed))) {
+		const uint32_t aw_n     = AddrWatch::NextOrder();
+		auto&          aw_cache = m_context.GetTextureCache();
+		const uint64_t aw_ps    = state.ps_active ? state.ps_input_info.stage.program->shader_hash : 0;
+		const uint64_t aw_vs    = vertex_stages.back().stage.program->shader_hash;
+		auto aw_out = [&](ImageId id, const char* how) {
+			auto* im = aw_cache.TryGetImage(id);
+			if (im != nullptr && AddrWatch::Watched(im->info.data.address)) {
+				std::fprintf(stderr, "[addr-watch] n=%u q=%u draw vs=%016llx ps=%016llx %s img=%u addr=0x%llx %ux%u\n", aw_n, AddrWatch::Queue().load(),
+				             static_cast<unsigned long long>(aw_vs), static_cast<unsigned long long>(aw_ps), how,
+				             static_cast<unsigned>(id.index), static_cast<unsigned long long>(im->info.data.address),
+				             im->backing.extent.width, im->backing.extent.height);
+			}
+		};
+		for (uint32_t c = 0; c < state.color_count; c++) aw_out(state.color_info[c].image_id, "T");
+		aw_out(state.depth_info.image_id, "Z");
+		for (size_t s = 0; s < stages.size(); s++) {
+			if (stages[s] == nullptr) continue;
+			for (const auto& b: stages[s]->images) aw_out(b.image_id, "r");
+		}
+	}
 	Profiler::Add(Profiler::Counter::Draws);
+	Common::DrawLedger::Note(Common::DrawLedger::Drawn, vertex_stages.back().stage.program->shader_hash,
+	                         state.ps_active ? state.ps_input_info.stage.program->shader_hash : 0, draw.index_count, draw.instance_count,
+	                         emit.gpu_args_address); // w197
 	GpuProfiler::End(buffer, gpu_zone);
 	GpuTiming::After(m_context, buffer,
-	                 state.ps_active ? state.ps_input_info.stage.program->shader_hash
+	                 state.ps_active ? state.ps_input_info.stage.program->shader_hash ^ (pops_dropped ? 1u : 0u)
 	                                 : vertex_stages.back().stage.program->shader_hash,
 	                 GpuTiming::Draw);
 
@@ -3993,7 +4527,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// KYTY_DRAW_WRITE_BARRIER=0 (experiment): no barrier after a draw that writes buffers; only
 	// the guest's own sync orders its writes, as on the console.
 	static const bool draw_write_barrier = [] {
-		const char* value = std::getenv("KYTY_DRAW_WRITE_BARRIER");
+		const char* value = KYTY_ENV("KYTY_DRAW_WRITE_BARRIER");
 		return value == nullptr || value[0] != '0';
 	}();
 	if (shader_write_stages && draw_write_barrier && !SyncToggle::SkipDrawWriteBarrier()) {
@@ -4004,7 +4538,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		m_context.GetCommandScheduler().EndRendering();
 		FullMemoryBarrier(vk_buffer);
 	}
-	if (m_replay.census_indexed) {
+	if (Rec().replay.census_indexed) {
 		// KYTY_RENDER_STATS ([multi-packets]): an indexed multi-draw packet's sub-draw, by class.
 		bool census_writes = shader_write_stages || full_barrier ||
 		                     (state.ps_active && (writes_memory(state.ps_input_info.stage) ||
@@ -4019,7 +4553,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 			RenderStats::NoteMultiPacket(RenderStats::MultiPacketNote::IndexedWrites);
 		}
 	}
-	if (m_replay.active ||
+	if (Rec().replay.active ||
 	    (RenderStats::IndirectReplayActive() && emit.gpu_args_address != 0)) {
 		bool writes = shader_write_stages || full_barrier ||
 		              (state.ps_active && (writes_memory(state.ps_input_info.stage) ||
@@ -4029,13 +4563,13 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		}
 		const auto& run = MeshArgsRun();
 		// Captured only while replay is active, so the toggle's off windows pay nothing for it.
-		const bool indirect_base = !m_replay.active && emit.gpu_args_address != 0 &&
+		const bool indirect_base = !Rec().replay.active && emit.gpu_args_address != 0 &&
 		                           RenderStats::IndirectReplayActive() &&
 		                           state.vertex_info[0].mesh.fast_launch &&
 		                           mesh_indirect_buffer != nullptr && emit.indirect_packet != nullptr &&
 		                           run.last_used_packet == emit.indirect_packet &&
 		                           run.last_used_generation == run.generation;
-		const bool cpu_base = emit.gpu_args_address == 0 && m_replay.active && !mesh_indirect_buffer;
+		const bool cpu_base = emit.gpu_args_address == 0 && Rec().replay.active && !mesh_indirect_buffer;
 		if (mesh_active && !draw.IsIndexed() && (cpu_base || indirect_base) &&
 		    vertex_stages.size() == 1 && buffer.IsRendering() &&
 		    buffer.CurrentRenderState() == rendering) {
@@ -4046,7 +4580,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 				const auto reason = !mesh_active || !state.vertex_info[0].mesh.fast_launch
 				                        ? RenderStats::IndirectReplayNote::BaseNotFastLaunch
 				                        : RenderStats::IndirectReplayNote::BaseArgsRun;
-				m_replay.indirect_invalid_reason = static_cast<uint32_t>(reason);
+				Rec().replay.indirect_invalid_reason = static_cast<uint32_t>(reason);
 				RenderStats::NoteIndirectReplay(reason);
 			} else {
 				RenderStats::NoteReplay(RenderStats::ReplayNote::BaseNotMesh);
@@ -4062,7 +4596,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
                                const DrawIndexArgs& args) {
 	KYTY_PROFILER_FUNCTION();
-	m_replay.valid = false;
+	Rec().replay.valid = false;
 
 	EXIT_IF(buffer.IsInvalid());
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
@@ -4165,6 +4699,15 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 	cpu_begin_phase_.reset();
 	if (!PrepareDrawRenderState(buffer, draw, args.render_target_slice_offset, state)) {
 		Common::FrameSkips::Skip(Common::FrameSkips::PrepFailed);
+		{ // w197
+			uint64_t vs = 0;
+			for (const auto& stage: state.vertex_info) {
+				if (stage.stage.program != nullptr) vs = stage.stage.program->shader_hash;
+			}
+			Common::DrawLedger::Note(Common::DrawLedger::NotPrepared, vs,
+			                         state.ps_active && state.ps_input_info.stage.program != nullptr ? state.ps_input_info.stage.program->shader_hash : 0,
+			                         draw.index_count, draw.instance_count, 0);
+		}
 		ResetBindings();
 		return;
 	}
@@ -4193,7 +4736,7 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const DrawAutoArgs& args) {
 	KYTY_PROFILER_FUNCTION();
-	m_replay.valid = false;
+	Rec().replay.valid = false;
 
 	EXIT_IF(buffer.IsInvalid());
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
@@ -4207,7 +4750,7 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 	                    args.first_instance);
 	// KYTY_LOG_GPU_ARGS_DRAWS=1: each new (es, gs, ps) of a DrawIndexAuto with GPU-written
 	// arguments, once, with the arguments' address.
-	static const bool log_gpu_args = std::getenv("KYTY_LOG_GPU_ARGS_DRAWS") != nullptr;
+	static const bool log_gpu_args = KYTY_ENV("KYTY_LOG_GPU_ARGS_DRAWS") != nullptr;
 	if (log_gpu_args && (args.gpu_args_address != 0 || args.gpu_instance_count_address != 0)) {
 		static std::mutex                   seen_mutex;
 		static std::unordered_set<uint64_t> seen;
@@ -4287,6 +4830,15 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 	cpu_begin_phase_.reset();
 	if (!PrepareDrawRenderState(buffer, draw, args.render_target_slice_offset, state)) {
 		Common::FrameSkips::Skip(Common::FrameSkips::PrepFailed);
+		{ // w197
+			uint64_t vs = 0;
+			for (const auto& stage: state.vertex_info) {
+				if (stage.stage.program != nullptr) vs = stage.stage.program->shader_hash;
+			}
+			Common::DrawLedger::Note(Common::DrawLedger::NotPrepared, vs,
+			                         state.ps_active && state.ps_input_info.stage.program != nullptr ? state.ps_input_info.stage.program->shader_hash : 0,
+			                         draw.index_count, draw.instance_count, 0);
+		}
 		ResetBindings();
 		return;
 	}
@@ -4303,11 +4855,11 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 	// frame; on the GPU they are now validated against the device's limits (MeshIndirectArgs), so
 	// they are read there by default again. KYTY_GPU_ARGS_MESH=0 reads them here.
 	static const bool gpu_args_mesh = [] {
-		const char* value = std::getenv("KYTY_GPU_ARGS_MESH");
+		const char* value = KYTY_ENV("KYTY_GPU_ARGS_MESH");
 		return value == nullptr || value[0] != '0';
 	}();
 	static const bool gpu_args_vertex = [] {
-		const char* value = std::getenv("KYTY_GPU_ARGS_VERTEX");
+		const char* value = KYTY_ENV("KYTY_GPU_ARGS_VERTEX");
 		return value == nullptr || value[0] != '0';
 	}();
 	if (args.gpu_args_address != 0) {
@@ -4318,7 +4870,7 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 		if (!gpu_ok) {
 			uint32_t words[4] {};
 			m_context.GetBufferCache().WaitSharedWrites(args.gpu_args_address, sizeof(words));
-			static const bool args_debug = std::getenv("KYTY_ARGS_DEBUG") != nullptr;
+			static const bool args_debug = KYTY_ENV("KYTY_ARGS_DEBUG") != nullptr;
 			const auto        before =
 			    args_debug ? m_context.GetBufferCache().DescribeWriteState(args.gpu_args_address)
 			                      : std::string {};
@@ -4329,7 +4881,13 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 			drawn.vertex_count     = words[0];
 			drawn.instance_count   = words[1];
 			drawn.first_vertex     = words[2];
-			drawn.first_instance   = words[3];
+			drawn.first_instance   = args.start_instance_unused ? 0u : words[3]; // w225
+			if (args.start_instance_unused && words[3] != 0) {
+				static std::atomic<uint32_t> told {0};
+				if (told.fetch_add(1, std::memory_order_relaxed) < 24u) {
+					std::fprintf(stderr, "[start-inst-unused] arguments read here: vertices %u instances %u, start instance %u not used\n", words[0], words[1], words[3]);
+				}
+			}
 			drawn.gpu_args_address = 0;
 			if (words[0] > (1u << 22u) || words[1] > 65535u) {
 				static std::atomic<uint32_t> odd {0};
@@ -4397,6 +4955,7 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 	emit.gpu_instance_count_address = drawn.gpu_instance_count_address;
 	emit.start_instance_sgpr = drawn.gpu_args_address != 0 ? drawn.start_instance_sgpr : 0u;
 	emit.indirect_packet = drawn.gpu_args_address != 0 ? drawn.indirect_packet : nullptr;
+	emit.start_instance_unused = drawn.gpu_args_address != 0 && drawn.start_instance_unused; // w225
 	LogWatchedDraw(drawn_info, state, ucfg.GetIndexOffset(), 0, drawn.first_vertex,
 	               static_cast<int32_t>(emit.first_vertex), emit.first_instance, indirect);
 
@@ -4408,13 +4967,13 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 }
 
 void RenderExecutor::BeginMultiDraw() {
-	m_replay.active = true;
-	m_replay.valid  = false;
+	Rec().replay.active = true;
+	Rec().replay.valid  = false;
 }
 
 void RenderExecutor::EndMultiDraw() {
-	m_replay.active = false;
-	m_replay.valid  = false;
+	Rec().replay.active = false;
+	Rec().replay.valid  = false;
 }
 
 // Per-draw diagnostics that a replayed draw would skip: the replay is off while any runs.
@@ -4435,7 +4994,7 @@ static void ShaderBytesForReplay(const HW::Shader& sh, std::vector<uint8_t>& out
 // KYTY_LOG_INDIRECT_DRAWS (graphicsRun.cpp) logs per indirect draw: replay would skip those lines.
 static bool LogIndirectDraw() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_LOG_INDIRECT_DRAWS");
+		const char* value = KYTY_ENV("KYTY_LOG_INDIRECT_DRAWS");
 		return value != nullptr && std::strtoul(value, nullptr, 10) != 0;
 	}();
 	return enabled;
@@ -4444,7 +5003,7 @@ static bool LogIndirectDraw() {
 // A diagnostic switch is on when set to anything but empty or "0" (fps plan 11-15: KYTY_FAULT_MAP=0
 // in the fps launchers counted as set and turned multi-draw replay off in every run).
 static bool EnvSwitchOn(const char* name) {
-	const char* value = std::getenv(name);
+	const char* value = Common::CachedGetenv(name);
 	return value != nullptr && value[0] != '\0' && !(value[0] == '0' && value[1] == '\0');
 }
 
@@ -4485,7 +5044,7 @@ void RenderExecutor::CaptureReplayBase(CommandBuffer& buffer, const DrawCallInfo
                                        const void* gpu_args_buffer) {
 	const CpuCost::Phase cpu_phase_("Replay::CaptureBase");
 	(void)draw;
-	auto& base = m_replay;
+	auto& base = Rec().replay;
 	base.valid = false;
 	base.indirect = false;
 	base.indirect_invalid_reason = static_cast<uint32_t>(RenderStats::IndirectReplayNote::NoBase);
@@ -4558,12 +5117,12 @@ void RenderExecutor::CaptureReplayBase(CommandBuffer& buffer, const DrawCallInfo
 	base.vs_shader_hash = vs_stage.program->shader_hash;
 	base.ps_active      = state.ps_active;
 	base.ps_shader_hash = state.ps_active ? state.ps_input_info.stage.program->shader_hash : 0;
-	base.vs_shader_data = m_graphics_bindings.vertex[0].shader_data;
+	base.vs_shader_data = Rec().graphics_bindings.vertex[0].shader_data;
 	base.bound_data     = base.vs_shader_data;
 	base.tick           = m_context.GetCommandScheduler().CurrentTick();
 	base.buffer         = &buffer;
 	base.rendering      = buffer.CurrentRenderState();
-	base.commit_generation = m_last_commit.generation;
+	base.commit_generation = Rec().last_commit.generation;
 	base.layout         = layout;
 	base.mesh           = state.vertex_info[0].mesh;
 	base.indirect       = emit.gpu_args_address != 0;
@@ -4593,9 +5152,9 @@ void RenderExecutor::CaptureReplayBase(CommandBuffer& buffer, const DrawCallInfo
 }
 
 void RenderExecutor::InvalidateIndirectReplay(uint32_t reason) {
-	if (m_replay.valid && m_replay.indirect) {
-		m_replay.valid = false;
-		m_replay.indirect_invalid_reason = reason;
+	if (Rec().replay.valid && Rec().replay.indirect) {
+		Rec().replay.valid = false;
+		Rec().replay.indirect_invalid_reason = reason;
 	}
 	RenderStats::g_indirect_base_maybe.store(false, std::memory_order_relaxed);
 }
@@ -4604,17 +5163,17 @@ void RenderExecutor::InvalidateIndirectReplay(uint32_t reason) {
 // while the base of its last full sub-draw still stands (what a replay of one more sub-draw
 // would have checked first).
 void RenderExecutor::CensusMultiDrawEnd(CommandBuffer& buffer) {
-	auto&             base = m_replay;
+	auto&             base = Rec().replay;
 	Common::LockGuard lock(m_context.GetMutex());
 	base.census_valid = base.active && base.valid && !base.indirect && base.buffer == &buffer &&
 	                    base.tick == m_context.GetCommandScheduler().CurrentTick() &&
 	                    buffer.IsRendering() && buffer.CurrentRenderState() == base.rendering &&
-	                    m_last_commit.generation == base.commit_generation;
+	                    Rec().last_commit.generation == base.commit_generation;
 	if (!base.census_valid) {
 		return;
 	}
 	base.census_tick              = base.tick;
-	base.census_commit_generation = m_last_commit.generation;
+	base.census_commit_generation = Rec().last_commit.generation;
 	const auto& ctx  = buffer.GetRegisters();
 	const auto& ucfg = buffer.GetUserConfig();
 	base.census_ctx.resize(sizeof(ctx));
@@ -4630,7 +5189,7 @@ void RenderExecutor::CensusMultiDrawEnd(CommandBuffer& buffer) {
 void RenderExecutor::CensusMultiDrawFirst(CommandBuffer& buffer) {
 	using Note = RenderStats::MultiPacketNote;
 	RenderStats::NoteMultiPacket(Note::FirstDraws);
-	auto& base = m_replay;
+	auto& base = Rec().replay;
 	if (!base.census_valid) {
 		RenderStats::NoteMultiPacket(Note::FirstNoBase);
 		return;
@@ -4639,7 +5198,7 @@ void RenderExecutor::CensusMultiDrawFirst(CommandBuffer& buffer) {
 	Common::LockGuard lock(m_context.GetMutex());
 	if (m_context.GetCommandScheduler().CurrentTick() != base.census_tick || &buffer != base.buffer ||
 	    !buffer.IsRendering() || !(buffer.CurrentRenderState() == base.rendering) ||
-	    m_last_commit.generation != base.census_commit_generation) {
+	    Rec().last_commit.generation != base.census_commit_generation) {
 		RenderStats::NoteMultiPacket(Note::FirstOtherCommit);
 		return;
 	}
@@ -4666,6 +5225,87 @@ void RenderExecutor::CensusMultiDrawFirst(CommandBuffer& buffer) {
 		}
 	}
 	RenderStats::NoteMultiPacket(same ? Note::FirstSameState : Note::FirstStateChanged);
+	static const bool multi_diff = KYTY_ENV("KYTY_MULTI_DIFF") != nullptr;
+	if (multi_diff) {
+		struct DiffStats {
+			uint64_t firsts = 0, same = 0, ctx = 0, ucfg = 0, sh = 0, ps_user = 0, vs = 0, only_ps_user = 0,
+			         only_sh = 0, only_ctx = 0, only_vs = 0;
+			std::unordered_map<uint32_t, uint64_t> ctx_words, sh_words;
+			std::unordered_map<uint64_t, uint64_t> shaders;
+		};
+		static DiffStats d;
+		d.firsts++;
+		const bool ctx_same  = base.census_ctx.size() == sizeof(ctx) &&
+		                       std::memcmp(base.census_ctx.data(), &ctx, sizeof(ctx)) == 0;
+		const bool ucfg_same = base.census_ucfg.size() == sizeof(ucfg) &&
+		                       std::memcmp(base.census_ucfg.data(), &ucfg, sizeof(ucfg)) == 0;
+		const bool sh_same   = base.census_sh == base.census_scratch;
+		const bool psu_same  = std::min<uint32_t>(ps.ps_regs.rsrc2.user_sgpr, base.ps_user.size()) ==
+		                          base.ps_user_count &&
+		                      std::equal(base.ps_user.begin(), base.ps_user.begin() + base.ps_user_count,
+		                                 ps.ps_user_sgpr.value);
+		bool vs_same = true;
+		{
+			ShaderVertexInputInfo described;
+			const auto params = PrepareProgram(sh.GetVs(), ctx, ucfg, described);
+			vs_same = params.hash == base.vs_params_hash && params.user_data_count == base.vs_user_count;
+			for (uint32_t i = 0; vs_same && i < params.user_data_count; i++) {
+				vs_same = params.user_data[i] == base.vs_user[i] || ((base.vs_plan_reads >> i) & 1u) == 0;
+			}
+		}
+		d.same += same ? 1u : 0u;
+		d.ctx += ctx_same ? 0u : 1u;
+		d.ucfg += ucfg_same ? 0u : 1u;
+		d.sh += sh_same ? 0u : 1u;
+		d.ps_user += psu_same ? 0u : 1u;
+		d.vs += vs_same ? 0u : 1u;
+		d.only_ps_user += (!psu_same && ctx_same && ucfg_same && vs_same) ? 1u : 0u;
+		d.only_sh += (!sh_same && ctx_same && ucfg_same && psu_same && vs_same) ? 1u : 0u;
+		d.only_ctx += (!ctx_same && ucfg_same && sh_same && psu_same && vs_same) ? 1u : 0u;
+		d.only_vs += (!vs_same && ctx_same && ucfg_same && psu_same) ? 1u : 0u;
+		if (!same) {
+			d.shaders[base.vs_shader_hash ^ (base.ps_shader_hash * 31u)]++;
+		}
+		if (!ctx_same && base.census_ctx.size() == sizeof(ctx)) {
+			const auto* a = reinterpret_cast<const uint32_t*>(base.census_ctx.data());
+			const auto* b = reinterpret_cast<const uint32_t*>(&ctx);
+			for (uint32_t w = 0; w < sizeof(ctx) / 4; w++) {
+				if (a[w] != b[w]) d.ctx_words[w]++;
+			}
+		}
+		if (!sh_same && base.census_sh.size() == base.census_scratch.size()) {
+			const auto* a = base.census_sh.data();
+			const auto* b = base.census_scratch.data();
+			for (uint32_t w = 0; w + 4 <= base.census_sh.size(); w += 4) {
+				if (std::memcmp(a + w, b + w, 4) != 0) d.sh_words[w / 4]++;
+			}
+		}
+		if ((d.firsts & 8191u) == 0) {
+			const auto top = [](const std::unordered_map<uint32_t, uint64_t>& m) {
+				std::vector<std::pair<uint64_t, uint32_t>> v;
+				for (const auto& [k, c]: m) v.emplace_back(c, k);
+				std::sort(v.rbegin(), v.rend());
+				std::string out;
+				for (size_t i = 0; i < v.size() && i < 12; i++) {
+					out += " w" + std::to_string(v[i].second) + "(+0x" +
+					       fmt::format("{:x}", v[i].second * 4) + ")=" + std::to_string(v[i].first);
+				}
+				return out;
+			};
+			std::fprintf(stderr,
+			             "[multi-diff] firsts %llu same %llu | differs: ctx %llu ucfg %llu sh %llu ps_user %llu vs %llu | "
+			             "only: ps_user %llu sh %llu ctx %llu vs %llu | shader pairs %zu\n",
+			             (unsigned long long)d.firsts, (unsigned long long)d.same, (unsigned long long)d.ctx,
+			             (unsigned long long)d.ucfg, (unsigned long long)d.sh, (unsigned long long)d.ps_user,
+			             (unsigned long long)d.vs, (unsigned long long)d.only_ps_user,
+			             (unsigned long long)d.only_sh, (unsigned long long)d.only_ctx,
+			             (unsigned long long)d.only_vs, d.shaders.size());
+			std::fprintf(stderr, "[multi-diff] ctx words (of %zu):%s\n", sizeof(ctx) / 4, top(d.ctx_words).c_str());
+			std::fprintf(stderr, "[multi-diff] sh words (of %zu):%s\n", base.census_sh.size() / 4,
+			             top(d.sh_words).c_str());
+			d = DiffStats {};
+		}
+	}
 }
 
 static bool ReplayIndirectDiagnosticsActive(const CommandBuffer& buffer, bool ps_active,
@@ -4700,7 +5340,7 @@ bool RenderExecutor::ReplayIndirectDraw(uint64_t submit_id, CommandBuffer& buffe
                                         uint64_t gpu_args_address, uint32_t start_instance_sgpr,
                                         const uint32_t* packet) {
 	const CpuCost::Phase cpu_phase_("Replay::IndirectDraw");
-	auto& base = m_replay;
+	auto& base = Rec().replay;
 	if (!base.valid || !base.indirect) {
 		const auto reason = base.indirect_invalid_reason <
 		                            static_cast<uint32_t>(RenderStats::IndirectReplayNote::Count)
@@ -4738,7 +5378,7 @@ bool RenderExecutor::ReplayIndirectDraw(uint64_t submit_id, CommandBuffer& buffe
 	    !buffer.IsRendering() || !(buffer.CurrentRenderState() == base.rendering)) {
 		return fail(RenderStats::IndirectReplayNote::CommandChanged);
 	}
-	if (m_last_commit.generation != base.commit_generation) {
+	if (Rec().last_commit.generation != base.commit_generation) {
 		return fail(RenderStats::IndirectReplayNote::CommitChanged);
 	}
 	if (ReplayIndirectDiagnosticsActive(buffer, base.ps_active, base.ps_shader_hash)) {
@@ -4781,7 +5421,7 @@ bool RenderExecutor::ReplayIndirectDraw(uint64_t submit_id, CommandBuffer& buffe
 	    !buffer.IsRendering() || !(buffer.CurrentRenderState() == base.rendering)) {
 		return fail(RenderStats::IndirectReplayNote::CommandChanged);
 	}
-	if (m_last_commit.generation != base.commit_generation) {
+	if (Rec().last_commit.generation != base.commit_generation) {
 		return fail(RenderStats::IndirectReplayNote::CommitChanged);
 	}
 	auto&       sh = buffer.GetShaders();
@@ -4843,13 +5483,14 @@ bool RenderExecutor::ReplayIndirectDraw(uint64_t submit_id, CommandBuffer& buffe
 	                            0u};
 	static_assert(std::size(draw_data) == ShaderRecompiler::IR::PushData::MeshDrawDwordCount);
 	// The commit's stages (a linked pipeline's push range names every graphics stage).
-	const auto mesh_push_stages = m_last_commit.push_stages;
+	const auto mesh_push_stages = Rec().last_commit.push_stages;
 	vk_buffer.pushConstants(base.layout, mesh_push_stages, 0, sizeof(draw_data), draw_data);
 	vk_buffer.drawMeshTasksIndirectEXT(consumed->buffer, consumed->offset, 1, 16u);
 	NoteTickWork(scheduler.CurrentTick(), 'D', base.vs_shader_hash,
 	             base.ps_shader_hash);
 	SetNextDrawSafe(false);
 	Profiler::Add(Profiler::Counter::Draws);
+	Common::DrawLedger::Note(Common::DrawLedger::Drawn, base.vs_shader_hash, base.ps_shader_hash, 0, 0, gpu_args_address);
 	RenderStats::NoteIndirectReplay(RenderStats::IndirectReplayNote::Replayed);
 	return true;
 }
@@ -4858,7 +5499,7 @@ bool RenderExecutor::ReplayMultiDraw(uint64_t submit_id, CommandBuffer& buffer,
                                      uint32_t vertex_count, uint32_t instance_count,
                                      uint32_t first_vertex, uint32_t first_instance) {
 	const CpuCost::Phase cpu_phase_("Replay::MultiDraw");
-	auto& base = m_replay;
+	auto& base = Rec().replay;
 	if (!base.active || !base.valid) {
 		RenderStats::NoteReplay(RenderStats::ReplayNote::NoBase);
 		return false;
@@ -4881,7 +5522,7 @@ bool RenderExecutor::ReplayMultiDraw(uint64_t submit_id, CommandBuffer& buffer,
 		base.valid = false;
 		return false;
 	}
-	if (m_last_commit.generation != base.commit_generation) {
+	if (Rec().last_commit.generation != base.commit_generation) {
 		RenderStats::NoteReplay(RenderStats::ReplayNote::CommitChanged);
 		base.valid = false;
 		return false;
@@ -4966,7 +5607,7 @@ bool RenderExecutor::ReplayMultiDraw(uint64_t submit_id, CommandBuffer& buffer,
 	const uint32_t draw_data[] {vertex_count, first_vertex, first_instance, 0u, 0u, 0u, 0u};
 	static_assert(std::size(draw_data) == ShaderRecompiler::IR::PushData::MeshDrawDwordCount);
 	// The commit's stages (a linked pipeline's push range names every graphics stage).
-	const auto mesh_push_stages = m_last_commit.push_stages;
+	const auto mesh_push_stages = Rec().last_commit.push_stages;
 	vk_buffer.pushConstants(base.layout, mesh_push_stages, 0, sizeof(draw_data), draw_data);
 	NoteTickWork(scheduler.CurrentTick(), 'D', base.vs_shader_hash, base.ps_shader_hash);
 	const uint32_t mesh_groups = (primitives - 1u) / base.mesh.primitives_per_group + 1u;
@@ -4987,6 +5628,7 @@ bool RenderExecutor::ReplayMultiDraw(uint64_t submit_id, CommandBuffer& buffer,
 		groups_done += groups;
 	} while (groups_done < mesh_groups);
 	Profiler::Add(Profiler::Counter::Draws);
+	Common::DrawLedger::Note(Common::DrawLedger::Drawn, base.vs_shader_hash, base.ps_shader_hash, mesh_groups, instance_count, 0);
 	return true;
 }
 

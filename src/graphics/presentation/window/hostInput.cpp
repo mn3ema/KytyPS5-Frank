@@ -1,5 +1,12 @@
 #include "graphics/presentation/window/hostInput.h"
+#include "common/rtSwitch.h"
+#include "common/cachedGetenv.h"
 
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <utility>
+#include <system_error>
 #include <SDL3/SDL.h>
 
 #ifdef _WIN32
@@ -373,6 +380,95 @@ void DefaultKeyboardInput(int key_code, bool down) {
 	}
 }
 
+// w115, KYTY_PAD_FILE=<path>: test runs driven while they run. When the file appears it is read, removed and
+// played, one command a line: "<button> <ms>" (as KYTY_AUTO_INPUT's, and l2, r2, l3, r3), "<axis> <0-255>" (lx, ly,
+// rx, ry: stays until set again; 128 is the middle), "wait <ms>". "center" lets everything go, as the end does.
+void StartPadFile() {
+	const char* path = KYTY_ENV("KYTY_PAD_FILE");
+	if (path == nullptr || path[0] == '\0') {
+		return;
+	}
+	std::thread([file = std::string(path)] {
+		const auto axis_of = [](const std::string& name) {
+			return name == "lx"   ? Controller::Axis::LeftX
+			       : name == "ly" ? Controller::Axis::LeftY
+			       : name == "rx" ? Controller::Axis::RightX
+			       : name == "ry" ? Controller::Axis::RightY
+			                      : Controller::Axis::AxisMax;
+		};
+		const auto button_of = [](const std::string& name) -> uint32_t {
+			if (name == "cross") return Controller::PAD_BUTTON_CROSS;
+			if (name == "circle") return Controller::PAD_BUTTON_CIRCLE; if (name == "touchpad") return Controller::PAD_BUTTON_TOUCH_PAD;
+			if (name == "square") return Controller::PAD_BUTTON_SQUARE;
+			if (name == "triangle") return Controller::PAD_BUTTON_TRIANGLE;
+			if (name == "up") return Controller::PAD_BUTTON_UP;
+			if (name == "down") return Controller::PAD_BUTTON_DOWN;
+			if (name == "left") return Controller::PAD_BUTTON_LEFT;
+			if (name == "right") return Controller::PAD_BUTTON_RIGHT;
+			if (name == "options") return Controller::PAD_BUTTON_OPTIONS;
+			if (name == "l1") return Controller::PAD_BUTTON_L1;
+			if (name == "r1") return Controller::PAD_BUTTON_R1;
+			if (name == "l2") return Controller::PAD_BUTTON_L2;
+			if (name == "r2") return Controller::PAD_BUTTON_R2;
+			if (name == "l3") return Controller::PAD_BUTTON_L3;
+			if (name == "r3") return Controller::PAD_BUTTON_R3;
+			return 0;
+		};
+		const auto center = [] {
+			for (const auto axis: {Controller::Axis::LeftX, Controller::Axis::LeftY, Controller::Axis::RightX,
+			                       Controller::Axis::RightY}) {
+				Controller::SetAxis(Controller::HOST_INPUT_CONTROLLER_ID, axis, 128);
+			}
+		};
+		for (;;) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			std::error_code ec;
+			if (!std::filesystem::exists(file, ec)) {
+				continue;
+			}
+			std::vector<std::pair<std::string, int>> commands;
+			{
+				std::ifstream in(file);
+				std::string   line;
+				while (std::getline(in, line)) {
+					std::istringstream words(line);
+					std::string        name;
+					int                value = 0;
+					if (words >> name) {
+						words >> value;
+						commands.emplace_back(name, value);
+					}
+				}
+			}
+			if (!std::filesystem::remove(file, ec)) {
+				continue; // still being written
+			}
+			for (const auto& [name, value]: commands) {
+				const int ms = std::clamp(value, 0, 60000);
+				std::fprintf(stderr, "[pad-file] %s %d\n", name.c_str(), value);
+				// w174: "+l2" holds a button until "-l2"; "rt" turns ray tracing on or off (F9) without the window in front.
+				if (name == "rt") {
+					Common::RtSwitch::Toggle();
+				} else if (name.size() > 1 && (name[0] == '+' || name[0] == '-') && button_of(name.substr(1)) != 0) {
+					SetButton(button_of(name.substr(1)), name[0] == '+');
+				} else if (name == "wait") {
+					std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+				} else if (name == "center") {
+					center();
+				} else if (const auto axis = axis_of(name); axis != Controller::Axis::AxisMax) {
+					Controller::SetAxis(Controller::HOST_INPUT_CONTROLLER_ID, axis, std::clamp(value, 0, 255));
+				} else if (const auto button = button_of(name); button != 0) {
+					SetButton(button, true);
+					std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+					SetButton(button, false);
+					std::this_thread::sleep_for(std::chrono::milliseconds(150));
+				}
+			}
+			center();
+		}
+	}).detach();
+}
+
 // KYTY_AUTO_INPUT="<seconds>:<button>[*<count>],...": scripted pad presses for unattended test
 // runs (getting from the title screen into a save without anyone at the keyboard). Seconds count
 // from the first input poll; each press holds the button 150 ms, repeated presses 600 ms apart.
@@ -383,7 +479,8 @@ void StartAutoInput() {
 		return;
 	}
 	started            = true;
-	const char* script = std::getenv("KYTY_AUTO_INPUT");
+	StartPadFile(); // w115
+	const char* script = KYTY_ENV("KYTY_AUTO_INPUT");
 	if (script == nullptr || script[0] == '\0') {
 		return;
 	}
@@ -408,7 +505,7 @@ void StartAutoInput() {
 			}
 			uint32_t button = 0;
 			if (name == "cross") button = Controller::PAD_BUTTON_CROSS;
-			if (name == "circle") button = Controller::PAD_BUTTON_CIRCLE;
+			if (name == "circle") button = Controller::PAD_BUTTON_CIRCLE; if (name == "touchpad") button = Controller::PAD_BUTTON_TOUCH_PAD;
 			if (name == "square") button = Controller::PAD_BUTTON_SQUARE;
 			if (name == "triangle") button = Controller::PAD_BUTTON_TRIANGLE;
 			if (name == "up") button = Controller::PAD_BUTTON_UP;
@@ -514,7 +611,7 @@ void HostInputInit(SDL_Window* window) {
 	}
 #ifdef _WIN32
 	// Opt-in local automation follows the normal key mapping without stealing focus.
-	const char* diagnostic_input = std::getenv("KYTY_DIAGNOSTIC_INPUT");
+	const char* diagnostic_input = KYTY_ENV("KYTY_DIAGNOSTIC_INPUT");
 	if (diagnostic_input != nullptr && std::string_view(diagnostic_input) == "1") {
 		g_diagnostic_key_message = RegisterWindowMessageW(L"Kyty.Diagnostic.Key");
 		if (g_diagnostic_key_message != 0) {

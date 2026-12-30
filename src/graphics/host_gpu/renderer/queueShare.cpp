@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/queueShare.h"
+#include "common/cachedGetenv.h"
 
 #include "graphics/host_gpu/timeline.h"
 
@@ -84,7 +85,7 @@ State& Get() {
 
 uint64_t Every() {
 	static const uint64_t every = [] {
-		const char* value = std::getenv("KYTY_QUEUE_SHARE_EVERY");
+		const char* value = KYTY_ENV("KYTY_QUEUE_SHARE_EVERY");
 		const auto  n     = value != nullptr ? std::strtoull(value, nullptr, 10) : 4ull;
 		return n == 0 ? 1ull : n;
 	}();

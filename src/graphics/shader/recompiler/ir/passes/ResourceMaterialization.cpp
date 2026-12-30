@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+#include "common/cachedGetenv.h"
 
 #include "common/assert.h"
 #include "graphics/guest_gpu/gpu_format.h"
@@ -195,7 +196,7 @@ uint32_t BufferFormatData(const DescriptorValue& value) {
 bool DynamicBufferFormat(const ShaderInfo& info, const ResourceSpecialization& specialization,
                          uint32_t index) {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_BUFFER_DYNAMIC_FORMAT");
+		const char* value = KYTY_ENV("KYTY_BUFFER_DYNAMIC_FORMAT");
 		return value == nullptr || value[0] != '0';
 	}();
 	if (!enabled || (info.translation_variant & 1u) != 0u || info.static_buffer_formats != 0u ||
@@ -387,13 +388,13 @@ bool LargeMaterialKeys(const ShaderBufferResource& material, uint64_t first, uin
                        uint64_t count, const DescriptorSource::IndirectDescriptor& indirect,
                        const SrtRuntime& runtime, std::vector<uint32_t>& keys, uint64_t hash) {
 	static const uint64_t max_probes = [] {
-		const char* env = std::getenv("KYTY_MATERIAL_PROBES");
+		const char* env = KYTY_ENV("KYTY_MATERIAL_PROBES");
 		// Off by default: the only tables seen this large pick store-only images (a per-material
 		// accumulation the null-image fallback drops), and their 536 candidates are incompatible.
 		return env != nullptr ? std::strtoull(env, nullptr, 10) : uint64_t {0};
 	}();
 	static const int64_t reuse_ms = [] {
-		const char* env = std::getenv("KYTY_MATERIAL_KEYS_MS");
+		const char* env = KYTY_ENV("KYTY_MATERIAL_KEYS_MS");
 		return env != nullptr ? std::strtoll(env, nullptr, 10) : int64_t {2000};
 	}();
 	if (count == 0u || count > max_probes || (step & 3u) != 0u) return false;
@@ -643,7 +644,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		}
 		// KYTY_DEBUG_RESOURCES=<hash>: each candidate of that shader's indirect descriptors.
 		if (static const std::string debug = [] {
-			    const char* env = std::getenv("KYTY_DEBUG_RESOURCES");
+			    const char* env = KYTY_ENV("KYTY_DEBUG_RESOURCES");
 			    return env != nullptr ? std::string(env) : std::string();
 		    }();
 		    !debug.empty() && debug.find(fmt::format("{:016x}", program.shader_hash)) != std::string::npos) {
@@ -766,7 +767,7 @@ private:
 
 static bool Image2DAsArray() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_IMAGE_2D_AS_ARRAY");
+		const char* value = KYTY_ENV("KYTY_IMAGE_2D_AS_ARRAY");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -774,7 +775,7 @@ static bool Image2DAsArray() {
 
 bool DynamicImageClassEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_IMAGE_DYNAMIC_CLASS");
+		const char* value = KYTY_ENV("KYTY_IMAGE_DYNAMIC_CLASS");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -799,7 +800,7 @@ static bool LoadOnlyImageSlot(const ShaderInfo& info, uint32_t index, const Reso
 
 bool DynamicImageLayer(const ShaderInfo& info, uint32_t index, const ResourceSpecialization::Image& image) {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_IMAGE_DYNAMIC_LAYER");
+		const char* value = KYTY_ENV("KYTY_IMAGE_DYNAMIC_LAYER");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled && index < info.images.size() &&
@@ -811,7 +812,7 @@ bool DynamicImageLayer(const ShaderInfo& info, uint32_t index, const ResourceSpe
 
 bool DynamicImageCube(const ShaderInfo& info, uint32_t index, const ResourceSpecialization::Image& image) {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_IMAGE_DYNAMIC_CUBE");
+		const char* value = KYTY_ENV("KYTY_IMAGE_DYNAMIC_CUBE");
 		return value == nullptr || value[0] != '0';
 	}();
 	if (!enabled || index >= info.images.size() || index >= 32u) {
@@ -826,7 +827,7 @@ bool DynamicImageCube(const ShaderInfo& info, uint32_t index, const ResourceSpec
 
 bool DynamicImage3D(const ShaderInfo& info, uint32_t index, const ResourceSpecialization::Image& image) {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_IMAGE_DYNAMIC_3D");
+		const char* value = KYTY_ENV("KYTY_IMAGE_DYNAMIC_3D");
 		return value == nullptr || value[0] != '0';
 	}();
 	if (!enabled || index >= info.images.size() || index >= 32u) {
@@ -1335,7 +1336,7 @@ static std::vector<ResourceBlock> ResourceControlFlow(const Program& program, co
 	// KYTY_PRUNE_CONDITIONS (default 1; 0 keeps them): conditions that cannot change the walk are
 	// dropped at plan time. Revivedx measured ~1 CP readback drain fewer per frame, +3.8 %.
 	static const bool prune = [] {
-		const char* value = std::getenv("KYTY_PRUNE_CONDITIONS");
+		const char* value = KYTY_ENV("KYTY_PRUNE_CONDITIONS");
 		return value == nullptr || value[0] != '0';
 	}();
 	if (prune && std::ranges::any_of(
@@ -1607,13 +1608,13 @@ bool GpuSizedAtomicEnabled(uint64_t shader_hash) {
 	// past it is dropped as on the console (CS 48ba2226632e8209 waited for its atomic buffer's
 	// count every frame on the title screen, ~20 % of the GPU thread). KYTY_GPU_SIZED_ATOMIC_SHADERS
 	// still limits it to the listed shaders.
-	static const bool listed = std::getenv("KYTY_GPU_SIZED_ATOMIC_SHADERS") != nullptr;
+	static const bool listed = KYTY_ENV("KYTY_GPU_SIZED_ATOMIC_SHADERS") != nullptr;
 	if (GpuSizedDynamicEnabled() && !listed) {
 		return GpuSizedWrittenEnabled(shader_hash);
 	}
 	static const std::vector<uint64_t> shaders = [] {
 		std::vector<uint64_t> result;
-		const char*           value = std::getenv("KYTY_GPU_SIZED_ATOMIC_SHADERS");
+		const char*           value = KYTY_ENV("KYTY_GPU_SIZED_ATOMIC_SHADERS");
 		if (value == nullptr) return result;
 		const std::string list = value;
 		size_t            at   = 0;
@@ -1634,7 +1635,7 @@ bool GpuSizedAtomicEnabled(uint64_t shader_hash) {
 bool ExtentsNoWaitShader(uint64_t shader_hash) {
 	static const std::vector<uint64_t> shaders = [] {
 		std::vector<uint64_t> result;
-		const char*           value = std::getenv("KYTY_SRT_EXTENTS_NO_WAIT_SHADERS");
+		const char*           value = KYTY_ENV("KYTY_SRT_EXTENTS_NO_WAIT_SHADERS");
 		if (value == nullptr) return result;
 		const std::string list = value;
 		size_t            at   = 0;
@@ -1757,7 +1758,7 @@ static std::vector<uint8_t> GpuFillSlots(const ResourcePlan& plan) {
 		mark(plan.uniform_fill.values[i]);
 	}
 	tag = 'W';
-	if (std::getenv("KYTY_SRT_EXTENTS_NO_WAIT") == nullptr && !ExtentsNoWaitShader(plan.shader_hash)) {
+	if (KYTY_ENV("KYTY_SRT_EXTENTS_NO_WAIT") == nullptr && !ExtentsNoWaitShader(plan.shader_hash)) {
 		for (const auto& write: plan.buffer_writes) {
 			// A GPU-sized buffer's extents are evaluated without waiting (t_gpu_sized_snapshot);
 			// they need no host slots.
@@ -1839,7 +1840,7 @@ static std::vector<uint8_t> GpuFillSlots(const ResourcePlan& plan) {
 		// on the host and only the slot's own read is left to the GPU (SrtWalker::m_fill_inst).
 		fill[slot] = memory_free(*inst) ? 1u : 2u;
 	}
-	if (const char* list = std::getenv("KYTY_SRT_FILL_REASON");
+	if (const char* list = KYTY_ENV("KYTY_SRT_FILL_REASON");
 	    list != nullptr &&
 	    std::string_view(list).find(fmt::format("{:016x}", plan.shader_hash)) != std::string_view::npos) {
 		std::string text;
@@ -2215,7 +2216,7 @@ void ComputeBufferWriteExtents(const ResourcePlan& program, const SrtRuntime& ru
 	// waiting for the GPU falls back to the whole buffer (SrtConditionsNoWait).
 	// Measured 2026-10-09: the whole-buffer fallback marks more memory GPU-written, and later SRT
 	// reads of it wait instead (CS 4e7f2c6bb9b158a1: 1.0 -> 4.4 s of waits per 20 s). Opt-in only.
-	static const bool extents_no_wait = std::getenv("KYTY_SRT_EXTENTS_NO_WAIT") != nullptr;
+	static const bool extents_no_wait = KYTY_ENV("KYTY_SRT_EXTENTS_NO_WAIT") != nullptr;
 	struct OptionalScope {
 		bool active = t_gpu_sized_snapshot || extents_no_wait ||
 		              ExtentsNoWaitShader(t_extents_shader_hash);
@@ -2279,7 +2280,7 @@ namespace {
 // KYTY_GPU_SIZED_BUFFERS=0 waits for GPU-written record counts of read-only buffers, as before.
 bool GpuSizedBuffersEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_GPU_SIZED_BUFFERS");
+		const char* value = KYTY_ENV("KYTY_GPU_SIZED_BUFFERS");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -2290,12 +2291,12 @@ bool GpuSizedBuffersEnabled() {
 // a raw buffer. The binding is clamped to mapped guest memory like any other.
 uint32_t GpuSizedRecords(uint32_t dword1, bool written = false) {
 	static const uint64_t bytes = [] {
-		const char* value = std::getenv("KYTY_GPU_SIZED_BUFFER_KB");
+		const char* value = KYTY_ENV("KYTY_GPU_SIZED_BUFFER_KB");
 		const auto  kb    = value != nullptr ? std::strtoull(value, nullptr, 10) : 256ull;
 		return (kb == 0 ? 256ull : kb) * 1024ull;
 	}();
 	static const uint64_t written_bytes = [] {
-		const char* value = std::getenv("KYTY_GPU_SIZED_WRITTEN_KB");
+		const char* value = KYTY_ENV("KYTY_GPU_SIZED_WRITTEN_KB");
 		const auto  kb    = value != nullptr ? std::strtoull(value, nullptr, 10) : 4096ull;
 		return (kb == 0 ? 4096ull : kb) * 1024ull;
 	}();
@@ -2321,7 +2322,7 @@ uint32_t GpuSizedRecords(uint32_t dword1, bool written = false) {
 // sort, and 380b6ffba703cef1); every shader unless KYTY_GPU_SIZED_WRITTEN_SHADERS lists some.
 bool GpuSizedDynamicEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_GPU_SIZED_DYNAMIC");
+		const char* value = KYTY_ENV("KYTY_GPU_SIZED_DYNAMIC");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -2331,21 +2332,21 @@ bool GpuSizedWrittenEnabled(uint64_t shader_hash) {
 	// Opt-in (KYTY_GPU_SIZED_WRITTEN=1): on by default, the title menu lost the device at ~57 s in
 	// three runs of three (a DISPATCH_INDIRECT hung, 2026-10-09); off, it did not.
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_GPU_SIZED_WRITTEN");
+		const char* value = KYTY_ENV("KYTY_GPU_SIZED_WRITTEN");
 		return (value != nullptr && value[0] == '1') || GpuSizedDynamicEnabled();
 	}();
 	// Dynamic bounds make the conservative count safe, so every shader by default: the GPU-thread
 	// wait otherwise moves to the next shader reading the same GPU-written counts (CS
 	// 380b6ffba703cef1 once fb5ee753d43f3f0b no longer waited, 2026-10-17).
 	static const bool all = [] {
-		const char* value = std::getenv("KYTY_GPU_SIZED_WRITTEN_SHADERS");
+		const char* value = KYTY_ENV("KYTY_GPU_SIZED_WRITTEN_SHADERS");
 		return value != nullptr ? std::string_view(value) == "all" : GpuSizedDynamicEnabled();
 	}();
 	if (all) {
 		return enabled;
 	}
 	static const std::vector<uint64_t> shaders = [] {
-		const char* value = std::getenv("KYTY_GPU_SIZED_WRITTEN_SHADERS");
+		const char* value = KYTY_ENV("KYTY_GPU_SIZED_WRITTEN_SHADERS");
 		std::string list  = value != nullptr ? value
 		                    : GpuSizedDynamicEnabled() ? "fb5ee753d43f3f0b,2ea3957af2daf690"
 		                                               : "fb5ee753d43f3f0b";
@@ -2413,11 +2414,11 @@ uint32_t LearnedRecords(uint64_t shader_hash, uint32_t buffer, uint32_t flat_off
                         uint32_t add_flat, uint32_t add, uint32_t dword1, uint32_t fallback,
                         const SrtRuntime& runtime, const ResourceSnapshot& snapshot) {
 	static const uint64_t min_bytes = [] {
-		const char* value = std::getenv("KYTY_GPU_SIZED_DYNAMIC_MIN_KB");
+		const char* value = KYTY_ENV("KYTY_GPU_SIZED_DYNAMIC_MIN_KB");
 		return (value != nullptr ? std::strtoull(value, nullptr, 10) : 256ull) * 1024ull;
 	}();
 	static const uint64_t max_bytes = [] {
-		const char* value = std::getenv("KYTY_GPU_SIZED_DYNAMIC_MAX_KB");
+		const char* value = KYTY_ENV("KYTY_GPU_SIZED_DYNAMIC_MAX_KB");
 		return (value != nullptr ? std::strtoull(value, nullptr, 10) : 262144ull) * 1024ull;
 	}();
 	if (runtime.peek_gpu_dword == nullptr) {
@@ -2452,7 +2453,7 @@ uint32_t LearnedRecords(uint64_t shader_hash, uint32_t buffer, uint32_t flat_off
 		entry                 = std::max(entry, seen);
 		most                  = entry;
 		if (grew) {
-			if (static const bool log = std::getenv("KYTY_FPS_LOG") != nullptr; log) {
+			if (static const bool log = KYTY_ENV("KYTY_FPS_LOG") != nullptr; log) {
 				std::fprintf(stderr, "[gpu-sized-dyn] %016llx buffer %u: largest count %u\n",
 				             static_cast<unsigned long long>(shader_hash), buffer, most);
 			}
@@ -2507,7 +2508,7 @@ bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& run
 	SrtTraceSession trace(program, clean, walker, observed);
 	g_materialize_phase = "flat";
 	if (!walker.RefreshFlatBuffer(snapshot.flattened_srt)) {
-		if (static const bool debug = std::getenv("KYTY_DEBUG_RESOURCES") != nullptr; debug) {
+		if (static const bool debug = KYTY_ENV("KYTY_DEBUG_RESOURCES") != nullptr; debug) {
 			static std::atomic<uint32_t> printed {0};
 			if (printed.fetch_add(1) < 12) {
 				std::fprintf(stderr,
@@ -2571,7 +2572,7 @@ bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& run
 		if (i < program.info.buffers.size()) {
 			const auto* source = Source(program, base.source);
 			if (source == nullptr) return false;
-			if (static const char* diag = std::getenv("KYTY_SRT_FILL_REASON");
+			if (static const char* diag = KYTY_ENV("KYTY_SRT_FILL_REASON");
 			    diag != nullptr &&
 			    std::string_view(diag).find(fmt::format("{:016x}", program.shader_hash)) !=
 			        std::string_view::npos) {
@@ -2675,7 +2676,7 @@ bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& run
 								}
 							}
 						}
-						if (static const bool log = std::getenv("KYTY_FPS_LOG") != nullptr; log) {
+						if (static const bool log = KYTY_ENV("KYTY_FPS_LOG") != nullptr; log) {
 							static std::mutex                   mutex;
 							static std::unordered_set<uint64_t> seen;
 							std::lock_guard                     lock(mutex);
@@ -2718,7 +2719,7 @@ bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& run
 						// No flat slot: the shader bounds its accesses by the count its own
 						// descriptor computes (KYTY_GPU_SIZED_SSA=0 waits for the count instead).
 						static const bool ssa = [] {
-							const char* env = std::getenv("KYTY_GPU_SIZED_SSA");
+							const char* env = KYTY_ENV("KYTY_GPU_SIZED_SSA");
 							return env == nullptr || env[0] != '0';
 						}();
 						if (gpu_records_flat == BufferResource::NoGpuRecords && ssa &&
@@ -2892,14 +2893,14 @@ bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& run
 				// material table): bind a null image, dropping those stores, rather than
 				// skipping the draw itself.
 				static const bool null_writes = [] {
-					const char* env = std::getenv("KYTY_NULL_UNENUMERABLE_WRITES");
+					const char* env = KYTY_ENV("KYTY_NULL_UNENUMERABLE_WRITES");
 					return env == nullptr || env[0] != '0';
 				}();
 				if (!null_writes || image.read || image.atomic || !image.written) {
 					return FailIndirect(__LINE__);
 				}
 				if (static const std::string debug = [] {
-					    const char* env = std::getenv("KYTY_DEBUG_RESOURCES");
+					    const char* env = KYTY_ENV("KYTY_DEBUG_RESOURCES");
 					    return env != nullptr ? std::string(env) : std::string();
 				    }();
 				    !debug.empty() &&
@@ -2994,7 +2995,7 @@ bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& run
 	// KYTY_DEBUG_RESOURCES=<hash,...>: print that shader's image and sampler descriptors
 	// (first 6 refreshes).
 	if (static const std::string debug = [] {
-		    const char* env = std::getenv("KYTY_DEBUG_RESOURCES");
+		    const char* env = KYTY_ENV("KYTY_DEBUG_RESOURCES");
 		    return env != nullptr ? std::string(env) : std::string();
 	    }();
 	    !debug.empty() && debug.find(fmt::format("{:016x}", program.shader_hash)) != std::string::npos) {
@@ -3004,7 +3005,7 @@ bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& run
 		{
 			std::lock_guard lock(printed_mutex);
 			static const uint32_t limit = [] {
-				const char* env = std::getenv("KYTY_DEBUG_RESOURCES_N");
+				const char* env = KYTY_ENV("KYTY_DEBUG_RESOURCES_N");
 				return env != nullptr ? static_cast<uint32_t>(std::strtoul(env, nullptr, 10)) : 3u;
 			}();
 			print = printed_per_shader[program.shader_hash]++ < limit;
@@ -3159,7 +3160,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
 	bool       served = false;
 	const bool ok     = MaterializeResourcesImpl(program, runtime, snapshot, specialization, served);
-	static const bool verify = std::getenv("KYTY_SRT_TRACE_VERIFY") != nullptr;
+	static const bool verify = KYTY_ENV("KYTY_SRT_TRACE_VERIFY") != nullptr;
 	if (ok && served && verify) {
 		VerifyTracedRefresh(program, runtime, snapshot, specialization);
 	}
@@ -3292,7 +3293,26 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 					// makes every vector read out of bounds regardless of its address.
 					const auto count = BufferComponentCount(inst.GetOpcode());
 					std::array<Value, 4> values {Value(0u), Value(0u), Value(0u), Value(0u)};
-					if (memory.formatted && !memory.typed) {
+					if (memory.formatted && !memory.typed && memory.data_bits == 16u) {
+						// D16: the format's constant One packs as f16 (or a 16-bit integer).
+						const auto& buffer = buffers[memory.resource];
+						const auto format = Format::GetFormatInfo(buffer.descriptor_format);
+						std::array<uint32_t, 4> constants {};
+						for (uint32_t component = 0; component < memory.component_count; component++) {
+							if (format.type == Format::ComponentType::Unknown ||
+							    GetDstSel(buffer.descriptor_swizzle, component) != 1u) continue;
+							auto one = Format::FormattedConstantBits(
+							    format, Format::FormattedSourceKind::One);
+							one = one == 0x3f800000u ? 0x3c00u : (one & 0xffffu);
+							constants[component / 2u] |= one << ((component & 1u) * 16u);
+						}
+						for (uint32_t word = 0; word < count; word++) {
+							if (constants[word] == 0u) continue;
+							values[word] = Value(&*block->PrependNewInst(
+							    it, ValueOpcode::SelectU32,
+							    {inst.Arg(inst.NumArgs() - 1), Value(constants[word]), Value(0u)}));
+						}
+					} else if (memory.formatted && !memory.typed) {
 						const auto& buffer = buffers[memory.resource];
 						const auto format = Format::GetFormatInfo(buffer.descriptor_format);
 						for (uint32_t component = 0; component < count; component++) {
@@ -3406,7 +3426,7 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 // caused half of all readbacks in a new game).
 bool WriteBitmapEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_WRITE_BITMAP");
+		const char* value = KYTY_ENV("KYTY_WRITE_BITMAP");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;

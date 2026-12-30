@@ -1,4 +1,6 @@
+#include "rtShareLookups.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
+#include "common/cachedGetenv.h"
 
 #include "common/assert.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
@@ -6,6 +8,7 @@
 #include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
 #include "graphics/shader/recompiler/ir/passes/ReadLaneElimination.h"
 
+#include <cstdio>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -464,6 +467,10 @@ Emitter::SpirvRequirements Emitter::AnalyzeProgramRequirements(const IR::Program
 			}
 		}
 	}
+	if (program.rt_role != IR::RtRole::None) { // w135 (RtLaneAlone), w151
+		requirements.subgroup_ballot              = true;
+		requirements.subgroup_local_invocation_id = true;
+	}
 	if (requirements.function_lds && !function_lds_unbounded &&
 	    function_lds_bytes < 8192u * sizeof(uint32_t)) {
 		requirements.function_lds_dwords =
@@ -485,7 +492,7 @@ namespace {
 uint32_t WaveLdsScope(const IR::Program& program, const ShaderWorkgroupInputInfo* workgroup,
                       uint32_t lane_count) {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_WAVE_LDS_ORDER");
+		const char* value = KYTY_ENV("KYTY_WAVE_LDS_ORDER");
 		return value == nullptr || value[0] != '0';
 	}();
 	if (!enabled || program.stage != ShaderType::Compute || workgroup == nullptr) {
@@ -532,10 +539,23 @@ void SetRobustBufferAccess(bool supported) {
 
 bool GetRobustBufferAccess() {
 	static const bool allowed = [] {
-		const char* value = std::getenv("KYTY_ROBUST_BUFFER_BOUNDS");
+		const char* value = KYTY_ENV("KYTY_ROBUST_BUFFER_BOUNDS");
 		return value == nullptr || value[0] != '0';
 	}();
 	return allowed && g_robust_buffer_access.load(std::memory_order_relaxed);
+}
+
+// w87: shaderStorageBufferArrayNonUniformIndexing (vulkanWindow.cpp).
+namespace {
+std::atomic_bool g_storage_buffer_non_uniform {false};
+} // namespace
+
+void SetStorageBufferNonUniform(bool supported) {
+	g_storage_buffer_non_uniform.store(supported, std::memory_order_relaxed);
+}
+
+bool GetStorageBufferNonUniform() {
+	return g_storage_buffer_non_uniform.load(std::memory_order_relaxed);
 }
 
 void SetCoherentLoadAcquire(bool enabled) {
@@ -558,7 +578,7 @@ void SetDenormFlushToZero32(bool supported) {
 
 bool GetDenormFlushToZero32() {
 	static const bool allowed = [] {
-		const char* value = std::getenv("KYTY_DENORM_FTZ_MODE");
+		const char* value = KYTY_ENV("KYTY_DENORM_FTZ_MODE");
 		return value == nullptr || value[0] != '0';
 	}();
 	return allowed && g_denorm_ftz32.load(std::memory_order_relaxed);
@@ -566,7 +586,7 @@ bool GetDenormFlushToZero32() {
 
 bool GetCoherentLoadAcquire() {
 	static const int forced = [] {
-		const char* value = std::getenv("KYTY_COHERENT_LOAD_ACQUIRE");
+		const char* value = KYTY_ENV("KYTY_COHERENT_LOAD_ACQUIRE");
 		return value == nullptr ? -1 : (std::strcmp(value, "0") != 0 ? 1 : 0);
 	}();
 	return forced >= 0 ? forced == 1 : g_coherent_load_acquire.load(std::memory_order_relaxed);
@@ -594,7 +614,7 @@ HostImageFeatures GetHostImageFeatures() {
 
 bool UsesPixelInterlock(const IR::Program& program) {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_POPS_INTERLOCK");
+		const char* value = KYTY_ENV("KYTY_POPS_INTERLOCK");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled && program.uses_pops && program.stage == ShaderType::Pixel &&
@@ -642,7 +662,23 @@ std::vector<uint32_t> EmitProgram(const IR::Program& program, ShaderStageInputIn
 	                                                                   : ExecutionModelForStage(state.program.stage);
 	state.builder.AddEntryPoint(model, state.main_func, "main", state.interface_variables);
 
-	return state.builder.Build();
+	auto words = state.builder.Build();
+	// w161, KYTY_RT_SHARE=1 (with KYTY_RT_SLIM=1): neighbouring guest loads of a callable share one page lookup
+	// (rtShareLookups.h). KYTY_RT_SHARE=2: the ray generation shader's too.
+	static const int rt_share = [] {
+		const char* value = KYTY_ENV("KYTY_RT_SHARE");
+		return value != nullptr ? std::atoi(value) : 0;
+	}();
+	if (rt_share > 0 && state.rt_slim_page_variable != 0 &&
+	    (program.rt_role == IR::RtRole::Callable || rt_share > 1)) {
+		const auto stats = RtShare::Run(words);
+		static std::atomic<uint32_t> said {0};
+		if (said.fetch_add(1) < 4) {
+			std::fprintf(stderr, "[rt-share] %016llx: %u lookups, %u of them in %u groups\n",
+			             static_cast<unsigned long long>(program.shader_hash), stats.lookups, stats.shared, stats.groups);
+		}
+	}
+	return words;
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv

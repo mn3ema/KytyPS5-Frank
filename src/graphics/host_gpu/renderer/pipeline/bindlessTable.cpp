@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/bindlessTable.h"
+#include "common/cachedGetenv.h"
 
 #include "graphics/host_gpu/renderer/image/imageHistory.h"
 #include "kernel/memory.h"
@@ -45,7 +46,7 @@ namespace {
 // C4b parts, opt-in since 10-24 (B0: no effect on the freed-memory crash in 12 romp runs).
 bool PublishAtSubmit() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_BINDLESS_PUBLISH_AT_SUBMIT");
+		const char* value = KYTY_ENV("KYTY_BINDLESS_PUBLISH_AT_SUBMIT");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -59,7 +60,7 @@ bool PublishAtSubmit() {
 bool PublishSafeEnabled() {
 	// v386: on by default (C23, Mac's 26 + 22 min sessions: no Crash B); =0 restores live writes.
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_BINDLESS_PUBLISH_SAFE");
+		const char* value = KYTY_ENV("KYTY_BINDLESS_PUBLISH_SAFE");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -67,7 +68,7 @@ bool PublishSafeEnabled() {
 // v383: KYTY_CANARY_DETECT (the recompiler's switch) also keeps a write log per slot.
 bool CanaryDetectEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_CANARY_DETECT");
+		const char* value = KYTY_ENV("KYTY_CANARY_DETECT");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -75,7 +76,7 @@ bool CanaryDetectEnabled() {
 
 bool DeferredRetire() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_BINDLESS_DEFERRED_RETIRE");
+		const char* value = KYTY_ENV("KYTY_BINDLESS_DEFERRED_RETIRE");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -87,7 +88,7 @@ bool DeferredRetire() {
 // through the table" from "the texture load changes memory and timing".
 uint32_t VisibleSlot(uint32_t slot) {
 	static const bool blind = [] {
-		const char* value = std::getenv("KYTY_BINDLESS_BLIND");
+		const char* value = KYTY_ENV("KYTY_BINDLESS_BLIND");
 		return value != nullptr && value[0] == '1';
 	}();
 	return blind && slot != ShaderRecompiler::IR::BindlessPending ? 0u : slot;
@@ -109,7 +110,7 @@ std::string DescribeViewForFault(uint64_t view); // image.cpp
 
 bool BindlessEngineEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_BINDLESS_ENGINE");
+		const char* value = KYTY_ENV("KYTY_BINDLESS_ENGINE");
 		return value == nullptr || std::strcmp(value, "0") != 0;
 	}();
 	return enabled;
@@ -233,7 +234,7 @@ BindlessTable::BindlessTable(GraphicContext& graphics, CommandScheduler& schedul
 	m_images_per_array =
 	    std::min(MaxImagesPerArray, graphics.bindless_max_sampled_images / SampledImageArrays);
 	// KYTY_BINDLESS_IMAGES=n: at most n images per array (bisect, v436w).
-	if (const char* cap = std::getenv("KYTY_BINDLESS_IMAGES"); cap != nullptr) {
+	if (const char* cap = KYTY_ENV("KYTY_BINDLESS_IMAGES"); cap != nullptr) {
 		m_images_per_array = std::min(m_images_per_array, static_cast<uint32_t>(std::strtoul(cap, nullptr, 0)));
 	}
 	m_storage_per_array = graphics.bindless_storage_enabled
@@ -249,7 +250,7 @@ BindlessTable::BindlessTable(GraphicContext& graphics, CommandScheduler& schedul
 	// Bisect knob (v436v): KYTY_BINDLESS_NO_UAB=1 drops update-after-bind (updates while
 	// pending become invalid: a fault test only).
 	static const bool no_uab = [] {
-		const char* v = std::getenv("KYTY_BINDLESS_NO_UAB");
+		const char* v = KYTY_ENV("KYTY_BINDLESS_NO_UAB");
 		return v != nullptr && v[0] == '1';
 	}();
 	// The table names the stages that read it, not eAll: with eAll in an independent-sets
@@ -258,7 +259,7 @@ BindlessTable::BindlessTable(GraphicContext& graphics, CommandScheduler& schedul
 	// run otherwise). Default with KYTY_GPL (the layouts of other runs stay as they were, and
 	// with them the driver cache); KYTY_BINDLESS_STAGES=1/0 forces it either way.
 	const bool few_stages = [&] {
-		const char* v = std::getenv("KYTY_BINDLESS_STAGES");
+		const char* v = KYTY_ENV("KYTY_BINDLESS_STAGES");
 		return v != nullptr ? v[0] == '1' : graphics.graphics_pipeline_library_enabled;
 	}();
 	const vk::ShaderStageFlags stages =
@@ -463,7 +464,7 @@ void BindlessTable::WriteDefaultSampler(vk::Sampler sampler) {
 // KYTY_LOG_BINDLESS_SAMPLERS=1: sampler heap mirroring on stderr ([bl-samp]): each heap update,
 // the array-full case, and every distinct sampler record decoded once.
 static bool LogBindlessSamplers() {
-	static const bool enabled = std::getenv("KYTY_LOG_BINDLESS_SAMPLERS") != nullptr;
+	static const bool enabled = KYTY_ENV("KYTY_LOG_BINDLESS_SAMPLERS") != nullptr;
 	return enabled;
 }
 
@@ -533,13 +534,13 @@ bool BindlessTable::MirrorSamplerHeap(SamplerHeap&                              
 		// wrong surface: w = wrap on every axis, b = no LOD bias, a = no anisotropy, l = no min/max
 		// LOD clamp, k = first key's sampler (key 0) for every key.
 		static const std::string force = [] {
-			const char* value = std::getenv("KYTY_BL_SAMP_FORCE");
+			const char* value = KYTY_ENV("KYTY_BL_SAMP_FORCE");
 			return value != nullptr ? std::string(value) : std::string();
 		}();
 		// KYTY_BL_SAMP_FORCE_KEYS=<lo>-<hi>: only those keys (inclusive).
 		static const std::pair<size_t, size_t> force_keys = [] {
 			std::pair<size_t, size_t> range {0, SIZE_MAX};
-			if (const char* value = std::getenv("KYTY_BL_SAMP_FORCE_KEYS"); value != nullptr) {
+			if (const char* value = KYTY_ENV("KYTY_BL_SAMP_FORCE_KEYS"); value != nullptr) {
 				char* end    = nullptr;
 				range.first  = std::strtoull(value, &end, 10);
 				range.second = (end != nullptr && *end == '-') ? std::strtoull(end + 1, nullptr, 10)
@@ -698,7 +699,7 @@ void BindlessTable::CreatePlaceholders(CommandScheduler& /*scheduler*/) {
 	                        Placeholders, to_transfer.data());
 	// Transparent black by default. KYTY_BINDLESS_DEBUG_COLORS=1: slot 0 grey (not resident), slot
 	// 1 red (key outside its heap), slot 2 blue (pending), to see which case a surface is in.
-	const bool debug_colors = std::getenv("KYTY_BINDLESS_DEBUG_COLORS") != nullptr;
+	const bool debug_colors = KYTY_ENV("KYTY_BINDLESS_DEBUG_COLORS") != nullptr;
 	const auto color        = [debug_colors](float r, float g, float b) {
         return debug_colors ? vk::ClearColorValue {std::array<float, 4> {r, g, b, 1.0f}}
 		                           : vk::ClearColorValue {std::array<float, 4> {0.0f, 0.0f, 0.0f, 0.0f}};
@@ -771,7 +772,7 @@ void BindlessTable::CreatePlaceholders(CommandScheduler& /*scheduler*/) {
 	// uninitialized pool memory: a garbage texture header, read through a garbage address. Now it
 	// is a placeholder, which is what a pending key samples anyway.
 	static const bool prefill = [] {
-		const char* value = std::getenv("KYTY_BINDLESS_PREFILL");
+		const char* value = KYTY_ENV("KYTY_BINDLESS_PREFILL");
 		return value == nullptr || value[0] != '0';
 	}();
 	if (prefill && m_images_per_array > PlaceholderColors) {
@@ -849,6 +850,7 @@ bool BindlessTable::InsertAddressDirectory(uint64_t block, uint32_t phase, uint3
 	const auto high = static_cast<uint32_t>(block >> 32u);
 	const auto tag  = BindlessAddressTag(binding, phase);
 	const auto hash = BindlessAddressHash(low, high, tag);
+	m_address_births.resize(BindlessAddressDirectoryEntries, 0u);
 	auto*      translation = reinterpret_cast<uint32_t*>(m_translation->Mapped().data());
 	for (uint32_t probe = 0; probe < BindlessAddressProbes; probe++) {
 		const auto slot = (hash + probe) & (BindlessAddressDirectoryEntries - 1u);
@@ -866,9 +868,40 @@ bool BindlessTable::InsertAddressDirectory(uint64_t block, uint32_t phase, uint3
 		if (!m_translation->IsCoherent()) {
 			m_translation->Flush(word * sizeof(uint32_t), 4u * sizeof(uint32_t));
 		}
+		m_address_births[slot] = ++m_address_birth;
 		return true;
 	}
-	return false;
+	// w175: all taken. The oldest makes room: its heap stays, a shader that still wants it asks again.
+	uint32_t victim = hash & (BindlessAddressDirectoryEntries - 1u);
+	for (uint32_t probe = 1; probe < BindlessAddressProbes; probe++) {
+		const auto slot = (hash + probe) & (BindlessAddressDirectoryEntries - 1u);
+		if (m_address_births[slot] < m_address_births[victim]) victim = slot;
+	}
+	const auto     word      = BindlessAddressDirectoryBase + victim * 4u;
+	const auto     old_tag   = translation[word + 2u];
+	const auto     old_bind  = (old_tag >> 24u) & 0x7fu;
+	const uint64_t old_key   = ((static_cast<uint64_t>(translation[word + 1u]) << 32u) | translation[word]) | ((old_tag & 31u) >> 2u) |
+	                         (static_cast<uint64_t>(old_bind) << 3u);
+	if (const auto found = m_address_heap_index.find(old_key); found != m_address_heap_index.end()) {
+		if (old_bind < m_address_heaps.size()) std::erase(m_address_heaps[old_bind], found->second);
+		m_address_heap_index.erase(found);
+	}
+	translation[word + 2u] = 0u;
+	StoreFence();
+	translation[word]      = low;
+	translation[word + 1u] = high;
+	translation[word + 3u] = region;
+	StoreFence();
+	translation[word + 2u] = tag;
+	if (!m_translation->IsCoherent()) {
+		m_translation->Flush(word * sizeof(uint32_t), 4u * sizeof(uint32_t));
+	}
+	m_address_births[victim] = ++m_address_birth;
+	static std::atomic<uint32_t> told {0};
+	if (const auto n = told.fetch_add(1, std::memory_order_relaxed) + 1u; n <= 4u || n % 1000u == 0u) {
+		std::fprintf(stderr, "[bindless-address] %u directory entries replaced\n", n);
+	}
+	return true;
 }
 
 void BindlessTable::ProcessAddressRequests() {
@@ -897,6 +930,18 @@ void BindlessTable::ProcessAddressRequests() {
 			continue; // a request two lanes wrote at once, or no request
 		}
 		const uint64_t block = (static_cast<uint64_t>(words[1]) << 32u) | low;
+		// w70: a block in the null page (the RT reflection shader e6d76d24 reads T#s through guest
+		// null pointers) is no guest memory: the console reads zeros there, a null T#, which is what
+		// the miss already samples (placeholder 0). A heap made for it watched page 0 (PageManager
+		// fatal) and resolved whatever words the host had there into textures.
+		if (block < 0x10000u) {
+			static std::atomic<uint32_t> null_logged {0};
+			if (null_logged.fetch_add(1, std::memory_order_relaxed) < 8u) {
+				std::fprintf(stderr, "[bindless-address] block 0x%llx is in the null page: left as a null T#\n",
+				             static_cast<unsigned long long>(block));
+			}
+			continue;
+		}
 		const uint64_t key   = block | (phase >> 2u) | (static_cast<uint64_t>(binding) << 3u);
 		if (m_address_heap_index.contains(key)) {
 			continue; // created after the snapshot was recorded
@@ -909,8 +954,13 @@ void BindlessTable::ProcessAddressRequests() {
 			}
 			resource = m_address_resources[res];
 		}
-		auto* heap = FindOrCreateHeap(block, phase, binding, BindlessAddressKeysPerBlock, resource);
+		auto* heap = FindOrCreateHeap(block, phase, binding, BindlessAddressKeysPerBlock, resource, true);
 		if (heap == nullptr) {
+			static std::atomic<uint32_t> full_logged {0};
+			if (full_logged.fetch_add(1, std::memory_order_relaxed) < 8u) {
+				std::fprintf(stderr, "[bindless-address] the translation table is full: block 0x%llx stays without textures\n",
+				             static_cast<unsigned long long>(block));
+			}
 			continue; // the translation buffer is full: such blocks keep sampling slot 0
 		}
 		heap->address       = true;
@@ -1000,17 +1050,44 @@ void BindlessTable::ProcessValueRequests(std::vector<std::pair<Heap*, uint32_t>>
 	}
 }
 
-bool BindlessTable::AllocateRegion(Heap& heap, uint32_t entries) {
+bool BindlessTable::AllocateRegion(Heap& heap, uint32_t entries, bool exact) {
 	// Headroom so a growing heap rarely moves; a move re-writes the keys resolved so far.
-	const auto capacity = std::max(entries, std::min<uint32_t>(entries * 2u, 1u << 16u));
-	if (capacity > TranslationEntries - m_next_region) {
+	// w116: an address block (v439) never grows and takes what it has: with a heap's 32768 entries for each
+	// block's 512 the 1 M entries were full after ~25 blocks, and 78 % of the ray shaders' material lookups
+	// in Wolverine's laboratory stayed "not in the table" (12-20).
+	const auto capacity = exact ? entries : std::max(entries, std::min<uint32_t>(entries * 2u, 1u << 16u));
+	// w175 (Mac, 12-24: white blocks on people after 13 minutes, ray tracing on or off): regions are never given back, and
+	// the ray shaders' address blocks filled the table; from then on no heap of any shader got a new texture. Four
+	// times the size now, the last quarter for ordinary heaps only, and the shaders' fixed diagnostic words
+	// (BindlessOutOfRangeSlotWord up to 1 << 20) are stepped over: regions used to run into them.
+	// KYTY_BINDLESS_ENTRIES=<n> (test): as if the table ended there, without the reserve.
+	static const uint32_t test_limit = [] {
+		const char* value = KYTY_ENV("KYTY_BINDLESS_ENTRIES");
+		return value != nullptr ? std::min(static_cast<uint32_t>(std::strtoul(value, nullptr, 0)), TranslationEntries) : 0u;
+	}();
+	const uint32_t limit = test_limit != 0 ? test_limit : exact ? TranslationEntries / 4u * 3u : TranslationEntries;
+	uint32_t       start = m_next_region;
+	if (start < (1u << 20u) && start + capacity > ShaderRecompiler::IR::BindlessOutOfRangeSlotWord) {
+		start = 1u << 20u;
+	}
+	if (start > limit || capacity > limit - start) {
+		static std::atomic<uint32_t> told {0};
+		if (told.fetch_add(1, std::memory_order_relaxed) < 16u) {
+			std::fprintf(stderr, "[bindless-table] NO ROOM for %u entries (%s) at %u of %u: those textures stay missing\n", capacity,
+			             exact ? "address block" : "heap", start, limit);
+		}
 		return false;
 	}
+	m_next_region = start;
 	const auto old_region  = heap.region;
 	const auto old_entries = heap.entries;
 	heap.region            = m_next_region;
 	heap.entries           = capacity;
 	m_next_region += capacity;
+	if (m_next_region / (1u << 17u) != m_region_told) {
+		m_region_told = m_next_region / (1u << 17u);
+		std::fprintf(stderr, "[bindless-table] %u of %u entries used, %zu heaps\n", m_next_region, limit, m_heaps.size());
+	}
 	heap.slots.resize(capacity, 0u);
 	heap.settled.resize(capacity, 0u);
 	heap.eager_count.resize(capacity, 0u);
@@ -1038,7 +1115,7 @@ bool BindlessTable::AllocateRegion(Heap& heap, uint32_t entries) {
 
 BindlessTable::Heap* BindlessTable::FindOrCreateHeap(
     uint64_t base, uint32_t table_offset, uint32_t binding, uint32_t entries,
-    const ShaderRecompiler::IR::ImageResource& resource) {
+    const ShaderRecompiler::IR::ImageResource& resource, bool exact) {
 	if (entries == 0) {
 		return nullptr;
 	}
@@ -1057,7 +1134,7 @@ BindlessTable::Heap* BindlessTable::FindOrCreateHeap(
 	heap.binding       = binding;
 	heap.resource      = resource;
 	heap.guest_entries = entries;
-	if (!AllocateRegion(heap, std::max(entries, 1u << 14u))) {
+	if (!AllocateRegion(heap, exact ? entries : std::max(entries, 1u << 14u), exact)) {
 		m_heaps.pop_back();
 		return nullptr;
 	}
@@ -1084,7 +1161,7 @@ uint32_t BindlessTable::AllocateSlot(uint32_t binding) {
 
 void BindlessTable::ReleaseSlot(uint32_t binding, uint32_t slot) {
 	static const bool reuse = [] {
-		const char* value = std::getenv("KYTY_BINDLESS_SLOT_REUSE");
+		const char* value = KYTY_ENV("KYTY_BINDLESS_SLOT_REUSE");
 		return value == nullptr || value[0] != '0';
 	}();
 	if (reuse && binding < ImageArrays && slot >= PlaceholderColors) {
@@ -1095,6 +1172,7 @@ void BindlessTable::ReleaseSlot(uint32_t binding, uint32_t slot) {
 void BindlessTable::WriteSlot(uint32_t binding, uint32_t slot, vk::ImageView view,
                               vk::ImageLayout layout, VkImage image, uint64_t heap_base,
                               uint32_t key, uint32_t width, uint32_t height, uint32_t layers) {
+	m_slot_thread = std::this_thread::get_id(); // w198
 	if (std::ranges::find(m_placeholder_views, view) == m_placeholder_views.end()) {
 		(void)CheckLiveImageView(view, "a bindless slot");
 	}
@@ -1213,6 +1291,7 @@ bool BindlessTable::ReleaseViews(std::span<const vk::ImageView> views) {
 			}
 			// C4b: placeholder and free list once the GPU is past the current tick; the caller
 			// keeps the image alive until then (held).
+			DropHeldSlot(binding, slot, true); // w133
 			RetireSlot(binding, slot);
 			static std::atomic<uint32_t> reported = 0;
 			if (reported.fetch_add(1) < 16) {
@@ -1225,10 +1304,49 @@ bool BindlessTable::ReleaseViews(std::span<const vk::ImageView> views) {
 	return held;
 }
 
+// w182 table-churn: what the published entries are, per kind of heap (guest heap, address block,
+// value directory). Counted and read under m_publish_mutex; reported with [publish-safe].
+struct TableChurn {
+	enum Kind : uint32_t { First, SameImage, BackToPrevious, OtherImage, Failed, LostImage, Pending, Kinds };
+	std::array<std::array<uint64_t, Kinds>, 3> count {};
+	struct Last { uint64_t image = 0, previous = 0; };
+	std::unordered_map<uint32_t, Last> last; // per translation entry
+};
+static TableChurn g_table_churn;
+
+static void CountTableChurn(uint32_t heap_kind, uint32_t entry, uint32_t slot, uint64_t image) {
+	auto& row = g_table_churn.count[heap_kind];
+	if (slot == ShaderRecompiler::IR::BindlessPending) {
+		row[TableChurn::Pending]++;
+		return;
+	}
+	auto [it, first] = g_table_churn.last.try_emplace(entry);
+	auto& last       = it->second;
+	if (slot == 0) { // the placeholder: the key could not be resolved
+		row[!first && last.image != 0 ? TableChurn::LostImage : TableChurn::Failed]++;
+		if (last.image != 0) {
+			last.previous = last.image;
+		}
+		last.image = 0;
+		return;
+	}
+	const uint64_t now = image + 1u; // 0 = none
+	row[first                  ? TableChurn::First
+	    : last.image == now    ? TableChurn::SameImage
+	    : last.previous == now ? TableChurn::BackToPrevious
+	                           : TableChurn::OtherImage]++;
+	if (last.image != now) {
+		last.previous = last.image;
+		last.image    = now;
+	}
+}
+
 void BindlessTable::SetTranslation(const Heap& heap, uint32_t key, uint32_t slot) {
 	if (PublishSafeEnabled()) {
-		const uint32_t entry = heap.region + key;
-		std::lock_guard lock(m_publish_mutex);
+		const uint32_t   entry = heap.region + key;
+		std::unique_lock lock(m_publish_mutex);
+		CountTableChurn(heap.value ? 2u : heap.address ? 1u : 0u, entry, slot,
+		                static_cast<uint64_t>(ImageKey(heap.images[key])));
 		// A later value for the entry supersedes the queued ones (v385: by generation, O(1)).
 		if (slot != ShaderRecompiler::IR::BindlessPending) {
 			const auto generation          = ++m_publish_safe_generation;
@@ -1243,6 +1361,11 @@ void BindlessTable::SetTranslation(const Heap& heap, uint32_t key, uint32_t slot
 		translation[entry] = VisibleSlot(slot);
 		if (!m_translation->IsCoherent()) {
 			m_translation->Flush(entry * sizeof(uint32_t), sizeof(uint32_t));
+		}
+		const auto held = TakeHeldSlots(entry); // w133
+		lock.unlock();
+		for (const auto& [held_binding, held_slot]: held) {
+			RetireSlot(held_binding, held_slot);
 		}
 		return;
 	}
@@ -1264,11 +1387,51 @@ void BindlessTable::SetTranslation(const Heap& heap, uint32_t key, uint32_t slot
 	}
 }
 
+std::vector<std::pair<uint32_t, uint32_t>> BindlessTable::TakeHeldSlots(uint32_t entry) {
+	std::vector<std::pair<uint32_t, uint32_t>> held;
+	if (const auto found = m_held_slots.find(entry); found != m_held_slots.end()) {
+		held = std::move(found->second);
+		m_held_slots.erase(found);
+	}
+	return held;
+}
+
+void BindlessTable::HoldUntilPublished(const Heap& heap, uint32_t key, uint32_t binding, uint32_t slot) {
+	const uint32_t entry = heap.region + key;
+	{
+		std::lock_guard lock(m_publish_mutex);
+		if (m_publish_safe_latest.contains(entry)) {
+			m_held_slots[entry].emplace_back(binding, slot);
+			m_held_count++;
+			return;
+		}
+	}
+	RetireSlot(binding, slot); // the new entry is visible already (pending, or live writes)
+}
+
+// The slot goes away for another reason: nothing retires it a second time. hide: the entries that
+// still name it turn pending (its image is being destroyed).
+void BindlessTable::DropHeldSlot(uint32_t binding, uint32_t slot, bool hide) {
+	std::lock_guard lock(m_publish_mutex);
+	for (auto it = m_held_slots.begin(); it != m_held_slots.end();) {
+		if (std::erase(it->second, std::pair {binding, slot}) != 0 && hide) {
+			auto* translation = reinterpret_cast<uint32_t*>(m_translation->Mapped().data());
+			StoreFence();
+			translation[it->first] = ShaderRecompiler::IR::BindlessPending;
+			if (!m_translation->IsCoherent()) {
+				m_translation->Flush(it->first * sizeof(uint32_t), sizeof(uint32_t));
+			}
+		}
+		it = it->second.empty() ? m_held_slots.erase(it) : std::next(it);
+	}
+}
+
 void BindlessTable::PublishSafe() {
 	if (!PublishSafeEnabled()) {
 		return;
 	}
-	std::lock_guard lock(m_publish_mutex);
+	std::vector<std::pair<uint32_t, uint32_t>> retire; // w133: the slots the new entries replace
+	std::unique_lock                           lock(m_publish_mutex);
 	// v385: the GPU progress the scheduler already knows (no driver call per bindless draw; the
 	// scheduler refreshes it often enough).
 	const auto& master = m_scheduler.GetMasterSemaphore();
@@ -1277,11 +1440,24 @@ void BindlessTable::PublishSafe() {
 		last_report = now;
 		std::fprintf(stderr,
 		             "[publish-safe] queued %zu (max %" PRIu64 "), published %" PRIu64 ", superseded %" PRIu64
-		             ", oldest waits for tick %" PRIu64 " (GPU at %" PRIu64 ", recording %" PRIu64 ")\n",
+		             ", oldest waits for tick %" PRIu64 " (GPU at %" PRIu64 ", recording %" PRIu64 "), old textures kept %" PRIu64 "\n",
 		             m_publish_safe.size(), m_publish_safe_max, m_publish_safe_published, m_publish_safe_superseded,
 		             m_publish_safe.empty() ? 0 : m_publish_safe.front().tick - 1u, master.KnownGpuTick(),
-		             m_scheduler.CurrentTick());
+		             m_scheduler.CurrentTick(), m_held_count);
 		m_publish_safe_max = m_publish_safe.size();
+		static constexpr std::array<const char*, 3> names {"guest", "address", "value"};
+		std::array<uint32_t, 3>                     heaps {};
+		for (const auto& heap: m_heaps) {
+			heaps[heap.value ? 2u : heap.address ? 1u : 0u]++;
+		}
+		for (uint32_t k = 0; k < names.size(); k++) {
+			auto& c = g_table_churn.count[k];
+			std::fprintf(stderr,
+			             "[table-churn] %s heaps %u: first %" PRIu64 " same-image %" PRIu64 " back-and-forth %" PRIu64
+			             " other-image %" PRIu64 " failed %" PRIu64 " lost-image %" PRIu64 " pending %" PRIu64 "\n",
+			             names[k], heaps[k], c[0], c[1], c[2], c[3], c[4], c[5], c[6]);
+			c = {};
+		}
 	}
 	if (m_publish_safe.empty() || !master.IsFree(m_publish_safe.front().tick - 1u)) {
 		return;
@@ -1300,6 +1476,9 @@ void BindlessTable::PublishSafe() {
 		}
 		m_publish_safe_latest.erase(latest);
 		translation[e.entry] = e.value;
+		for (const auto& held: TakeHeldSlots(e.entry)) {
+			retire.push_back(held);
+		}
 		low                  = std::min(low, e.entry);
 		high                 = std::max(high, e.entry);
 		m_publish_safe_published++;
@@ -1307,6 +1486,10 @@ void BindlessTable::PublishSafe() {
 	StoreFence();
 	if (!m_translation->IsCoherent() && low <= high) {
 		m_translation->Flush(low * sizeof(uint32_t), (high - low + 1u) * sizeof(uint32_t));
+	}
+	lock.unlock();
+	for (const auto& [binding, slot]: retire) {
+		RetireSlot(binding, slot);
 	}
 }
 
@@ -1335,6 +1518,7 @@ void BindlessTable::PublishTranslations() {
 }
 
 void BindlessTable::RetireSlot(uint32_t binding, uint32_t slot) {
+	DropHeldSlot(binding, slot, false); // w133
 	if (!DeferredRetire()) {
 		WriteSlot(binding, slot, PlaceholderView(binding), vk::ImageLayout::eShaderReadOnlyOptimal);
 		ReleaseSlot(binding, slot);
@@ -1356,10 +1540,10 @@ void BindlessTable::RetireSlot(uint32_t binding, uint32_t slot) {
 
 void BindlessTable::RecordFeedbackSnapshot(CommandScheduler& scheduler) {
 	// Regions are allocated contiguously after word 0, so one copy covers every heap.
-	static const bool capture = std::getenv("KYTY_KEY_CAPTURE") != nullptr ||
-	                            std::getenv("KYTY_PROBE_RECT") != nullptr ||
-	                            std::getenv("KYTY_BINDLESS_OOB_INFO") != nullptr ||
-	                            std::getenv("KYTY_NAN_MAGENTA") != nullptr;
+	static const bool capture = KYTY_ENV("KYTY_KEY_CAPTURE") != nullptr ||
+	                            KYTY_ENV("KYTY_PROBE_RECT") != nullptr ||
+	                            KYTY_ENV("KYTY_BINDLESS_OOB_INFO") != nullptr ||
+	                            KYTY_ENV("KYTY_NAN_MAGENTA") != nullptr;
 	const vk::DeviceSize size = vk::DeviceSize {capture ? TranslationEntries : m_next_region} *
 	                            sizeof(uint32_t);
 	scheduler.EndRendering();
@@ -1393,7 +1577,7 @@ void BindlessTable::RecordFeedbackSnapshot(CommandScheduler& scheduler) {
 
 static bool SlotSweepEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_BINDLESS_SWEEP");
+		const char* value = KYTY_ENV("KYTY_BINDLESS_SWEEP");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -1755,7 +1939,7 @@ void BindlessTable::AddImageReference(ImageId id, Heap& heap, uint32_t key) {
 	m_image_refs[ImageKey(id)].emplace_back(&heap, key);
 }
 
-bool BindlessTable::ReleaseKey(Heap& heap, uint32_t key) {
+bool BindlessTable::ReleaseKey(Heap& heap, uint32_t key, bool keep_visible) {
 	const auto id      = heap.images[key];
 	bool       no_refs = false;
 	if (id) {
@@ -1779,6 +1963,9 @@ bool BindlessTable::ReleaseKey(Heap& heap, uint32_t key) {
 	heap.slots[key]   = 0;
 	heap.settled[key] = 0;
 	heap.images[key]  = {};
+	if (keep_visible) {
+		return no_refs; // w133
+	}
 	SetTranslation(heap, key, ShaderRecompiler::IR::BindlessPending);
 	if (entry != 0) {
 		// v122: the placeholder goes into the slot before it is freed (RetireSlot). Freeing it with
@@ -1931,7 +2118,7 @@ void BindlessTable::CompareSlotCapture(FILE* out) const {
 
 void BindlessTable::ReportCanaryHits(bool force) const {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_CANARY_DETECT");
+		const char* value = KYTY_ENV("KYTY_CANARY_DETECT");
 		return value != nullptr && value[0] == '1';
 	}();
 	namespace IR = ShaderRecompiler::IR;
@@ -2034,8 +2221,45 @@ void BindlessTable::AuditForFault() const {
 		return;
 	}
 	ReportCanaryHits(true);
+	if (static const bool crumbs = [] {
+		    const char* value = KYTY_ENV("KYTY_RT_CRUMBS");
+		    return value != nullptr && value[0] == '1';
+	    }();
+	    crumbs && m_feedback != nullptr &&
+	    m_feedback->Mapped().size() >= (ShaderRecompiler::IR::RtCrumbBase + 8u + ShaderRecompiler::IR::RtCrumbEntries * 8u) * sizeof(uint32_t)) {
+		// w95 ([rt-crumbs]): the newest callable image instructions; "OPEN" never got past the instruction.
+		namespace IR = ShaderRecompiler::IR;
+		m_feedback->Invalidate(IR::RtCrumbBase * sizeof(uint32_t), (8u + IR::RtCrumbEntries * 8u) * sizeof(uint32_t));
+		const auto* words = reinterpret_cast<const uint32_t*>(m_feedback->Mapped().data()) + IR::RtCrumbBase;
+		const uint32_t count = words[0];
+		std::fprintf(stderr, "[rt-crumbs] %u callable image instructions recorded\n", count);
+		std::vector<std::pair<uint32_t, uint32_t>> order; // sequence + 1, entry
+		uint32_t open = 0;
+		for (uint32_t e = 0; e < IR::RtCrumbEntries; e++) {
+			const auto* r = words + 8u + e * 8u;
+			if (r[0] != 0) {
+				order.emplace_back(r[0], e);
+				open += r[6] != 0xd0e0d0e0u ? 1u : 0u;
+			}
+		}
+		std::sort(order.begin(), order.end());
+		std::fprintf(stderr, "[rt-crumbs] %zu in the ring, %u never marked done\n", order.size(), open);
+		uint32_t printed_open = 0;
+		for (auto it = order.rbegin(); it != order.rend(); ++it) {
+			const auto* r = words + 8u + it->second * 8u;
+			const bool  is_open = r[6] != 0xd0e0d0e0u;
+			if (!is_open && std::distance(order.rbegin(), it) >= 24) {
+				continue;
+			}
+			if (is_open && printed_open++ >= 48) {
+				continue;
+			}
+			std::fprintf(stderr, "[rt-crumbs] #%u %s callable %08x op %u resource %u slot 0x%08x translation 0x%08x sampler 0x%05x\n",
+			             r[0] - 1u, is_open ? "OPEN" : "done", r[1], r[2] >> 16u, r[2] & 0xffffu, r[3], r[4], r[5]);
+		}
+	}
 	if (static const bool slot_capture = [] {
-		    const char* value = std::getenv("KYTY_SLOT_CAPTURE");
+		    const char* value = KYTY_ENV("KYTY_SLOT_CAPTURE");
 		    return value != nullptr && value[0] == '1';
 	    }();
 	    slot_capture) {

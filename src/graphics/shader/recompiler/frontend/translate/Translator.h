@@ -38,6 +38,9 @@ constexpr uint32_t PatchUvVgpr = 250; // 250..251
 
 class Translator {
 public:
+	static void            SetRtStackPairs(std::vector<std::pair<uint32_t, uint32_t>> pairs);
+	// w132 (RtCall.cpp): the VGPRs that only hold scalars parked in lanes (v_writelane / v_readlane).
+	static void            SetRtSpillRegs(std::vector<uint32_t> regs);
 	Translator(IR::Program& program, IR::Block* block, uint32_t vector_limit,
 	           bool flush_f32_inputs)
 	    : program(program), ir(block), current_vector_limit(vector_limit),
@@ -54,6 +57,8 @@ public:
 	// v440 callable split (IR/RtCallable.h): the guest call as a callable call (ray-generation
 	// side), the register state from and to the payload (callee entry and exit).
 	void EmitCallableCall(const IR::RtCallInfo& rt);
+	void EmitRtProbes(uint32_t pc); // w108 (KYTY_RT_PROBE)
+	void EmitRtHwTrace(); // w31 (ir/RtHw.h)
 	void LoadPayloadRegisters(const IR::RtCallInfo& rt, IR::U1 call_exec = IR::U1(IR::Value(true)));
 	void StorePayloadRegisters(const IR::RtCallInfo& rt);
 	// Diagnostics (KYTY_SCALE_PC): multiplies an instruction's F32 destination by a factor.
@@ -74,6 +79,7 @@ private:
 	IR::U32                ApplyBitSourceModifiers(const Decoder::Operand& operand, IR::U32 value);
 	IR::Value              ReadOperand(const Decoder::Operand& operand, IR::Type type);
 	IR::U1                 ThreadBit(const std::array<IR::U32, 2>& mask);
+	// w131 (Control.cpp): the VGPR / lane-SGPR pairs that are wave-wide stacks in the program being translated.
 	void                   WriteRawU32(const Decoder::Operand& operand, IR::U32 value);
 	IR::F32                ApplyF32ResultModifiers(const Decoder::Operand& operand, IR::F32 value);
 	void                   WriteOperand(const Decoder::Operand& operand, IR::Value value);
@@ -250,6 +256,7 @@ private:
 	void V_MBCNT_U32_B32(const Decoder::Instruction& inst, bool low);
 	void S_BITREPLICATE_B64_B32(const Decoder::Instruction& inst);
 	void S_QUADMASK_B64(const Decoder::Instruction& inst);
+	void S_QUADMASK_B32(const Decoder::Instruction& inst);
 	void BFM_B32(const Decoder::Instruction& inst);
 	IR::U32 RightMask32(IR::U32 count);
 	IR::U64 RightMask64(IR::U32 count);
@@ -301,6 +308,7 @@ private:
 	void V_INTERP_P1_F32();
 	void V_INTERP_P2_F32(const Decoder::Instruction& inst);
 	void V_INTERP_MOV_F32(const Decoder::Instruction& inst);
+	void V_INTERP_P2_F16(const Decoder::Instruction& inst);
 	void EXP(const Decoder::Instruction& inst);
 
 	void EmitScalar(const Decoder::Instruction& inst);

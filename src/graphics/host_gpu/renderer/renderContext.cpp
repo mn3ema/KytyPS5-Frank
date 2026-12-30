@@ -1,4 +1,6 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "common/cachedGetenv.h"
+#include "graphics/host_gpu/renderer/applyLocks.h"
 #include "graphics/host_gpu/timeline.h"
 #include "common/floorStats.h"
 #include "common/fpsLog.h"
@@ -56,7 +58,7 @@ std::atomic<uint32_t> g_graphics_waiting {0};
 
 bool RenderContext::PoliteAsync() noexcept {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_ASYNC_POLITE");
+		const char* value = KYTY_ENV("KYTY_ASYNC_POLITE");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -66,7 +68,41 @@ bool RenderContext::GraphicsWaiting() noexcept {
 	return g_graphics_waiting.load(std::memory_order_acquire) != 0;
 }
 
+// w12c: the async-compute thread in stream mode (KYTY_ASYNC_STREAM).
+static bool AsyncStreamThread() {
+	if (!AsyncStream::On() || !GuestGpu::IsAsyncThread()) {
+		return false;
+	}
+	AsyncStream::t_thread = true;
+	return true;
+}
+
 void RenderContext::LockRenderer() {
+	// v477 P3a (KYTY_APPLY_LOCKS): the holder's subsystem when this thread starts to wait, and the
+	// wait, for [apply-locks].
+	const bool     al_first  = ApplyLocks::On() && t_renderer_depth == 0;
+	const uint32_t al_holder = al_first ? ApplyLocks::HolderSub() : 0u;
+	const char*    al_hname  = al_first ? ApplyLocks::HolderName() : nullptr;
+	const auto     al_begin  = al_first ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+	struct AlDone {
+		bool                                  on;
+		uint32_t                              holder;
+		const char*                           hname;
+		std::chrono::steady_clock::time_point begin;
+		~AlDone() {
+			if (!on) return;
+			const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count();
+			// An uncontended acquire takes well under 2 us: count only real waits.
+			ApplyLocks::Acquired(GuestGpu::IsAsyncThread(), waited > 2000 ? static_cast<uint64_t>(waited) : 0u, holder, hname);
+		}
+	} al_done {al_first, al_holder, al_hname, al_begin};
+	// w12c: the outermost hold opens the async thread's segment (after the mutex is taken).
+	struct StreamOpen {
+		CommandScheduler* scheduler;
+		~StreamOpen() {
+			if (scheduler != nullptr) scheduler->AsyncStreamBegin();
+		}
+	} stream_open {t_renderer_depth == 0 && AsyncStreamThread() ? &m_command_scheduler : nullptr};
 	t_lock_stats.acquires++;
 	// The graphics thread (the frame's critical path) announces that it waits, so the async
 	// thread hands the mutex over at its next packet instead of finishing its segment.
@@ -105,7 +141,11 @@ RenderContext::LockStats RenderContext::TakeLockStats() noexcept {
 
 void RenderContext::UnlockRenderer() {
 	EXIT_IF(t_renderer_depth == 0);
+	if (t_renderer_depth == 1 && AsyncStream::OnThisThread()) {
+		m_command_scheduler.AsyncStreamPublish(); // w12c: the segment never outlives the mutex
+	}
 	t_renderer_depth--;
+	if (t_renderer_depth == 0 && ApplyLocks::On()) ApplyLocks::Released(); // v477 P3a
 	m_mutex.Unlock();
 }
 
@@ -222,7 +262,7 @@ RenderContext::RenderContext(GraphicContext& graphics)
 			g_render_context->m_buffer_cache.TakeLoopGuardReport(true);
 		}
 		if (g_render_context != nullptr && g_render_context->m_bindless_table.Enabled() &&
-		    [] { const char* v = std::getenv("KYTY_FAULT_MAP"); return v != nullptr && v[0] == '1'; }()) {
+		    [] { const char* v = KYTY_ENV("KYTY_FAULT_MAP"); return v != nullptr && v[0] == '1'; }()) {
 			g_render_context->m_bindless_table.AuditForFault();
 			g_render_context->m_bindless_table.ReportSweep(0);
 		}
@@ -247,6 +287,10 @@ RenderContext::RenderContext(GraphicContext& graphics)
 		              static_cast<unsigned long long>(image.info.data.address));
 		g_render_context->m_bindless_table.ReportHeldViews(views, what);
 	};
+	g_image_view_in_slot = [](vk::ImageView view) { // w198
+		return g_render_context == nullptr || !g_render_context->m_bindless_table.Enabled() ||
+		       g_render_context->m_bindless_table.HoldsView(view);
+	};
 	m_texture_cache.on_image_release = [this](const Image& image) {
 		if (!m_bindless_table.Enabled()) {
 			return false;
@@ -263,8 +307,8 @@ RenderContext::RenderContext(GraphicContext& graphics)
 	// presenter's own scheduler stays synchronous. KYTY_ASYNC_SUBMIT=0 submits on the GPU thread.
 	// KYTY_RECORD_THREAD=0: no recording thread (CommandScheduler::EnableRecordingThread), which
 	// submits too.
-	const char* record_thread = std::getenv("KYTY_RECORD_THREAD");
-	const char* async_submit  = std::getenv("KYTY_ASYNC_SUBMIT");
+	const char* record_thread = KYTY_ENV("KYTY_RECORD_THREAD");
+	const char* async_submit  = KYTY_ENV("KYTY_ASYNC_SUBMIT");
 	if (record_thread == nullptr || std::strcmp(record_thread, "0") != 0) {
 		m_command_scheduler.EnableRecordingThread();
 	} else if (async_submit == nullptr || std::strcmp(async_submit, "0") != 0) {
@@ -319,7 +363,7 @@ namespace {
 // 64 KB: env3 18.2/18.9 -> 19.2/19.1 fps, fight 23.5 -> 24.3, grass 25.7 -> 26.1, but loads froze
 // with it (the game stopped presenting, GPU at 100%) in most of the player's sessions, 2026-10-20.
 uint64_t FaultGranuleFromEnv() {
-	const char*    value = std::getenv("KYTY_FAULT_GRANULE_KB");
+	const char*    value = KYTY_ENV("KYTY_FAULT_GRANULE_KB");
 	const uint64_t bytes = (value != nullptr ? std::strtoull(value, nullptr, 10) : 0) << 10u;
 	return bytes >= 4096 && (bytes & (bytes - 1)) == 0 ? bytes : 0;
 }
@@ -342,7 +386,7 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		// range ([cpu-write], first 200), with whether the page holds GPU-written bytes.
 		static const std::pair<uint64_t, uint64_t> trace = [] {
 			std::pair<uint64_t, uint64_t> range {0, 0};
-			if (const char* value = std::getenv("KYTY_TRACE_WRITERS"); value != nullptr) {
+			if (const char* value = KYTY_ENV("KYTY_TRACE_WRITERS"); value != nullptr) {
 				char* end    = nullptr;
 				range.first  = std::strtoull(value, &end, 16);
 				range.second = (end != nullptr && *end == ':') ? std::strtoull(end + 1, nullptr, 16) : 4u;
@@ -372,7 +416,11 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 				size  = g_fault_granule;
 			}
 		}
-		m_buffer_cache.InvalidateMemory(vaddr, size);
+		if ((FaultAheadPages() != 0 || FaultAheadCounts()) && g_fault_granule == 0 && !GuestGpu::IsGpuThread() && !HoldsRenderer()) {
+			m_buffer_cache.HandleWriteTrap(fault_vaddr); // w240
+		} else {
+			m_buffer_cache.InvalidateMemory(vaddr, size);
+		}
 		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_bindless_table.OnCpuWrite(fault_vaddr, fault_size);
 	} else {
@@ -384,7 +432,7 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 
 bool RenderContext::CanServeCleanRead(uint64_t fault_vaddr, uint64_t vaddr,
                                       uint64_t size) const noexcept {
-	static const bool stats = std::getenv("KYTY_READBACK_STATS") != nullptr;
+	static const bool stats = KYTY_ENV("KYTY_READBACK_STATS") != nullptr;
 	if (!stats) {
 		return IsMapped(vaddr, size) && m_page_manager.IsReadWatched(fault_vaddr) &&
 		       m_buffer_cache.IsCleanForConcurrentRead(vaddr, size);
@@ -464,7 +512,7 @@ namespace {
 // range are waited for (WaitDownloadsLanded, their ticks only) before the range goes.
 bool UnmapDrainAlways() {
 	static const bool always = [] {
-		const char* value = std::getenv("KYTY_UNMAP_DRAIN");
+		const char* value = KYTY_ENV("KYTY_UNMAP_DRAIN");
 		return value != nullptr && value[0] == '1';
 	}();
 	return always;
@@ -531,7 +579,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 	// skip the GPU-thread round trip and the full drain it forces. KYTY_UNMAP_SKIP_UNMAPPED=0
 	// sends every unmap to the GPU thread again.
 	static const bool skip_unmapped = [] {
-		const auto* value = std::getenv("KYTY_UNMAP_SKIP_UNMAPPED");
+		const auto* value = KYTY_ENV("KYTY_UNMAP_SKIP_UNMAPPED");
 		return value == nullptr || std::strcmp(value, "0") != 0;
 	}();
 	if (skip_unmapped && GuestRange {vaddr, size}.Valid()) {
@@ -649,14 +697,14 @@ void RenderContext::PrepareBda() {
 		// moved the epoch past the walk's). The GPU thread runs behind the game, so most
 		// submissions were made before the previous walk (KYTY_BDA_SUBMIT_EPOCH=0: walk anyway).
 		static const bool submit_epoch = [] {
-			const char* value = std::getenv("KYTY_BDA_SUBMIT_EPOCH");
+			const char* value = KYTY_ENV("KYTY_BDA_SUBMIT_EPOCH");
 			return value == nullptr || value[0] != '0';
 		}();
 		// KYTY_BDA_EVERY=1: walk whenever something became CPU-dirty, not once per submission. A
 		// submission can wait on a label and then read what the CPU wrote after it; per-binding
 		// syncs see those writes, buffers read through the table (KYTY_GPU_RESOURCES) do not.
 		static const bool every = [] {
-			const char* value = std::getenv("KYTY_BDA_EVERY");
+			const char* value = KYTY_ENV("KYTY_BDA_EVERY");
 			return value != nullptr && value[0] == '1';
 		}();
 		// G6 (KYTY_G6): the table's buffers get no sync per binding, so a WAIT_REG_MEM passed or a
@@ -665,7 +713,7 @@ void RenderContext::PrepareBda() {
 		// writes on the CPU in command order (a per-binding sync, made when the GPU thread reaches
 		// the binding, sees both). KYTY_G6_WAIT_SYNC=0: once per submission only.
 		static const bool wait_sync = [] {
-			const char* value = std::getenv("KYTY_G6_WAIT_SYNC");
+			const char* value = KYTY_ENV("KYTY_G6_WAIT_SYNC");
 			return G6Compute() && (value == nullptr || value[0] != '0');
 		}();
 		const auto waits       = g_bda_resync_seq.load(std::memory_order_relaxed);
@@ -713,7 +761,7 @@ static void DumpGuestMemory(GraphicContext& graphics, BufferCache& cache) {
 	};
 	static const Request request = [] {
 		Request     result;
-		const char* value = std::getenv("KYTY_DUMP_GUEST");
+		const char* value = KYTY_ENV("KYTY_DUMP_GUEST");
 		if (value == nullptr) {
 			return result;
 		}
@@ -776,7 +824,7 @@ void RenderContext::RunGarbageCollector() {
 	// v386 [mem-census] every 10 s (KYTY_MEM_CENSUS=0 turns it off): who holds the video memory, to
 	// find what fills the card over a long session (fps fell to ~6 at ~20 min with 22 GB of 24 in use).
 	static const bool census = [] {
-		const char* value = std::getenv("KYTY_MEM_CENSUS");
+		const char* value = KYTY_ENV("KYTY_MEM_CENSUS");
 		return value == nullptr || value[0] != '0';
 	}();
 	static const auto start = std::chrono::steady_clock::now();
@@ -797,10 +845,26 @@ void RenderContext::RunGarbageCollector() {
 		             m_texture_cache.EvictableCount(), gc.freed, gc.freed_mb, gc.bindless, gc.written_back, gc.trim_runs, gc.trim_backoffs, gc.trim_gpu_skipped,
 		             m_buffer_cache.TotalUsedMemory() >> 20u, m_buffer_cache.BufferCount(),
 		             graphics.DescribeDeviceMemory().c_str(), m_texture_cache.EvictableBytes() >> 20u);
+		// v471 (KYTY_MEM_DETAIL=1): every third census (30 s), what the buffers and the pinned
+		// textures are (addendum 8 Track B).
+		static const bool mem_detail = [] {
+			const char* value = KYTY_ENV("KYTY_MEM_DETAIL");
+			return value != nullptr && value[0] == '1';
+		}();
+		static uint64_t detail_runs = 0;
+		static uint64_t idle_tick   = 0;
+		if (mem_detail) {
+			if (detail_runs++ % 3u == 0u) {
+				std::fputs(m_buffer_cache.DescribeBuffers(idle_tick).c_str(), stderr);
+				std::fputs(m_texture_cache.DescribeImages(graphics.presented_frames.load(std::memory_order_relaxed)).c_str(),
+				           stderr);
+			}
+			idle_tick = GetCommandScheduler().CurrentTick(); // the next census counts "idle 10 s" from here
+		}
 		// v438zn: every third census (30 s), how much of the texture memory is in levels no view
 		// asks for (TextureCache::LevelCensus). KYTY_TEX_LEVELS=0 turns it off.
 		static const bool levels_on = [] {
-			const char* value = std::getenv("KYTY_TEX_LEVELS");
+			const char* value = KYTY_ENV("KYTY_TEX_LEVELS");
 			return value == nullptr || value[0] != '0';
 		}();
 		static uint32_t census_count = 0;

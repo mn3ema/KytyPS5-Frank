@@ -1,3 +1,4 @@
+#include "common/protectStats.h"
 #include "common/common.h"
 
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
@@ -7,6 +8,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <chrono>
 #include <windows.h> // IWYU pragma: keep
 
 #include "common/assert.h"
@@ -315,9 +317,21 @@ bool FreeRange(uint64_t address, uint64_t size) {
 }
 
 bool Protect(uint64_t address, uint64_t size, Mode mode) {
-	DWORD old_protect = 0;
-	if (VirtualProtect(reinterpret_cast<LPVOID>(static_cast<uintptr_t>(address)), size,
-	                   GetProtectionFlag(mode), &old_protect) == 0) {
+	DWORD      old_protect = 0;
+	const bool stats       = ProtectStats::Enabled(); // v500
+	const auto begin       = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+	const bool ok          = VirtualProtect(reinterpret_cast<LPVOID>(static_cast<uintptr_t>(address)), size,
+	                                        GetProtectionFlag(mode), &old_protect) != 0;
+	if (stats) {
+		ProtectStats::g_calls.fetch_add(1, std::memory_order_relaxed);
+		ProtectStats::g_bytes.fetch_add(size, std::memory_order_relaxed);
+		ProtectStats::g_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                 std::chrono::steady_clock::now() - begin)
+		                                 .count()),
+		                             std::memory_order_relaxed);
+		if (ProtectStats::t_gpu_thread) ProtectStats::g_calls_gpu_thread.fetch_add(1, std::memory_order_relaxed);
+	}
+	if (!ok) {
 		printf("VirtualProtect() failed: 0x%08" PRIx32 "\n", static_cast<uint32_t>(GetLastError()));
 		return false;
 	}

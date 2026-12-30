@@ -1,4 +1,5 @@
 #include "loader/x64InstructionEmulator.h"
+#include "common/cachedGetenv.h"
 
 #include "common/common.h"
 
@@ -685,6 +686,19 @@ static bool TryEmulateCpuExtensions(Context& context) {
 		}
 		// RDPID and guest RDTSCP observe the same host TSC_AUX; only RDPID's destination changes.
 		context.Gpr(static_cast<uint8_t>(index)) = auxiliary;
+	} else if (instruction.mnemonic == ZYDIS_MNEMONIC_CLZERO) {
+		// Upstream dc69e6b4 (GTA VI): AMD CLZERO zeroes the 64-byte line at rAX.
+		for (unsigned i = 0; i < instruction.raw.prefix_count; ++i) {
+			const auto prefix = instruction.raw.prefixes[i].value;
+			if (prefix == 0x64 || prefix == 0x65) return false;
+		}
+		constexpr uintptr_t line_size = 64;
+		const auto          rax       = static_cast<uintptr_t>(context.Gpr(0));
+		const auto address = instruction.address_width == 32 ? static_cast<uint32_t>(rax) : rax;
+		auto*      line    = reinterpret_cast<__m128i*>(address & ~(line_size - 1));
+		for (size_t i = 0; i < line_size / sizeof(*line); ++i) {
+			_mm_stream_si128(line + i, _mm_setzero_si128());
+		}
 	} else if (instruction.mnemonic == ZYDIS_MNEMONIC_CLWB &&
 	           operands[0].type == ZYDIS_OPERAND_TYPE_MEMORY) {
 		ZydisRegisterContext registers {};
@@ -1017,7 +1031,7 @@ LoadRefusals& Refusals() {
 	return refusals;
 }
 bool RefusalStatsEnabled() {
-	static const bool enabled = std::getenv("KYTY_READBACK_STATS") != nullptr;
+	static const bool enabled = KYTY_ENV("KYTY_READBACK_STATS") != nullptr;
 	return enabled;
 }
 void NoteLoad(ZydisMnemonic mnemonic, int outcome) { // 0 emulated, 1 unsupported, 2 declined
@@ -1074,7 +1088,7 @@ void NoteLoad(ZydisMnemonic mnemonic, int outcome) { // 0 emulated, 1 unsupporte
 // KYTY_EMULATE_ALU_LOADS=0: only the moves, CMP and TEST, as before.
 bool AluLoadsEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_EMULATE_ALU_LOADS");
+		const char* value = KYTY_ENV("KYTY_EMULATE_ALU_LOADS");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;

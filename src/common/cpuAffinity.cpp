@@ -1,4 +1,5 @@
 #include "common/cpuAffinity.h"
+#include "common/cachedGetenv.h"
 
 #include "common/common.h"
 #include "common/logging/log.h"
@@ -26,7 +27,7 @@ namespace Common {
 
 void RaiseGpuThreadPriority() {
 	static const int level = [] {
-		const char* value = std::getenv("KYTY_GPU_THREAD_PRIORITY");
+		const char* value = KYTY_ENV("KYTY_GPU_THREAD_PRIORITY");
 		return value != nullptr ? std::atoi(value) : 1;
 	}();
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -47,7 +48,7 @@ void LowerBackgroundThreadPriority() {
 
 void OptOutOfPowerThrottling() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	if (const char* value = std::getenv("KYTY_POWER_THROTTLING"); value != nullptr && value[0] == '1') {
+	if (const char* value = KYTY_ENV("KYTY_POWER_THROTTLING"); value != nullptr && value[0] == '1') {
 		std::printf("CPU: power throttling left to the system (KYTY_POWER_THROTTLING=1)\n");
 		return;
 	}
@@ -75,7 +76,7 @@ void OptOutOfPowerThrottling() {
 
 static bool Enabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_PCORE_AFFINITY");
+		const char* value = KYTY_ENV("KYTY_PCORE_AFFINITY");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;

@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_HTILEWATCH_H_
 
 #include <cstdint>
+#include "common/cachedGetenv.h"
 #include <cstdio>
 #include <cstdlib>
 #include <atomic>
@@ -20,7 +21,7 @@ namespace Libs::Graphics::HtileWatch {
 
 inline bool Enabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_HTILE_READERS");
+		const char* value = KYTY_ENV("KYTY_HTILE_READERS");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -31,7 +32,7 @@ inline bool Enabled() {
 // memory), and every depth bind of an HTile target ([depth-bind]: whether it load-clears).
 inline bool MetaClearLog() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_META_CLEAR_LOG");
+		const char* value = KYTY_ENV("KYTY_META_CLEAR_LOG");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;

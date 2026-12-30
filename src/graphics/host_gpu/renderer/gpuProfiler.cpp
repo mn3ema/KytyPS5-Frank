@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/gpuProfiler.h"
+#include "common/cachedGetenv.h"
 
 #include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -71,7 +72,7 @@ uint64_t ReadGpuClock(State& state) {
 
 bool Initialize(State& state, RenderContext& context) {
 	const auto& graphics = context.GetGraphics();
-	if (const char* value = std::getenv("KYTY_PROFILE_GPU"); value != nullptr && value[0] == '0') {
+	if (const char* value = KYTY_ENV("KYTY_PROFILE_GPU"); value != nullptr && value[0] == '0') {
 		return false;
 	}
 	state.calibrated = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetCalibratedTimestampsKHR != nullptr

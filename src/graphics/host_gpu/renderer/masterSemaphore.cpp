@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/timeline.h"
+#include "graphics/host_gpu/renderer/waitStats.h"
 
 #include <algorithm>
 #include <atomic>
@@ -91,7 +92,7 @@ void RecordSemaphoreWait(double seconds, uint64_t tick, uint64_t gpu_tick) {
 }
 } // namespace
 
-void MasterSemaphore::Wait(uint64_t tick) {
+void MasterSemaphore::Wait(uint64_t tick, std::source_location site) {
 	if (IsFree(tick)) {
 		return;
 	}
@@ -126,6 +127,7 @@ void MasterSemaphore::Wait(uint64_t tick) {
 		result = m_graphics.device.waitSemaphores(&wait_info, 20'000'000'000ull);
 	}
 	const double waited = timer.GetTimeS();
+	if (GpuWaitStats::Enabled()) GpuWaitStats::NoteWait(site, static_cast<uint64_t>(waited * 1e9), Profiler::t_gpu_thread);
 	RecordSemaphoreWait(waited, tick, m_gpu_tick.load(std::memory_order_acquire));
 	if (Profiler::t_gpu_thread) {
 		Profiler::Add(Profiler::Counter::GpuWaits);
@@ -141,7 +143,7 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	Refresh();
 }
 
-bool MasterSemaphore::WaitFor(uint64_t tick, uint64_t timeout_ns) {
+bool MasterSemaphore::WaitFor(uint64_t tick, uint64_t timeout_ns, std::source_location site) {
 	const CpuCost::Phase cpu_phase_("MasterSemaphore::WaitFor");
 	if (IsFree(tick)) {
 		return true;
@@ -154,7 +156,15 @@ bool MasterSemaphore::WaitFor(uint64_t tick, uint64_t timeout_ns) {
 	wait_info.semaphoreCount = 1;
 	wait_info.pSemaphores    = &m_semaphore;
 	wait_info.pValues        = &tick;
+	const auto wait_begin    = std::chrono::steady_clock::now();
 	const auto result        = m_graphics.device.waitSemaphores(&wait_info, timeout_ns);
+	if (GpuWaitStats::Enabled()) {
+		GpuWaitStats::NoteWait(site,
+		                    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                              std::chrono::steady_clock::now() - wait_begin)
+		                                              .count()),
+		                    Profiler::t_gpu_thread);
+	}
 	if (result == vk::Result::eErrorDeviceLost) {
 		DumpDeviceLossDiagnostics(m_graphics);
 		EXIT("MasterSemaphore: wait for tick %" PRIu64 " failed: device lost\n", tick);

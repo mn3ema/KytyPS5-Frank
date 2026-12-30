@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
+#include "common/cachedGetenv.h"
 
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
@@ -602,6 +603,10 @@ RawAddress ComputeRawAddress(bool const_buffer, int64_t immediate, uint64_t low,
 }
 
 thread_local bool t_evaluating_condition = false;
+// v468 (KYTY_RB_LAT, T3): the scalar read instruction the walker is evaluating, for the reader.
+thread_local const Inst* t_srt_reading_inst = nullptr;
+// The program's ReadConst (flat SRT slot) whose plan expression is being evaluated, if any.
+thread_local const Inst* t_srt_slot_inst = nullptr;
 
 } // namespace
 
@@ -611,6 +616,83 @@ bool SrtEvaluatingCondition() {
 
 void SrtSetEvaluatingCondition(bool evaluating) {
 	t_evaluating_condition = evaluating;
+}
+
+// v468 (KYTY_RB_LAT, T3): what the value of the current scalar read feeds, found by following its
+// uses through pure operations (bit casts, conversions, composites, arithmetic, selects' values)
+// to the first consumer on each path. Bits: 1 image/sampler descriptor, 2 buffer/address
+// descriptor, 4 the address or index of another read, 8 a condition (compare, scc/exec/vcc,
+// logical, select's condition), 16 a store/register/attribute (value passed on), 32 other.
+// `site` gets the read's opcode and memory offset (the IR keeps no guest pc).
+uint32_t SrtCurrentReadFeeds(uint64_t* site) {
+	const Inst* read = t_srt_reading_inst;
+	if (site != nullptr) *site = 0;
+	if (read == nullptr) return 0;
+	const Inst* slot = t_srt_slot_inst;
+	const auto  memo_key = reinterpret_cast<uintptr_t>(read) ^ (reinterpret_cast<uintptr_t>(slot) << 1u);
+	static thread_local std::unordered_map<uintptr_t, std::pair<uint32_t, uint64_t>> memo;
+	if (const auto it = memo.find(memo_key); it != memo.end()) {
+		if (site != nullptr) *site = it->second.second;
+		return it->second.first;
+	}
+	auto is = [](ValueOpcode op, std::initializer_list<ValueOpcode> list) {
+		return std::find(list.begin(), list.end(), op) != list.end();
+	};
+	using O = ValueOpcode;
+	uint32_t                 feeds = 0;
+	std::vector<const Inst*> stack {read};
+	if (slot != nullptr) stack.push_back(slot); // a flat slot: what the program does with it
+	std::vector<const Inst*> seen;
+	while (!stack.empty() && seen.size() < 256u) {
+		const Inst* inst = stack.back();
+		stack.pop_back();
+		if (std::find(seen.begin(), seen.end(), inst) != seen.end()) continue;
+		seen.push_back(inst);
+		for (const auto& use: inst->Uses()) {
+			const Inst* user = use.user;
+			if (user == nullptr) continue;
+			const auto        op   = user->GetOpcode();
+			const std::string name(ValueOpcodeName(op));
+			if (is(op, {O::GetImageResource, O::GetSamplerResource, O::MakeImageAddress}) ||
+			    name.rfind("Image", 0) == 0) {
+				feeds |= 1u;
+			} else if (is(op, {O::GetBufferResource, O::GetAddressResource, O::GetSrtResource, O::GetScratchResource})) {
+				feeds |= 2u;
+			} else if (is(op, {O::ReadConst, O::ReadConstBuffer}) || name.rfind("LoadAddress", 0) == 0 ||
+			           name.rfind("LoadBuffer", 0) == 0) {
+				feeds |= 4u;
+			} else if (is(op, {O::ConditionRef, O::SetScc, O::SetExec, O::SetExecLo, O::SetExecHi, O::SetVcc,
+			                   O::SetVccLo, O::SetVccHi, O::LogicalOr, O::LogicalAnd, O::LogicalXor,
+			                   O::LogicalNot, O::FPIsNan32, O::FPCmpClass32}) ||
+			           name.find("LessThan") != std::string::npos || name.find("GreaterThan") != std::string::npos ||
+			           name.find("Equal") != std::string::npos ||
+			           ((op == O::SelectU1 || op == O::SelectU32 || op == O::SelectF32) && use.operand == 0)) {
+				feeds |= 8u;
+			} else if (name.rfind("Set", 0) == 0 || name.rfind("Store", 0) == 0 || name.rfind("Write", 0) == 0 ||
+			           name.find("Atomic") != std::string::npos || op == O::PayloadStore) {
+				feeds |= 16u;
+			} else if (op == O::Phi || op == O::Identity || name.rfind("BitCast", 0) == 0 ||
+			           name.rfind("Convert", 0) == 0 || name.rfind("Composite", 0) == 0 ||
+			           name.rfind("Select", 0) == 0 || name.rfind("Bit", 0) == 0 || name.rfind("Shift", 0) == 0 ||
+			           name.rfind("IAdd", 0) == 0 || name.rfind("ISub", 0) == 0 || name.rfind("IMul", 0) == 0 ||
+			           name.rfind("UDiv", 0) == 0 || name.rfind("FP", 0) == 0 || name.find("Min") != std::string::npos ||
+			           name.find("Max") != std::string::npos || name.find("Med") != std::string::npos ||
+			           name.rfind("Find", 0) == 0 || name.rfind("Pack", 0) == 0 || name.rfind("ReadFirstLane", 0) == 0 ||
+			           name.rfind("ReadLane", 0) == 0 || name.rfind("Wqm", 0) == 0 || name.rfind("SMulHi", 0) == 0 ||
+			           name.rfind("UMulHi", 0) == 0) {
+				stack.push_back(user);
+			} else {
+				feeds |= 32u;
+			}
+		}
+	}
+	// Site: opcode, whether through a flat slot, guest pc of the read.
+	const uint64_t id = (static_cast<uint64_t>(read->GetOpcode()) << 48u) |
+	                    (slot != nullptr ? uint64_t {1} << 40u : 0u) | read->Flags<MemoryFlags>().pc;
+	if (memo.size() > 65536u) memo.clear();
+	memo[memo_key] = {feeds, id};
+	if (site != nullptr) *site = id;
+	return feeds;
 }
 
 namespace {
@@ -627,7 +709,7 @@ void SrtNoteConditionRefusal() {
 
 bool SrtConditionsNoWait() {
 	static const bool no_wait = [] {
-		const char* value = std::getenv("KYTY_SRT_CONDITIONS_WAIT");
+		const char* value = KYTY_ENV("KYTY_SRT_CONDITIONS_WAIT");
 		return value == nullptr || value[0] != '1';
 	}();
 	return no_wait;
@@ -647,7 +729,7 @@ namespace {
 // KYTY_SRT_NATIVE=0 keeps every walker on the interpreter.
 bool NativeEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_SRT_NATIVE");
+		const char* value = KYTY_ENV("KYTY_SRT_NATIVE");
 		return value == nullptr || std::strcmp(value, "0") != 0;
 	}();
 	return enabled;
@@ -656,7 +738,7 @@ bool NativeEnabled() {
 // KYTY_SRT_NATIVE_VERIFY=1 evaluates every native result again with the interpreter and stops the
 // emulator on a difference.
 bool NativeVerify() {
-	static const bool verify = std::getenv("KYTY_SRT_NATIVE_VERIFY") != nullptr;
+	static const bool verify = KYTY_ENV("KYTY_SRT_NATIVE_VERIFY") != nullptr;
 	return verify;
 }
 
@@ -1022,9 +1104,11 @@ bool SrtWalker::EvaluateRawRead(const Inst& inst, uint64_t& result) {
 		case RawAddress::Zero: result = 0; return true;
 		case RawAddress::Read: break;
 	}
-	m_reading_inst = &inst;
-	const bool ok  = ReadRawWord(address, base, result);
-	m_reading_inst = nullptr;
+	m_reading_inst     = &inst;
+	t_srt_reading_inst = &inst; // v468
+	const bool ok      = ReadRawWord(address, base, result);
+	m_reading_inst     = nullptr;
+	t_srt_reading_inst = nullptr;
 	return ok;
 }
 
@@ -1039,7 +1123,7 @@ bool SrtWalker::ReadRawWord(uint64_t address, uint64_t base, uint64_t& result) {
 	}
 	// KYTY_DEBUG_FILL_MISS=1: a read of GPU-written bytes the walker does not leave to the GPU
 	// (it waits for the GPU): the fill window's state, first 24.
-	if (static const bool debug_miss = std::getenv("KYTY_DEBUG_FILL_MISS") != nullptr;
+	if (static const bool debug_miss = KYTY_ENV("KYTY_DEBUG_FILL_MISS") != nullptr;
 	    debug_miss && !t_evaluating_condition && m_runtime.gpu_written != nullptr &&
 	    m_runtime.gpu_written(address, sizeof(uint32_t))) {
 		static std::mutex                   seen_mutex;
@@ -1142,9 +1226,11 @@ bool SrtWalker::EvaluateBufferRead(const Inst& inst, uint64_t& result) {
 	    descriptor.GetSize() - aligned < 4u || aligned > AddressMask - base)
 		return false;
 	uint32_t word = 0;
-	if (m_runtime.read_memory == nullptr ||
-	    !m_runtime.read_memory(m_runtime.userdata, base + aligned, {&word, 1}))
-		return false;
+	t_srt_reading_inst = &inst; // v468
+	const bool read_ok = m_runtime.read_memory != nullptr &&
+	                     m_runtime.read_memory(m_runtime.userdata, base + aligned, {&word, 1});
+	t_srt_reading_inst = nullptr;
+	if (!read_ok) return false;
 	result = word;
 	return true;
 }
@@ -1198,7 +1284,11 @@ bool SrtWalker::EvaluateInst(const Inst& inst, uint64_t& result) {
 				return m_clean_evaluator->EvaluateWide(m_program.srt_reads[slot.U32()].value,
 				                                       result);
 			}
-			return EvaluateWide(m_program.srt_reads[slot.U32()].value, result);
+			const Inst* outer_slot = t_srt_slot_inst; // v468
+			t_srt_slot_inst        = &inst;
+			const bool slot_ok     = EvaluateWide(m_program.srt_reads[slot.U32()].value, result);
+			t_srt_slot_inst        = outer_slot;
+			return slot_ok;
 		}
 		case ValueOpcode::LoadAddressU32:
 		case ValueOpcode::ReadConstBuffer:
@@ -1378,7 +1468,7 @@ bool SrtWalker::RefreshFlatBuffer(std::vector<uint32_t>& flat) {
 			}
 			active = m_program.active_walk_result;
 			// KYTY_WALK_VERIFY=1: walk anyway and stop if the replay differs.
-			static const bool verify = std::getenv("KYTY_WALK_VERIFY") != nullptr;
+			static const bool verify = KYTY_ENV("KYTY_WALK_VERIFY") != nullptr;
 			if (!verify) {
 				return true;
 			}
@@ -1469,7 +1559,7 @@ namespace {
 
 bool TraceEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_SRT_TRACE");
+		const char* value = KYTY_ENV("KYTY_SRT_TRACE");
 		return value == nullptr || std::strcmp(value, "0") != 0;
 	}();
 	return enabled;
@@ -1477,14 +1567,14 @@ bool TraceEnabled() {
 
 bool TraceFillGuardEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_SRT_TRACE_FILL_GUARD");
+		const char* value = KYTY_ENV("KYTY_SRT_TRACE_FILL_GUARD");
 		return value == nullptr || std::strcmp(value, "0") != 0;
 	}();
 	return enabled;
 }
 
 bool TraceStatsEnabled() {
-	static const bool enabled = std::getenv("KYTY_SRT_TRACE_STATS") != nullptr;
+	static const bool enabled = KYTY_ENV("KYTY_SRT_TRACE_STATS") != nullptr;
 	return enabled;
 }
 
@@ -2011,8 +2101,10 @@ bool SrtTraceSession::RunOps(uint32_t end) {
 							return false;
 						}
 						reader->m_reading_inst = op.inst;
+						t_srt_reading_inst     = op.inst; // v468
 						status                 = reader->ReadRawWord(address, base, value);
 						reader->m_reading_inst = nullptr;
+						t_srt_reading_inst     = nullptr;
 						break;
 					}
 				}

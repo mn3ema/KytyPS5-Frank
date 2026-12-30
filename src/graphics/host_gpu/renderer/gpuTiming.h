@@ -1,11 +1,14 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_GPUTIMING_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_GPUTIMING_H_
 
+#include "graphics/host_gpu/renderer/gapDump.h"
+#include "common/cachedGetenv.h"
 #include "graphics/host_gpu/renderer/barrierReason.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <source_location>
 
 // Diagnostics: KYTY_GPU_TIMING=<first frame>:<frames> times every draw and dispatch on the host
@@ -28,6 +31,20 @@ inline thread_local uint32_t t_gap_barriers = 0;
 inline std::atomic<bool> g_census {false};
 // Between Before and After of a timed guest draw or dispatch on this thread (census only).
 inline thread_local bool t_inside = false;
+// v454: workgroups of the guest dispatch about to be closed by After (0: indirect, not known).
+inline thread_local uint32_t t_dispatch_groups = 0;
+// v460 (B1): threads per workgroup of that dispatch (0: not known).
+inline thread_local uint32_t t_dispatch_threads = 0;
+// v462 (KYTY_UPLOAD_STATS=1, W1): guest draws/dispatches recorded and frames presented so far.
+inline std::atomic<uint64_t> g_guest_cmds {0};
+inline std::atomic<uint64_t> g_frames {0};
+inline bool UploadStats() {
+	static const bool enabled = [] {
+		const char* value = KYTY_ENV("KYTY_UPLOAD_STATS");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
 int64_t WorkBegin(uint32_t work, uint32_t gap_bit, uint64_t amount, const std::source_location& site,
                   uint64_t tick, vk::QueryPool& pool);
 void BeforeSlow(RenderContext& context, CommandBuffer& buffer);
@@ -79,6 +96,7 @@ enum Work : uint32_t {
 constexpr uint32_t WorkKindBase = 16; // Pair/Stat kind of a timed internal command: base + Work
 
 inline void Before(RenderContext& context, CommandBuffer& buffer) {
+	GapDump::BeforeTimed(); // v497
 	BarrierReason::Before(); // KYTY_BARRIER_REASON_STATS
 	if (Detail::g_census.load(std::memory_order_relaxed)) {
 		Detail::t_inside = true;
@@ -89,7 +107,9 @@ inline void Before(RenderContext& context, CommandBuffer& buffer) {
 }
 
 inline void After(RenderContext& context, CommandBuffer& buffer, uint64_t key, uint32_t kind) {
+	GapDump::AfterTimed(key); // v497
 	BarrierReason::After(key, kind); // KYTY_BARRIER_REASON_STATS
+	if (Detail::UploadStats()) Detail::g_guest_cmds.fetch_add(1, std::memory_order_relaxed);
 	if (Detail::g_active.load(std::memory_order_relaxed)) {
 		Detail::AfterSlow(context, buffer, key, kind);
 	}

@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+#include "common/cachedGetenv.h"
 
 #include "common/assert.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
@@ -100,7 +101,7 @@ bool HasShaderBufferWrites(const ShaderStageRuntime& runtime) {
 	// the marks saw them half done and a sewer wall's dirt flickered between full and correct.
 	// KYTY_WRITE_BARRIER_ATOMICS=0: plain stores only, as before.
 	static const bool atomics = [] {
-		const char* value = std::getenv("KYTY_WRITE_BARRIER_ATOMICS");
+		const char* value = KYTY_ENV("KYTY_WRITE_BARRIER_ATOMICS");
 		return value == nullptr || value[0] != '0';
 	}();
 	if (atomics) {

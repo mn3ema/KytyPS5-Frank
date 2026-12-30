@@ -1,3 +1,8 @@
+#include <cstdio>
+#include <string>
+#include <cstdlib>
+#include <mutex>
+#include <set>
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 
 #include "common/assert.h"
@@ -297,6 +302,15 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 		desc.info.metadata.clear_word           = rt.clear_word0.word0;
 		desc.info.metadata.clear_word1          = rt.clear_word1.word1;
 		desc.info.metadata.clear_register_valid = true;
+		if (desc.info.metadata.range.address % 0x1000u != 0) { // w180: as for a texture ([odd-dcc])
+			static std::atomic<uint32_t> odd {0};
+			if (odd.fetch_add(1, std::memory_order_relaxed) < 40u) {
+				std::fprintf(stderr, "[odd-dcc] target 0x%llx %ux%u: dcc%d 0x%llx cmask 0x%llx fmask 0x%llx clear %08x %08x\n",
+				             static_cast<unsigned long long>(rt.base.addr), width, height, has_dcc ? 1 : 0, static_cast<unsigned long long>(rt.dcc_addr.addr),
+				             static_cast<unsigned long long>(rt.cmask.addr), static_cast<unsigned long long>(rt.fmask.addr), rt.clear_word0.word0, rt.clear_word1.word1);
+			}
+			desc.info.metadata = {};
+		}
 	}
 	for (uint32_t level = 0; level < levels; level++) {
 		if (volume) {
@@ -341,6 +355,36 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	r.guest_array_layer        = view.base_layer;
 	r.image_id                 = texture_cache.FindImage(r.desc, exact_format);
 	r.export_mapping           = target_format.export_mapping;
+	// w130, KYTY_MIPVIEW_LOG (descriptors.cpp): render targets in those 16 MB ranges print their mip
+	// level, level count and the host image they resolve to ([mipview-rt]).
+	{
+		static const std::vector<uint64_t> watch = [] {
+			std::vector<uint64_t> list;
+			const char*           v = std::getenv("KYTY_MIPVIEW_LOG");
+			while (v != nullptr && *v != '\0') {
+				char* e = nullptr;
+				list.push_back(std::strtoull(v, &e, 16));
+				v = e != nullptr && *e == ',' ? e + 1 : nullptr;
+			}
+			return list;
+		}();
+		const uint64_t a0 = rt.base.addr;
+		bool           hit = false;
+		for (const auto w: watch) hit = hit || (a0 >= w && a0 < w + 0x1000000ull);
+		if (hit) {
+			static std::mutex            m;
+			static std::set<std::string> seen;
+			const auto line = fmt::format("[mipview-rt] addr={:x} {}x{} levels={} mip={} layers={}+{} fmt={} tile={} image={}",
+			                              a0, r.desc.info.extent.width, r.desc.info.extent.height,
+			                              r.desc.info.resources.levels, rt.view.current_mip_level, view.base_layer,
+			                              view.layer_count, static_cast<int>(r.desc.info.pixel_format),
+			                              static_cast<uint32_t>(r.desc.info.tile_mode), r.image_id.index);
+			std::lock_guard lock(m);
+			if (seen.size() < 200 && seen.insert(line).second) {
+				std::fprintf(stderr, "%s\n", line.c_str());
+			}
+		}
+	}
 	BindRenderTarget(r.image_id);
 }
 

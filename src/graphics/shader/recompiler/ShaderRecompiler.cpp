@@ -1,4 +1,6 @@
+#include "graphics/shader/recompiler/frontend/decode/ShaderFunctions.h"
 #include "graphics/shader/recompiler/frontend/translate/Translator.h"
+#include "common/cachedGetenv.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/Tessellation.h"
 
@@ -48,7 +50,7 @@ const char* StageName(ShaderType stage);
 // KYTY_DUMP_GAVE_UP=<folder>: write the guest code of every shader that gives up to
 // <folder>/<stage>_<hash>.bin, so it can be disassembled offline (llvm-mc -triple=amdgcn).
 void DumpGaveUpCode(const CompileOptions& options, std::span<const uint32_t> code) {
-	const char* folder = std::getenv("KYTY_DUMP_GAVE_UP");
+	const char* folder = KYTY_ENV("KYTY_DUMP_GAVE_UP");
 	if (folder == nullptr || code.empty()) {
 		return;
 	}
@@ -611,6 +613,9 @@ TranslateResult TranslateRtSplit(std::span<const uint32_t> main_code, const Comp
 			std::fprintf(stderr, "[rt-callables] %016llx: callable %zu (0x%llx) did not translate\n",
 			             static_cast<unsigned long long>(options.shader_hash), index,
 			             static_cast<unsigned long long>(split.targets[index].address));
+			// w188: one bad target (memory the game has taken back) used to refuse the whole generation for good.
+			Decoder::RtBlockCallable(callee_info.code_hash);
+			Decoder::RtNoteRefused(options.shader_hash);
 			return callee;
 		}
 		callees.push_back(std::move(callee.program));
@@ -622,7 +627,7 @@ TranslateResult TranslateRtSplit(std::span<const uint32_t> main_code, const Comp
 	const uint32_t raygen_scratch = result.program.scratch_dwords;
 	// v440t: KYTY_RT_PAYLOAD_CUT=0 keeps the whole register file in the payload traffic.
 	static const bool payload_cut = [] {
-		const char* value = std::getenv("KYTY_RT_PAYLOAD_CUT");
+		const char* value = KYTY_ENV("KYTY_RT_PAYLOAD_CUT");
 		return value == nullptr || value[0] != '0';
 	}();
 	if (payload_cut) {
@@ -635,8 +640,10 @@ TranslateResult TranslateRtSplit(std::span<const uint32_t> main_code, const Comp
 	if (!IR::MergeRtCallables(result.program, callees, reason)) {
 		std::fprintf(stderr, "[rt-callables] %016llx: not merged: %s\n",
 		             static_cast<unsigned long long>(options.shader_hash), reason.c_str());
+		Decoder::RtNoteRefused(options.shader_hash); // w188
 		TranslateResult unsupported_result;
-		unsupported_result.unsupported = true;
+		unsupported_result.unsupported             = true;
+		unsupported_result.input_dependent_refusal = true; // w189: this set of targets, not the shader
 		return unsupported_result;
 	}
 	// Scratch is per module (function-local): a callee's spills stay its own, as within one call.
@@ -669,7 +676,7 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 	// holes): replaces guest code dwords of that shader before decoding, e.g. a V_MOV_B32 over a
 	// culling decision. The shader keeps its hash; the switch is part of the disk cache key.
 	std::vector<uint32_t> patched_code;
-	if (const char* patches = std::getenv("KYTY_PATCH_GUEST"); patches != nullptr) {
+	if (const char* patches = KYTY_ENV("KYTY_PATCH_GUEST"); patches != nullptr) {
 		const auto        hash_text = fmt::format("{:016x}", options.shader_hash);
 		std::string_view  rest(patches);
 		while (!rest.empty()) {
@@ -737,7 +744,7 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 
 	// KYTY_DUMP_SHADER_HASHES="hash,hash,...": dump these shaders' code too (into
 	// KYTY_DUMP_GAVE_UP), for shaders that compile but are skipped later.
-	if (const char* list = std::getenv("KYTY_DUMP_SHADER_HASHES");
+	if (const char* list = KYTY_ENV("KYTY_DUMP_SHADER_HASHES");
 	    list != nullptr &&
 	    std::string_view(list).find(fmt::format("{:016x}", options.shader_hash)) !=
 	        std::string_view::npos) {
@@ -802,7 +809,7 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 	// of blocks (every call target of a ray-tracing shader inlined: 485,521 blocks) took the
 	// translation past 70 GB. Such a program gives up instead. KYTY_MAX_IR_BLOCKS overrides.
 	static const uint64_t max_ir_blocks = [] {
-		const char* value = std::getenv("KYTY_MAX_IR_BLOCKS");
+		const char* value = KYTY_ENV("KYTY_MAX_IR_BLOCKS");
 		return value != nullptr && value[0] != '\0' ? std::strtoull(value, nullptr, 10) : uint64_t {100000};
 	}();
 	if (options.non_fatal && cfg.blocks.size() > max_ir_blocks) {
@@ -859,11 +866,24 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 	// but the GPU thread +0.6 ms, frame no better). KYTY_COMPUTE_STATIC_FORMATS=0 turns it off.
 	// v446s: off by default again (KYTY_COMPUTE_STATIC_FORMATS=1 turns it on): with it, v446r drew
 	// the text of the game's notes with blocks over letters (Mac 11-22).
-	static const bool compute_static_formats = [] {
-		const char* value = std::getenv("KYTY_COMPUTE_STATIC_FORMATS");
-		return value != nullptr && value[0] == '1';
+	// w243: on for a list of compute shaders that run every frame and gain by it (big fight: ~1.2 ms of
+	// GPU a frame; f08ec82a 0.77 -> 0.14 ms). The rest keep the run-time decode: a buffer format not
+	// seen before needs no new program there, and a program that is not ready yet skips its dispatch, which
+	// a shader that draws once (a note's text) does not get back.
+	// 0: none, 1: all compute shaders, rt: the list and the ray tracing shaders.
+	static const int compute_static_formats = [] {
+		const char* value = KYTY_ENV("KYTY_COMPUTE_STATIC_FORMATS");
+		return value == nullptr ? 2 : value[0] == '0' ? 0 : value[0] == '1' ? 1 : value[0] == 'r' ? 3 : 2;
 	}();
-	ir.info.static_buffer_formats = options.stage == ShaderType::Compute && compute_static_formats ? 1u : 0u;
+	static constexpr uint64_t static_list[] = {
+	    0xf08ec82a1472c93aull, 0xdec083415ec94cc6ull, 0xade1bef389644fa5ull, 0x6637473fe2240da5ull, 0x1bd19fe3e986f08eull,
+	    0x11d9a11b31d086f3ull, 0x27fd125e0a538edeull, 0x85112beaba6aee78ull, 0xc7c9148c7b0fa86cull, 0x032d821b46cd4f1aull,
+	    0xd70c17877ae52838ull, 0x565765dc1e0accd1ull, 0x99bb4dbf5a6a50d8ull, 0xb827d6d638b085dbull};
+	static constexpr uint64_t static_rt[] = {0xe6d76d24f59f8015ull, 0x384f47083f0d5e08ull, 0xfc0537b7278db60cull, 0x29be8047c4e86afeull};
+	const bool static_formats = compute_static_formats == 1 ||
+	                            (compute_static_formats >= 2 && std::ranges::find(static_list, options.shader_hash) != std::end(static_list)) ||
+	                            (compute_static_formats == 3 && std::ranges::find(static_rt, options.shader_hash) != std::end(static_rt));
+	ir.info.static_buffer_formats = options.stage == ShaderType::Compute && static_formats ? 1u : 0u;
 	if (options.non_fatal && Frontend::TranslationUnsupported()) {
 		DumpGaveUpCode(options, code);
 		ReportGaveUp(options, phases, "no IR translation for an instruction");
@@ -885,7 +905,7 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 	};
 	// KYTY_PASS_TIMES=1: per-pass milliseconds of the IR passes before resource tracking, printed
 	// with the phase line when they add up to a second or more (large programs).
-	static const bool pass_times_enabled = std::getenv("KYTY_PASS_TIMES") != nullptr;
+	static const bool pass_times_enabled = KYTY_ENV("KYTY_PASS_TIMES") != nullptr;
 	std::map<std::string, uint64_t> pass_times;
 #define KYTY_PASS_TIME(name, call)                                                                 \
 	([&]() -> decltype(auto) {                                                                     \
@@ -947,6 +967,18 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 		KYTY_PASS_TIME(EliminateDeadCode, IR::EliminateDeadCode(ir.blocks));
 	}
 	const auto read_lane_stats = KYTY_PASS_TIME(EliminateReadLane, IR::EliminateReadLane(ir, ir.wave_size));
+	if (ir.rt_role == IR::RtRole::Raygen) { // w132
+		uint32_t fixed = 0, dynamic = 0;
+		for (auto* block: ir.blocks) {
+			for (auto& inst: *block) {
+				if (inst.GetOpcode() == IR::ValueOpcode::ReadLane && inst.HasUses()) {
+					(inst.Arg(1).Resolve().IsImmediate() ? fixed : dynamic)++;
+				}
+			}
+		}
+		std::fprintf(stderr, "[rt-lanes] %016llx: %u lane reads became values, %u fixed and %u computed ones left\n",
+		             static_cast<unsigned long long>(ir.shader_hash), read_lane_stats.rewritten_reads, fixed, dynamic);
+	}
 	if (read_lane_stats.rewritten_reads != 0) {
 		LOGF("%s read-lane elimination: reads=%" PRIu32 "\n", GetDumpLabel(options),
 		     read_lane_stats.rewritten_reads);
@@ -959,6 +991,17 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 		LOGF("%s local-address proof: hash=0x%016" PRIx64 " removed_global_stores=%u\n",
 		     GetDumpLabel(options), options.shader_hash, removed);
 		KYTY_PASS_TIME(EliminateDeadCode, IR::EliminateDeadCode(ir.blocks));
+	}
+	static const bool lane_slots = [] { // w241
+		const char* value = KYTY_ENV("KYTY_LDS_LANE_SLOTS");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (uint32_t slots = 0; lane_slots) {
+		if (const auto changed = IR::PackLaneSlots(ir, slots); changed != 0) {
+			std::fprintf(stderr, "[lane-slots] %s %016" PRIx64 ": %u accesses, %u dwords per invocation\n", StageName(options.stage),
+			             options.shader_hash, changed, slots);
+			IR::EliminateDeadCode(ir.blocks);
+		}
 	}
 	if (!LowerTessellationMemory(ir, options)) {
 		if (!options.non_fatal) {
@@ -981,9 +1024,9 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 	ir.bindless_images        = options.bindless_images;
 	// KYTY_DUMP_IR_HASH=<hash>[,<hash>...] with KYTY_DUMP_GAVE_UP=<folder>: the IR before resource
 	// tracking of those shaders, to <folder>/<stage>_<hash>_ir.txt (also for shaders that give up).
-	if (const char* hashes = std::getenv("KYTY_DUMP_IR_HASH"); hashes != nullptr &&
+	if (const char* hashes = KYTY_ENV("KYTY_DUMP_IR_HASH"); hashes != nullptr &&
 	    std::string_view(hashes).find(fmt::format("{:016x}", options.shader_hash)) != std::string_view::npos) {
-		if (const char* folder = std::getenv("KYTY_DUMP_GAVE_UP"); folder != nullptr) {
+		if (const char* folder = KYTY_ENV("KYTY_DUMP_GAVE_UP"); folder != nullptr) {
 			const auto path = fmt::format("{}/{}_{:016x}_ir.txt", folder, StageName(options.stage),
 			                              options.shader_hash);
 			if (FILE* file = std::fopen(path.c_str(), "wb"); file != nullptr) {
@@ -1014,9 +1057,9 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 	const auto tracking_ms    = ms_since(tracking_begin);
 	// KYTY_DUMP_IR_HASH (with KYTY_DUMP_GAVE_UP): every scalar read after resource tracking, with
 	// its memory info, to <folder>/<stage>_<hash>_mem.txt.
-	if (const char* hashes = std::getenv("KYTY_DUMP_IR_HASH"); tracked && hashes != nullptr &&
+	if (const char* hashes = KYTY_ENV("KYTY_DUMP_IR_HASH"); tracked && hashes != nullptr &&
 	    std::string_view(hashes).find(fmt::format("{:016x}", options.shader_hash)) != std::string_view::npos) {
-		if (const char* folder = std::getenv("KYTY_DUMP_GAVE_UP"); folder != nullptr) {
+		if (const char* folder = KYTY_ENV("KYTY_DUMP_GAVE_UP"); folder != nullptr) {
 			const auto path = fmt::format("{}/{}_{:016x}_mem.txt", folder, StageName(options.stage),
 			                              options.shader_hash);
 			if (FILE* file = std::fopen(path.c_str(), "wb"); file != nullptr) {
@@ -1104,7 +1147,7 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 	// KYTY_MAX_IR_INSTRUCTIONS (default 200000, a few million SPIR-V words); 0: no bound.
 	if (options.non_fatal) {
 		static const uint64_t max_instructions = [] {
-			const char* value = std::getenv("KYTY_MAX_IR_INSTRUCTIONS");
+			const char* value = KYTY_ENV("KYTY_MAX_IR_INSTRUCTIONS");
 			return value != nullptr && value[0] != '\0' ? std::strtoull(value, nullptr, 10) : uint64_t {200000};
 		}();
 		if (max_instructions != 0) {
@@ -1124,6 +1167,22 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 				unsupported_result.input_dependent_refusal = true;
 				return unsupported_result;
 			}
+		}
+	}
+	// w188: a compute shader exports nothing. A call target read while the game was unloading it does (a title -> quit
+	// ended the session in CollectShaderInfo: "typed export metadata index is out of range").
+	if (options.stage == ShaderType::Compute && options.non_fatal) {
+		bool exports = false;
+		for (const auto* block: ir.blocks) {
+			for (const auto& inst: block->Instructions()) exports |= inst.GetOpcode() == IR::ValueOpcode::SetAttribute;
+		}
+		if (exports) {
+			std::fprintf(stderr, "[gave-up-reason] %016llx an export in a compute shader: not its code\n",
+			             static_cast<unsigned long long>(options.shader_hash));
+			TranslateResult unsupported_result;
+			unsupported_result.unsupported             = true;
+			unsupported_result.input_dependent_refusal = true;
+			return unsupported_result;
 		}
 	}
 	TranslateResult result;
@@ -1169,6 +1228,18 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 				const auto resource = inst.Flags<uint32_t>();
 				first = resource < ir.info.images.size() &&
 				                ir.info.images[resource].indirect_root == resource ? 1u : 0u;
+				// w112: an image looked up on the GPU by its T#'s eight words (v439b) or by the T#'s guest
+				// address (v439: address low and high, offset, table key, stride) reads all of them
+				// (BindlessSlot). With only the first one kept, the high half of the address and words 1-7
+				// were 0: every such lookup of the ray-tracing shaders found no texture (Mac, 12-20: black
+				// floor reflections; 48.7 M of 48.7 M lookups were the empty slot).
+				if (resource < ir.info.images.size()) {
+					if (ir.info.images[resource].bindless_value) {
+						first = 8u;
+					} else if (ir.info.images[resource].bindless_address) {
+						first = 5u;
+					}
+				}
 			} else if (op == IR::ValueOpcode::GetSamplerResource) {
 				// A bindless sampler handle carries its GPU-computed key in dword 0 (the shader
 				// indexes the mirrored sampler heap with it, BindlessSamplerSlot), as a bindless
@@ -1200,6 +1271,17 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	IR::CollectShaderInfo(ir, options.input_info);
 	ir.info.translation_variant   = translation_variant;
 	ir.info.static_buffer_formats = static_buffer_formats;
+	if (static_buffer_formats != 0u && ir.rt_role == IR::RtRole::None) {
+		std::string text;
+		for (size_t i = 0; i < ir.info.buffers.size(); i++) {
+			const auto& buffer = ir.info.buffers[i];
+			if (buffer.formatted) {
+				text += fmt::format(" {}:{}/{:03x}{}", i, static_cast<uint32_t>(buffer.descriptor_format), buffer.descriptor_swizzle,
+				                    buffer.written ? "w" : "");
+			}
+		}
+		std::fprintf(stderr, "[static-formats] %016" PRIx64 ": buffer:format/selects%s\n", options.shader_hash, text.c_str());
+	}
 	IR::AllocateBindings(ir, push_data_start_dword,
 	                     ir.stage == ShaderType::Compute && options.input_info.compute != nullptr &&
 	                         options.input_info.compute->lds_storage,
@@ -1225,9 +1307,14 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	} else {
 		// A merged callable split: each module from its range of the blocks, with the program's one
 		// set of resources and bindings.
+		const double before_ms =
+		    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - emit_begin).count();
+		double raygen_ms = 0, callables_ms = 0, callable_max_ms = 0;
 		auto all_blocks = std::move(ir.blocks);
 		auto all_info   = std::move(ir.block_info);
 		ir.layout_blocks = &all_blocks;
+		IR::Program::LayoutAnswers layout_answers; // w56
+		ir.layout_answers = &layout_answers;
 		const auto merged_scratch = ir.scratch_dwords;
 		for (const auto& module: ir.rt_modules) {
 			ir.blocks.assign(all_blocks.begin() + module.first_block,
@@ -1240,15 +1327,28 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 			ir.scratch_dwords = ir.bindings.rt_fixed ? module.scratch_dwords : merged_scratch;
 			// v443: a shared callable's shader record (IR/RtCallable.h) comes back with its module.
 			std::vector<uint32_t> record;
+			const auto module_begin = std::chrono::steady_clock::now();
 			auto module_spirv = Spirv::EmitProgram(ir, options.input_info, &record);
+			const double module_ms =
+			    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - module_begin).count();
 			if (module.role == IR::RtRole::Raygen) {
 				spirv = std::move(module_spirv);
+				raygen_ms = module_ms;
 			} else {
 				rt_callable_spirv.push_back(std::move(module_spirv));
 				rt_callable_records.push_back(std::move(record));
+				callables_ms += module_ms;
+				callable_max_ms = std::max(callable_max_ms, module_ms);
 			}
 		}
+		// w56: where a merged split's emission goes.
+		std::fprintf(stderr,
+		             "[rt-emit] %016llx: %zu modules: before emission %.0f ms, ray generation %.0f ms, callables %.0f ms "
+		             "(longest %.0f ms)\n",
+		             static_cast<unsigned long long>(options.shader_hash), ir.rt_modules.size(), before_ms, raygen_ms,
+		             callables_ms, callable_max_ms);
 		ir.layout_blocks  = nullptr;
+		ir.layout_answers = nullptr;
 		ir.scratch_dwords = merged_scratch;
 		ir.blocks  = std::move(all_blocks);
 		ir.block_info = std::move(all_info);

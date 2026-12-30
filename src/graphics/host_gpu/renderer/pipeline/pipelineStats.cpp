@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineStats.h"
+#include "common/cachedGetenv.h"
 
 #include <algorithm>
 #include <atomic>
@@ -25,7 +26,7 @@ struct Filter {
 const Filter& GetFilter() {
 	static const Filter filter = [] {
 		Filter      result;
-		const char* value = std::getenv("KYTY_PIPE_STATS");
+		const char* value = KYTY_ENV("KYTY_PIPE_STATS");
 		if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
 			return result;
 		}

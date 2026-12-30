@@ -451,7 +451,36 @@ void Translator::V_READFIRSTLANE_B32(const Decoder::Instruction& inst) {
 	WriteOperand(DestinationOperand(inst), result);
 }
 
+// w131: the guest's traversal stacks live in the lanes of a VGPR (v_writelane v22, s9, s34). That needs
+// every lane of the wave to be there; after a callable call the driver may run the wave with fewer lanes
+// or in another order, and the slots of the missing ones were lost for the whole wave (blocks of rays that
+// miss, or that get no shadow). Every lane writes and reads the same values, so each keeps the stack itself.
+static thread_local std::vector<std::pair<uint32_t, uint32_t>> g_rt_stack_pairs;
+
+void Translator::SetRtStackPairs(std::vector<std::pair<uint32_t, uint32_t>> pairs) {
+	g_rt_stack_pairs = std::move(pairs);
+}
+
+static bool IsRtStack(const Decoder::Operand& vgpr, const Decoder::Operand& lane) {
+	if (g_rt_stack_pairs.empty() || vgpr.kind != Decoder::OperandKind::Vgpr || lane.kind != Decoder::OperandKind::Sgpr) {
+		return false;
+	}
+	for (const auto& [reg, sgpr]: g_rt_stack_pairs) {
+		if (reg == vgpr.reg && sgpr == lane.reg) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void Translator::V_READLANE_B32(const Decoder::Instruction& inst) {
+	if (IsRtStack(inst.src0, inst.src1)) {
+		WriteOperand(DestinationOperand(inst),
+		             ir.Emit(IR::ValueOpcode::RtStackLoad,
+		                     {IR::Value(static_cast<uint32_t>(inst.src0.reg)),
+		                      ir.BitwiseAnd(ReadU32(inst.src1), IR::U32(IR::Value(31u)))}));
+		return;
+	}
 	const auto lane_mask = IR::U32(IR::Value(program.wave_size == 32u ? 31u : 63u));
 	const auto lane      = ir.BitwiseAnd(ReadU32(inst.src1), lane_mask);
 	WriteOperand(DestinationOperand(inst),
@@ -460,6 +489,12 @@ void Translator::V_READLANE_B32(const Decoder::Instruction& inst) {
 
 void Translator::V_WRITELANE_B32(const Decoder::Instruction& inst) {
 	EXIT_IF(inst.dst.kind != Decoder::OperandKind::Vgpr);
+	if (IsRtStack(inst.dst, inst.src1)) { // w131
+		ir.Emit(IR::ValueOpcode::RtStackStore,
+		        {IR::Value(static_cast<uint32_t>(inst.dst.reg)),
+		         ir.BitwiseAnd(ReadU32(inst.src1), IR::U32(IR::Value(31u))), ReadU32(inst.src0)});
+		return;
+	}
 	const auto lane_mask = IR::U32(IR::Value(program.wave_size == 32u ? 31u : 63u));
 	const auto reg       = static_cast<IR::VectorReg>(inst.dst.reg);
 	const auto lane      = ir.BitwiseAnd(ReadU32(inst.src1), lane_mask);

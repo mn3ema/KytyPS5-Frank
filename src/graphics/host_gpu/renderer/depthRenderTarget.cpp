@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "common/cachedGetenv.h"
 #include "graphics/host_gpu/renderer/htileWatch.h"
 
 #include <cstdlib>
@@ -361,7 +362,7 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 	// pass that draws geometry again over its own depth, such as mesh decals) uses that op.
 	// Shows whether such passes lose pixels to depth values that differ in the last bits.
 	static const int equal_as = [] {
-		const char* value = std::getenv("KYTY_DEPTH_EQUAL_AS");
+		const char* value = KYTY_ENV("KYTY_DEPTH_EQUAL_AS");
 		return value != nullptr ? std::atoi(value) : -1;
 	}();
 	if (equal_as >= 0 && equal_as <= 7 && r.depth_test_enable && !r.depth_write_enable &&

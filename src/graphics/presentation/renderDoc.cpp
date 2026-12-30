@@ -1,4 +1,5 @@
 #include "graphics/presentation/renderDoc.h"
+#include "common/cachedGetenv.h"
 #include "common/floorStats.h"
 
 #include "common/sampler.h"
@@ -195,11 +196,11 @@ static void ReportFloor() {
 	// (KYTY_FRAME_TIMES=0: off). [long-frame]: what a frame of KYTY_LONG_FRAME_MS (default 100; 0: off)
 	// or more held, from counters every run keeps (no KYTY_CPU_COST needed).
 	static const bool frame_times_on = [] {
-		const char* value = std::getenv("KYTY_FRAME_TIMES");
+		const char* value = KYTY_ENV("KYTY_FRAME_TIMES");
 		return value == nullptr || value[0] != '0';
 	}();
 	static const double long_frame_ms = [] {
-		const char* value = std::getenv("KYTY_LONG_FRAME_MS");
+		const char* value = KYTY_ENV("KYTY_LONG_FRAME_MS");
 		return value != nullptr ? std::strtod(value, nullptr) : 100.0;
 	}();
 	static std::vector<float> frame_times;
@@ -207,7 +208,7 @@ static void ReportFloor() {
 		frame_times.push_back(static_cast<float>(frame_ms));
 	}
 	{
-		constexpr int                N = 40;
+		constexpr int                N = 42;
 		const std::atomic<uint64_t>* f[N] = {
 		    &c.thread_process_ns, &c.thread_empty_ns, &c.thread_blocked_ns, &c.gpu_wait_ns, &c.gpu_waits,
 		    &c.ring_wait_ns, &c.pipe_wait_ns, &c.pipe_waits, &c.pipe_built, &c.compiles, &c.compile_ns,
@@ -219,7 +220,9 @@ static void ReportFloor() {
 		    &c.flip_requests, &c.flip_replaced, &c.flip_refused, &c.flip_cancelled, &c.flip_held,
 		    &c.tex_again, &c.tex_same_bytes,
 		    // v438zl: 38-39 compute lookups that expanded their functions.
-		    &c.expand_ns, &c.expand_slow};
+		    &c.expand_ns, &c.expand_slow,
+		    // w247
+		    &c.aspace_wait_ns, &c.aspace_wait_gpu_ns};
 		static uint64_t frame_before[N] {};
 		static bool     have_before = false;
 		uint64_t        v[N];
@@ -241,12 +244,12 @@ static void ReportFloor() {
 			             "unmaps %llu, amm %llu batches %.0f ms (waits %.0f ms) | readback %.0f/%.0f ms | "
 			             "draws %llu dispatches %llu cb %llu | flips asked %llu replaced %llu refused %llu "
 			             "cancelled %llu held %llu | textures again %llu (%.0f MB unchanged) | function "
-			             "expansions %.0f ms (%llu slow)\n",
+			             "expansions %.0f ms (%llu slow) | address-space lock waits %.0f ms (GPU thread %.0f)\n",
 			             std::chrono::duration<double>(now - run_start).count(), frame_ms, ms(0), ms(1), ms(2),
 			             ms(3), n(4), ms(5), ms(6), n(7), ms(29), n(8), n(9), ms(10), n(11), mb(12), n(13),
 			             mb(14), n(15), n(16), n(17), mb(18), n(19), ms(30), n(20), n(21), ms(22), ms(23),
 			             ms(24), ms(25), n(26), n(27), n(28), n(31), n(32), n(33), n(34), n(35), n(36), mb(37),
-			             ms(38), n(39));
+			             ms(38), n(39), ms(40), ms(41));
 		}
 		have_before = true;
 	}
@@ -333,7 +336,7 @@ void RenderDocOnGuestFlip(RenderContext& renderer) {
 	Libs::LibKernel::GuestWait::OnGuestFlip(); // KYTY_GUEST_WAIT_STATS: [guest-wait], [guest-submit]
 	FaultBench::OnGuestFlip(renderer);         // KYTY_FAULT_BENCH: [fault-bench]
 	// KYTY_FPS_LOG=1: guest flips per second, every 5 s, to stderr (for scripted runs).
-	if (static const bool fps_log = std::getenv("KYTY_FPS_LOG") != nullptr; fps_log) {
+	if (static const bool fps_log = KYTY_ENV("KYTY_FPS_LOG") != nullptr; fps_log) {
 		static auto     window_start = std::chrono::steady_clock::now();
 		static uint32_t flips        = 0;
 		flips++;
@@ -354,7 +357,7 @@ void RenderDocOnGuestFlip(RenderContext& renderer) {
 	}
 	// KYTY_RENDERDOC_TRIGGER=<file>: the file's appearance requests a capture (it is deleted),
 	// for captures timed by a script instead of the F1 key.
-	if (static const char* trigger = std::getenv("KYTY_RENDERDOC_TRIGGER");
+	if (static const char* trigger = KYTY_ENV("KYTY_RENDERDOC_TRIGGER");
 	    trigger != nullptr && g_api != nullptr &&
 	    g_state.load(std::memory_order_acquire) == RenderDocState::Idle) {
 		std::error_code error;

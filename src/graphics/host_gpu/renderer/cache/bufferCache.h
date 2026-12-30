@@ -5,6 +5,7 @@
 #include "common/common.h"
 #include "common/lruCache.h"
 #include "common/slotVector.h"
+#include "graphics/host_gpu/renderer/cache/writeBitmapWalk.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cache/bufferCachePages.h"
@@ -97,9 +98,13 @@ public:
 	// v386 [mem-census]: what the cache holds.
 	[[nodiscard]] uint64_t TotalUsedMemory() const noexcept { return m_total_used_memory; }
 	[[nodiscard]] size_t   BufferCount() const noexcept { return m_slot_buffers.size(); }
+	// v471 (KYTY_MEM_DETAIL=1, [mem-buffers]): size histogram and the largest buffers. `idle_tick`:
+	// buffers last bound before it count as idle.
+	[[nodiscard]] std::string DescribeBuffers(uint64_t idle_tick) const;
 	// v0.5b: true when [vaddr, vaddr+size) overlaps a live host zone without fitting inside it
 	// (KYTY_ZONE_CROSS_SNAPSHOT=0: always false).
 	[[nodiscard]] bool CrossesHostZone(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] static bool ZoneSnapshotFormatted(); // w22
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
 	// The existing buffer holding [vaddr, vaddr + size), or NULL_BUFFER_ID; never creates one
 	// (diagnostics: KYTY_BUFFER_PROBE).
@@ -113,6 +118,11 @@ public:
 	                                                        bool     needs_device_address = false);
 	// A written binding of which the shader's stores reach only [written_vaddr, written_vaddr +
 	// written_size): the whole range is synchronized, only that part becomes GPU-written.
+	// w236: ObtainBufferWritten for many ranges at once, marked together. `device` is the binding's device address (0: the buffer has none).
+	struct WrittenRequest {
+		uint64_t vaddr = 0, size = 0, written_vaddr = 0, written_size = 0, device = 0;
+	};
+	void ObtainBuffersWritten(std::span<WrittenRequest> requests);
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferWritten(uint64_t vaddr, uint64_t size,
 	                                                               uint64_t written_vaddr,
 	                                                               uint64_t written_size,
@@ -189,6 +199,7 @@ public:
 	// Any thread: none of the bytes is GPU-written, or on its way back from the GPU, so guest
 	// memory holds their current value even when their page is protected.
 	[[nodiscard]] bool              IsCleanForConcurrentRead(uint64_t vaddr, uint64_t size) const;
+	void                            HandleWriteTrap(uint64_t vaddr); // w240, KYTY_FAULT_AHEAD
 	[[nodiscard]] bool              IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool              IsRegionGpuModified(uint64_t vaddr, uint64_t size);
 	// KYTY_VERTEX_VERIFY=<n> (GPU thread, off unless set): every n-th draw, the bytes the draw
@@ -261,6 +272,9 @@ public:
 
 	// Diagnostics: the guest shader whose bindings are being prepared on this thread, if any.
 	inline static thread_local uint64_t s_diag_shader_hash = 0;
+	// w154 (KYTY_FILL_SKIP): the guest range the dispatch being recorded overwrites completely (FillScope).
+	inline static thread_local uint64_t s_full_write_begin = 0;
+	inline static thread_local uint64_t s_full_write_end   = 0;
 	// v445s ([readback-cause]): its stage, a ShaderType as a number (0: none or unknown).
 	inline static thread_local uint8_t s_diag_shader_stage = 0;
 	// v445s, KYTY_FAST_FINISH_CLEANREAD / toggle mode "ffclean" (only with fastfinish on). Fault
@@ -302,6 +316,10 @@ private:
 	// True when the buffer is shared now and the read may proceed.
 	bool VoteShared(BufferId id);
 	uint64_t m_unregister_epoch = 0; // UnregisterEpoch()
+	// v486 (markmemo): moved BEFORE every change that could make a repeated untracked MarkGpuWritten
+	// of the same range at the same tick do something (GPU-written ranges removed, tracked pages
+	// added, a tracked mark, a bitmap era change).
+	std::atomic<uint64_t> m_mark_epoch {0};
 	// Replaces the buffer with one over guest memory (the core of VoteShared).
 	bool ShareBuffer(BufferId id, const char* reason);
 	// KYTY_SHARE_WRITTEN=1: buffers uploaded from CPU-dirty pages in consecutive frames.
@@ -423,7 +441,8 @@ private:
 	// Every change of m_predicted goes through here, right after it (it moves the generation).
 	void               NotePredictedChange(uint64_t begin, uint64_t bytes);
 	[[nodiscard]] bool PredictedChangedIn(uint64_t since_generation, uint64_t vaddr, uint64_t size) const;
-	std::unordered_map<uint64_t, uint64_t> m_predict_seen; // page -> last era written
+	WriteBitmapWalk::PageEras              m_predict_seen; // page -> last era written (w228: per 32-page block)
+	WriteBitmapWalk::ReleaseLists          m_release_lists;
 	std::unordered_map<uint64_t, uint64_t> m_predict_seen_blocks; // 32-page block -> last era
 	struct BindingPrediction {
 		uint64_t era        = 0; // era + 1 it was last marked in
@@ -450,10 +469,18 @@ private:
 	[[nodiscard]] bool       SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size,
 	                                           bool is_written, bool is_texel_buffer);
 	void SynchronizeAndMarkWritten(Buffer& buffer,
-	                               std::span<const std::pair<uint64_t, uint64_t>> ranges);
+	                               std::span<const std::pair<uint64_t, uint64_t>> ranges, bool tracked = true);
+	void CheckWritten(std::span<const std::pair<uint64_t, uint64_t>> ranges); // w236
+	std::vector<uint32_t>                      m_written_order; // w236, ObtainBuffersWritten's
+	std::vector<Buffer*>                       m_written_buffers;
+	std::vector<std::pair<uint64_t, uint64_t>> m_written_ranges, m_written_pages;
 	[[nodiscard]] vk::Buffer UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> copies,
 	                                      uint64_t total_size);
 	[[nodiscard]] bool SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool SynchronizeBufferFromImageSlot(Buffer& buffer, Common::SlotId selected);
+	// w92: before a shader writes guest memory as a buffer, the GPU-written images that start there
+	// are copied into the buffer, oldest first (textureCache.cpp).
+	void WriteBackGpuImagesBeforeWrite(Buffer& buffer, uint64_t vaddr);
 	// One readback attempt on the GPU thread: 0 when done, else the tick to wait for.
 	[[nodiscard]] uint64_t ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_write,
 	                                      bool from_gpu_thread, bool async);
@@ -491,7 +518,10 @@ private:
 	void                   WaitCopyReadbacks();
 	// GPU thread: the tick the bytes MarkGpuWritten records are written in, by 1 MiB block.
 	void                   NoteGpuWriteTick(uint64_t vaddr, uint64_t size);
+public: // w248 (emptyDraws.h)
 	[[nodiscard]] uint64_t LatestGpuWriteTick(uint64_t begin, uint64_t end) const;
+
+private:
 	// v445t (KYTY_EXACT_WRITE_RANGES / toggle mode "exactrange"; GPU thread). The writes
 	// NoteGpuWriteTick is told of, each with its own range and tick, while their ticks may still
 	// run (tick order). The block ticks above say "a writer still runs" for a whole 1 MiB block

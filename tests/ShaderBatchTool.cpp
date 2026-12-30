@@ -14,7 +14,8 @@
 // Prints "START <row> <hash>" before and one tab-separated RESULT line after each shader. A
 // fatal error exits with code 321 after START, so a driver can resume at the next row. The
 // RESULT line lists every instruction the decoder does not support, not only the first one the
-// CFG stops at. KYTY_BATCH_DUMP_DIR makes rejected shaders dump their IR (see main).
+// CFG stops at; its last column is the XXH3 of the emitted SPIR-V (0 when none), so two builds'
+// runs can be compared shader by shader. KYTY_BATCH_DUMP_DIR makes rejected shaders dump their IR (see main).
 
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
@@ -787,6 +788,7 @@ void RunShader(const std::filesystem::path& folder, const ManifestRow& row) {
 	double       emit_ms    = 0;
 	std::string  spirv      = "-";
 	size_t       spirv_words = 0;
+	uint64_t     spirv_hash  = 0;
 	if (ok) {
 		// The rest of the in-game path, with every descriptor unbound: materialize the resource
 		// plan, emit SPIR-V and validate it.
@@ -862,6 +864,7 @@ void RunShader(const std::filesystem::path& folder, const ManifestRow& row) {
 			Phase("validate");
 			spirv       = ValidateSpirv(compiled.spirv);
 			spirv_words = compiled.spirv.size();
+			spirv_hash  = XXH3_64bits(compiled.spirv.data(), compiled.spirv.size() * sizeof(uint32_t));
 			emit_ms     = MillisecondsSince(emit_begin);
 			if (spirv != "valid") {
 				DumpSpirv("invalid", name, compiled.spirv, compiled.ir_dump);
@@ -871,10 +874,10 @@ void RunShader(const std::filesystem::path& folder, const ManifestRow& row) {
 			}
 		}
 	}
-	std::printf("RESULT\t%s\t%s\t%s\t%s\t%.2f\t%.2f\t%d\t%zu\t%s\t%s\t%s\t%zu\t%.2f\n",
+	std::printf("RESULT\t%s\t%s\t%s\t%s\t%.2f\t%.2f\t%d\t%zu\t%s\t%s\t%s\t%zu\t%.2f\t%016" PRIx64 "\n",
 	            name.c_str(), row.type.c_str(), stage_name, outcome, prepare_ms,
 	            translate_ms + plan_ms, dispatcher ? 1 : 0, blocks, note.c_str(),
-	            unsupported.c_str(), spirv.c_str(), spirv_words, emit_ms);
+	            unsupported.c_str(), spirv.c_str(), spirv_words, emit_ms, spirv_hash);
 }
 
 } // namespace

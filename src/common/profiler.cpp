@@ -1,4 +1,5 @@
 #include "common/profiler.h"
+#include "common/cachedGetenv.h"
 
 #include "common/emulatorConfig.h"
 
@@ -180,7 +181,7 @@ void CommandZone::Annotate(const char* format, ...) {
 }
 
 void Initialize() {
-	if (const char* zones = std::getenv("KYTY_PROFILE_ZONES"); zones != nullptr && zones[0] == '0') {
+	if (const char* zones = KYTY_ENV("KYTY_PROFILE_ZONES"); zones != nullptr && zones[0] == '0') {
 		g_zones = false;
 	}
 	if (Config::ProfilerEnabled() && !tracy::ProfilerAvailable()) {

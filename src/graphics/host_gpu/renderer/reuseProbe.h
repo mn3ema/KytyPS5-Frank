@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_REUSEPROBE_H_
 
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "common/cachedGetenv.h"
 
 #include <array>
 #include <atomic>
@@ -21,7 +22,7 @@ namespace Libs::Graphics::ReuseProbe {
 
 inline bool Enabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_REUSE_PROBE");
+		const char* value = KYTY_ENV("KYTY_REUSE_PROBE");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;

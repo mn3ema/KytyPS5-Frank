@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderDiskCache.h"
+#include "common/cachedGetenv.h"
 
 #include "common/logging/log.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
@@ -705,7 +706,7 @@ uint64_t SourceVersion() {
 
 bool VerifyEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_SHADER_DISK_CACHE_VERIFY");
+		const char* value = KYTY_ENV("KYTY_SHADER_DISK_CACHE_VERIFY");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -734,7 +735,7 @@ std::vector<uint8_t> SessionKey(const SessionInfo& session) {
 			continue;
 		}
 		const std::string name_text(name);
-		const char*       value = std::getenv(name_text.c_str());
+		const char*       value = Common::CachedGetenv(name_text.c_str());
 		key.Put<uint64_t>(name.size());
 		key.PutBytes({reinterpret_cast<const uint8_t*>(name.data()), name.size()});
 		key.Put(value != nullptr);
@@ -923,7 +924,7 @@ bool PermutationRecordRoundTrips(std::span<const uint8_t> bytes) {
 }
 
 std::unique_ptr<Store> Store::Open(std::filesystem::path directory) {
-	if (const char* value = std::getenv("KYTY_SHADER_DISK_CACHE");
+	if (const char* value = KYTY_ENV("KYTY_SHADER_DISK_CACHE");
 	    value != nullptr && value[0] == '0') {
 		CacheLog("Shader disk cache: off (KYTY_SHADER_DISK_CACHE=0)");
 		return nullptr;

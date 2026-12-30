@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
+#include "common/cachedGetenv.h"
 
 #include "common/logging/log.h"
 
@@ -16,7 +17,7 @@ enum class MeshCull { Off, Zero, Full };
 
 MeshCull MeshCullMode() {
 	static const MeshCull mode = [] {
-		const char* value = std::getenv("KYTY_MESH_CULL");
+		const char* value = KYTY_ENV("KYTY_MESH_CULL");
 		if (value != nullptr && std::strcmp(value, "off") == 0) {
 			return MeshCull::Off;
 		}

@@ -1,4 +1,5 @@
 #include "common/cpuAffinity.h"
+#include "common/cachedGetenv.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
@@ -24,10 +25,12 @@
 #include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
+#include "graphics/shader/recompiler/frontend/decode/ShaderFunctions.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <condition_variable>
 #include <deque>
 #include <cinttypes>
@@ -37,6 +40,41 @@
 #include <cstdio>
 #include <thread>
 #include <mutex>
+#include <shared_mutex>
+
+namespace {
+// w28 KYTY_RT_EXCLUSIVE_COMPILE: ray-tracing compiles exclusive, other pipeline creation shared.
+std::shared_mutex          g_drv_compile;
+thread_local int           t_drv_depth = 0;
+bool DrvLockOn() {
+	static const bool on = [] {
+		const char* rt    = std::getenv("KYTY_RT_CALLABLES");
+		const char* value = std::getenv("KYTY_RT_EXCLUSIVE_COMPILE");
+		return rt != nullptr && rt[0] != '\0' && (value == nullptr || value[0] != '0');
+	}();
+	return on;
+}
+struct DrvLock {
+	bool held = false, exclusive = false, counted = false;
+	explicit DrvLock(bool ex) {
+		if (!DrvLockOn()) return;
+		counted = true;
+		if (t_drv_depth++ > 0) return;
+		held = true;
+		exclusive = ex;
+		if (ex) g_drv_compile.lock(); else g_drv_compile.lock_shared();
+	}
+	~DrvLock() {
+		if (held) { if (exclusive) g_drv_compile.unlock(); else g_drv_compile.unlock_shared(); }
+		if (counted) --t_drv_depth;
+	}
+	DrvLock(const DrvLock&)            = delete;
+	DrvLock& operator=(const DrvLock&) = delete;
+};
+} // namespace
+#include <set>
+#include <map>
+#include <ranges>
 #include <memory>
 #include <span>
 #include <string>
@@ -63,7 +101,7 @@ namespace Libs::Graphics {
 namespace {
 bool SlowPipelinesEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_SLOW_PIPELINES");
+		const char* value = KYTY_ENV("KYTY_SLOW_PIPELINES");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -190,7 +228,7 @@ private:
 static bool DisableOptimizationFor(uint64_t shader_hash) {
 	static const std::vector<uint64_t> hashes = [] {
 		std::vector<uint64_t> result;
-		if (const char* value = std::getenv("KYTY_DISABLE_OPTIMIZATION_HASHES"); value != nullptr) {
+		if (const char* value = KYTY_ENV("KYTY_DISABLE_OPTIMIZATION_HASHES"); value != nullptr) {
 			std::string list(value);
 			size_t      start = 0;
 			while (start < list.size()) {
@@ -274,7 +312,7 @@ static bool NarrowInputFormat(vk::Format& format, uint32_t& size, uint32_t used_
 bool VertexAttributeFetched(const ShaderVertexInputInfo& info, int attribute) {
 	// KYTY_VERTEX_CONST_ATTRIB_OMIT=0 binds every attribute as before.
 	static const bool omit = [] {
-		const char* value = std::getenv("KYTY_VERTEX_CONST_ATTRIB_OMIT");
+		const char* value = KYTY_ENV("KYTY_VERTEX_CONST_ATTRIB_OMIT");
 		return value == nullptr || value[0] != '0';
 	}();
 	if (!omit || !info.fetch_embedded || info.stage.program == nullptr || attribute < 0 ||
@@ -333,7 +371,7 @@ static std::vector<vk::DynamicState> GraphicsDynamicStates(const GraphicContext&
 }
 
 static uint32_t GplKnob(const char* name) {
-	const char* value = std::getenv(name);
+	const char* value = Common::CachedGetenv(name);
 	return value == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(value, nullptr, 0));
 }
 
@@ -342,7 +380,7 @@ static uint32_t GplKnob(const char* name) {
 // disk cache.
 static std::chrono::steady_clock::duration GplRealMissTime() {
 	static const auto t = [] {
-		const char* value = std::getenv("KYTY_GPL_MISS_MS");
+		const char* value = KYTY_ENV("KYTY_GPL_MISS_MS");
 		return std::chrono::duration_cast<std::chrono::steady_clock::duration>(
 		    std::chrono::duration<double, std::milli>(value != nullptr ? std::strtod(value, nullptr) : 20.0));
 	}();
@@ -477,6 +515,10 @@ static void FillSetLayouts(GraphicContext& graphics, const PipelineCache::Pipeli
 	layouts[0] = pipeline.descriptor_set_layout;
 	count      = 1;
 	if (pipeline.uses_bindless) {
+		// Startup: pipelines warmed from earlier sessions can be built before the bindless table exists.
+		for (int i = 0; i < 20000 && *reinterpret_cast<volatile VkDescriptorSetLayout*>(&graphics.bindless_layout) == VK_NULL_HANDLE; i++) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
 		EXIT_IF(graphics.bindless_layout == nullptr);
 		layouts[1] = graphics.bindless_layout;
 		count      = 2;
@@ -656,6 +698,8 @@ PopsSpirvScan ScanPopsSpirv(std::span<const uint32_t> spirv) {
 	std::unordered_set<uint32_t>                                arrays;
 	std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> pointers; // id -> class, pointee
 	std::unordered_set<uint32_t>                                into_buffers; // pointers into a buffer array
+	std::unordered_map<uint32_t, uint32_t>                      constants;    // w205: 32-bit constants
+	constexpr uint32_t                                          OpConstant = 43u;
 	for (size_t i = 5; i < spirv.size();) {
 		const uint32_t count  = spirv[i] >> 16u;
 		const uint32_t opcode = spirv[i] & 0xffffu;
@@ -715,7 +759,23 @@ PopsSpirvScan ScanPopsSpirv(std::span<const uint32_t> spirv) {
 					scan.buffer_stores |= into_buffers.contains(word[argument]);
 				}
 				break;
-			case OpMemoryBarrier: scan.polls = true; break;
+			case OpMemoryBarrier: {
+				// w205 (Mac, 12-25: 3-6 fps in a fight; one draw of a378c4d5ec19d9e9 took 252 ms of the frame): a
+				// barrier whose semantics name no buffer memory (0x808: AcquireRelease | ImageMemory, after its
+				// atomic minimum on an image) says nothing about the buffers, which the twin alone changes.
+				// Semantics that are not a known constant count as before. KYTY_POPS_IMAGE_BARRIER_POLLS=1: as before.
+				static const bool any_barrier = [] {
+					const char* value = KYTY_ENV("KYTY_POPS_IMAGE_BARRIER_POLLS");
+					return value != nullptr && value[0] == '1';
+				}();
+				constexpr uint32_t UniformMemory = 0x40u;
+				const auto semantics = count >= 3 ? constants.find(word[2]) : constants.end();
+				if (any_barrier || semantics == constants.end() || (semantics->second & UniformMemory) != 0) scan.polls = true;
+				break;
+			}
+			case OpConstant:
+				if (count == 4) constants[word[2]] = word[3];
+				break;
 			case OpAtomicStore:
 			case OpAtomicFlagClear:
 				// Pointer first.
@@ -740,7 +800,7 @@ PopsSpirvScan ScanPopsSpirv(std::span<const uint32_t> spirv) {
 
 bool PopsNoInterlockEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_POPS_NOINTERLOCK");
+		const char* value = KYTY_ENV("KYTY_POPS_NOINTERLOCK");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -773,7 +833,7 @@ bool StripPixelInterlock(std::span<const uint32_t> spirv, std::vector<uint32_t>&
 	// 0 takes every Coherent decoration whatever it is on (v438zh's measurement, m16; not exact
 	// for a module that polls or has shared memory).
 	static const uint32_t coherent_mode = [] {
-		const char* value = std::getenv("KYTY_POPS_NOINTERLOCK_COHERENT");
+		const char* value = KYTY_ENV("KYTY_POPS_NOINTERLOCK_COHERENT");
 		return value == nullptr ? 2u : static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
 	}();
 	flags   = 0;
@@ -885,7 +945,7 @@ bool PopsPlainBuffersEnabled() {
 	// v438zj: on by default (m18: PS 2209aa94 724-800 -> 178 us a draw with the interlock kept;
 	// exact, the buffers are never written). KYTY_POPS_BUFFER_COHERENT=1 keeps the original module.
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_POPS_BUFFER_COHERENT");
+		const char* value = KYTY_ENV("KYTY_POPS_BUFFER_COHERENT");
 		return value == nullptr || value[0] != '1';
 	}();
 	return enabled;
@@ -897,14 +957,263 @@ bool PopsPlainBuffersProgram(const ShaderRecompiler::IR::CompiledShaderInfo& pro
 	                            [](const auto& buffer) { return buffer.written || buffer.atomic; });
 }
 
+bool PopsForceListed(const char* variable, uint64_t shader_hash) {
+	const char* value = Common::CachedGetenv(variable);
+	if (value == nullptr || value[0] == '\0') {
+		return false;
+	}
+	char name[17];
+	std::snprintf(name, sizeof(name), "%016" PRIx64, shader_hash);
+	return std::strstr(value, name) != nullptr;
+}
+
+bool PopsSinkListed(uint64_t shader_hash) {
+	const char* value = Common::CachedGetenv("KYTY_POPS_SINK");
+	if (value == nullptr) return shader_hash == 0xa378c4d5ec19d9e9ull;
+	return PopsForceListed("KYTY_POPS_SINK", shader_hash);
+}
+
+// w223, KYTY_POPS_SINK: the begin of the pixel interlock moves from the shader's first instruction to where the guest waits for the
+// pixels before it (POPS_EXITING_WAVE_ID): the guest shades, and reads its textures and targets, outside the ordered section, so
+// overlapping pixels ran the whole shader one after another here. Only for shaders whose guest code was read (PopsSinkListed): between
+// the guest's wait and its ORDERED_PS_DONE message they only store to (or have atomics on) storage images. The begin goes to the end of
+// the nearest block outside loops that dominates every block with such an access; every way around that block gets a begin of its own
+// where it joins the ways through it, so each invocation still executes begin and end once, in that order (SPV_EXT_fragment_shader_interlock).
+bool SinkPixelInterlock(std::span<const uint32_t> spirv, std::vector<uint32_t>& out, std::string& why) {
+	constexpr uint32_t OpImageTexelPointer = 60u, OpImageRead = 98u, OpImageWrite = 99u, OpFunction = 54u, OpFunctionEnd = 56u, OpFunctionCall = 57u,
+	                   OpPhi = 245u, OpLoopMerge = 246u, OpSelectionMerge = 247u, OpLabel = 248u, OpBranch = 249u, OpBranchConditional = 250u, OpSwitch = 251u,
+	                   OpKill = 252u, OpReturn = 253u, OpReturnValue = 254u, OpUnreachable = 255u, OpTerminateInvocation = 4416u,
+	                   OpBegin = 5364u, OpEnd = 5365u, OpEntryPoint = 15u, OpTypeImage = 25u;
+	out.clear();
+	why.clear();
+	struct Block {
+		uint32_t              label = 0;
+		size_t                first = 0, terminator = 0, merge = 0; // word offsets; merge: 0 = none, else the merge instruction
+		std::vector<uint32_t> next, before; // block indices
+		bool                  access = false, end = false;
+	};
+	if (spirv.size() < 5 || spirv[0] != 0x07230203u) { why = "not SPIR-V"; return false; }
+	std::vector<Block>                     blocks;
+	std::unordered_map<uint32_t, uint32_t> index;
+	uint32_t                               entry = 0, function = 0;
+	size_t                                 begin_at = 0, functions_with_interlock = 0;
+	uint32_t                               begins = 0, ends = 0;
+	bool                                   in_main = false;
+	for (size_t i = 5; i < spirv.size();) {
+		const uint32_t count = spirv[i] >> 16u, op = spirv[i] & 0xffffu;
+		if (count == 0 || i + count > spirv.size()) { why = "bad words"; return false; }
+		if (op == OpEntryPoint) entry = entry == 0 ? spirv[i + 2] : ~0u;
+		if (op == OpFunction) { function = spirv[i + 2]; in_main = function == entry; }
+		if (op == OpBegin) { begins++; begin_at = i; functions_with_interlock += in_main ? 0u : 1u; }
+		if (op == OpEnd) { ends++; functions_with_interlock += in_main ? 0u : 1u; }
+		if (!in_main && (op == OpImageWrite || op == OpImageRead || op == OpImageTexelPointer)) { why = "a storage image is used outside main"; return false; }
+		if (in_main) {
+			if (op == OpLabel) { index[spirv[i + 1]] = static_cast<uint32_t>(blocks.size()); blocks.push_back({.label = spirv[i + 1], .first = i}); }
+			if (!blocks.empty()) {
+				auto& b = blocks.back();
+				if (op == OpImageWrite || op == OpImageRead || op == OpImageTexelPointer) b.access = true;
+				if (op == OpEnd) b.end = true;
+				if (op == OpLoopMerge || op == OpSelectionMerge) b.merge = i;
+				if (op == OpBranch || op == OpBranchConditional || op == OpSwitch || op == OpReturn) b.terminator = i;
+				if (op == OpKill || op == OpTerminateInvocation || op == OpReturnValue || op == OpUnreachable) {
+					b.terminator = i;
+				}
+			}
+			if (op == OpFunctionEnd) in_main = false;
+		}
+		i += count;
+	}
+	if (entry == 0 || entry == ~0u || begins != 1 || ends != 1 || functions_with_interlock != 0 || blocks.empty()) { why = "not one begin and one end in main"; return false; }
+	const uint32_t n = static_cast<uint32_t>(blocks.size());
+	for (uint32_t b = 0; b < n; b++) {
+		const size_t   t  = blocks[b].terminator;
+		const uint32_t op = t != 0 ? spirv[t] & 0xffffu : 0u;
+		const auto     to = [&](uint32_t label) {
+            const auto found = index.find(label);
+            if (found == index.end()) return false;
+            if (std::ranges::find(blocks[b].next, found->second) == blocks[b].next.end()) {
+                blocks[b].next.push_back(found->second);
+                blocks[found->second].before.push_back(b);
+            }
+            return true;
+		};
+		bool ok = t != 0;
+		if (op == OpBranch) ok = ok && to(spirv[t + 1]);
+		if (op == OpBranchConditional) ok = ok && to(spirv[t + 2]) && to(spirv[t + 3]);
+		if (op == OpSwitch) {
+			ok = ok && to(spirv[t + 2]);
+			for (uint32_t k = 4; ok && k < (spirv[t] >> 16u); k += 2) ok = to(spirv[t + k]); // 32-bit selectors
+		}
+		if (!ok) { why = "a block without a known end"; return false; }
+	}
+	// Order: SPIR-V blocks come after their dominators, so a few passes settle the dominators.
+	std::vector<int32_t> dom(n, -1);
+	std::vector<uint32_t> order(n, ~0u); // reverse post order
+	{
+		std::vector<uint32_t> post;
+		std::vector<uint8_t>  seen(n, 0);
+		std::vector<std::pair<uint32_t, size_t>> stack {{0u, 0u}};
+		seen[0] = 1;
+		while (!stack.empty()) {
+			auto& [b, k] = stack.back();
+			if (k < blocks[b].next.size()) {
+				const uint32_t to = blocks[b].next[k++];
+				if (!seen[to]) { seen[to] = 1; stack.emplace_back(to, 0u); }
+			} else {
+				post.push_back(b);
+				stack.pop_back();
+			}
+		}
+		for (size_t k = 0; k < post.size(); k++) order[post[k]] = static_cast<uint32_t>(post.size() - 1u - k);
+		std::ranges::reverse(post);
+		dom[0] = 0;
+		for (bool changed = true; changed;) {
+			changed = false;
+			for (const uint32_t b: post) {
+				if (b == 0) continue;
+				int32_t now = -1;
+				for (const uint32_t p: blocks[b].before) {
+					if (order[p] == ~0u || dom[p] < 0) continue;
+					if (now < 0) { now = static_cast<int32_t>(p); continue; }
+					uint32_t x = static_cast<uint32_t>(now), y = p;
+					while (x != y) {
+						while (order[x] > order[y]) x = static_cast<uint32_t>(dom[x]);
+						while (order[y] > order[x]) y = static_cast<uint32_t>(dom[y]);
+					}
+					now = static_cast<int32_t>(x);
+				}
+				if (now != dom[b]) { dom[b] = now; changed = true; }
+			}
+		}
+	}
+	const auto dominates = [&](uint32_t a, uint32_t b) {
+		while (order[b] > order[a]) b = static_cast<uint32_t>(dom[b]);
+		return a == b;
+	};
+	// Loops: the blocks a header dominates and that can reach it again.
+	std::vector<uint8_t> in_loop(n, 0);
+	for (uint32_t h = 0; h < n; h++) {
+		if (order[h] == ~0u) continue;
+		for (const uint32_t latch: blocks[h].before) {
+			if (order[latch] == ~0u || !dominates(h, latch)) continue;
+			std::vector<uint32_t> work {latch};
+			std::vector<uint8_t>  seen(n, 0);
+			seen[h] = seen[latch] = 1;
+			in_loop[h] = in_loop[latch] = 1;
+			while (!work.empty()) {
+				const uint32_t b = work.back();
+				work.pop_back();
+				if (b == h) continue;
+				for (const uint32_t p: blocks[b].before) {
+					if (order[p] == ~0u || seen[p]) continue;
+					seen[p] = in_loop[p] = 1;
+					work.push_back(p);
+				}
+			}
+		}
+	}
+	int64_t  at  = -1;
+	uint32_t end = ~0u;
+	for (uint32_t b = 0; b < n; b++) {
+		if (blocks[b].end) end = b;
+		if (!blocks[b].access || order[b] == ~0u) continue;
+		if (at < 0) { at = b; continue; }
+		uint32_t x = static_cast<uint32_t>(at), y = b;
+		while (x != y) {
+			while (order[x] > order[y]) x = static_cast<uint32_t>(dom[x]);
+			while (order[y] > order[x]) y = static_cast<uint32_t>(dom[y]);
+		}
+		at = x;
+	}
+	if (at < 0 || end == ~0u || order[end] == ~0u) { why = "no storage image access or no end"; return false; }
+	// Not in a loop, and not the block of an access itself (the begin goes to a block's end).
+	while (at != 0 && (in_loop[static_cast<size_t>(at)] || blocks[static_cast<size_t>(at)].access)) at = dom[static_cast<size_t>(at)];
+	if (at == 0 || in_loop[static_cast<size_t>(at)] || blocks[static_cast<size_t>(at)].access || in_loop[end] || static_cast<uint32_t>(at) == end) { why = "no later place outside loops"; return false; }
+	const uint32_t place = static_cast<uint32_t>(at);
+	// passed: reachable from the place. Every way out of main must go through the end.
+	std::vector<uint8_t> passed(n, 0);
+	{
+		std::vector<uint32_t> work {place};
+		while (!work.empty()) {
+			const uint32_t b = work.back();
+			work.pop_back();
+			for (const uint32_t to: blocks[b].next) {
+				if (!passed[to]) { passed[to] = 1; work.push_back(to); }
+			}
+		}
+	}
+	if (passed[place] || !passed[end]) { why = "the place is in a cycle or does not lead to the end"; return false; }
+	for (uint32_t b = 0; b < n; b++) {
+		if (order[b] == ~0u) continue;
+		if (blocks[b].next.empty() && !dominates(end, b)) { why = "a way out before the end"; return false; }
+		if (blocks[b].access && !dominates(place, b)) { why = "an access not under the place"; return false; }
+	}
+	// What to insert: a begin before a block's merge/terminator, or a new block on an edge.
+	std::vector<uint8_t>                                     begin_here(n, 0);
+	std::map<std::pair<uint32_t, uint32_t>, uint32_t>        split; // (from, to) -> the new block's label
+	uint32_t                                                 bound = spirv[3];
+	begin_here[place] = 1;
+	for (uint32_t b = 0; b < n; b++) {
+		if (order[b] == ~0u || passed[b] || b == place) continue;
+		uint32_t crossing = 0;
+		for (const uint32_t to: blocks[b].next) crossing += passed[to];
+		if (crossing == 0) continue;
+		if (in_loop[b]) { why = "a way around inside a loop"; return false; }
+		if (crossing == blocks[b].next.size()) { begin_here[b] = 1; continue; }
+		if ((spirv[blocks[b].terminator] & 0xffffu) != OpBranchConditional) { why = "a switch around the place"; return false; }
+		for (const uint32_t to: blocks[b].next) {
+			if (passed[to]) split[{b, to}] = bound++;
+		}
+	}
+	out.reserve(spirv.size() + 64u);
+	out.assign(spirv.begin(), spirv.begin() + 5);
+	int64_t now = -1;
+	bool    main_now = false;
+	for (size_t i = 5; i < spirv.size();) {
+		const uint32_t count = spirv[i] >> 16u, op = spirv[i] & 0xffffu;
+		if (op == OpFunction) main_now = spirv[i + 2] == entry;
+		if (main_now && op == OpLabel) now = index[spirv[i + 1]];
+		if (i == begin_at) { i += count; continue; }
+		const bool last = main_now && now >= 0 && (blocks[static_cast<size_t>(now)].merge != 0 ? i == blocks[static_cast<size_t>(now)].merge : i == blocks[static_cast<size_t>(now)].terminator);
+		if (last && begin_here[static_cast<size_t>(now)]) out.push_back((1u << 16u) | OpBegin);
+		const size_t to = out.size();
+		out.insert(out.end(), spirv.begin() + static_cast<std::ptrdiff_t>(i), spirv.begin() + static_cast<std::ptrdiff_t>(i + count));
+		if (main_now && now >= 0 && op == OpPhi) {
+			for (uint32_t k = 4; k < count; k += 2) {
+				const auto from = index.find(spirv[i + k]);
+				if (from == index.end()) continue;
+				if (const auto found = split.find({from->second, static_cast<uint32_t>(now)}); found != split.end()) out[to + k] = found->second;
+			}
+		}
+		if (main_now && now >= 0 && i == blocks[static_cast<size_t>(now)].terminator && op == OpBranchConditional) {
+			for (const uint32_t k: {2u, 3u}) {
+				const uint32_t target = index[spirv[i + k]];
+				if (const auto found = split.find({static_cast<uint32_t>(now), target}); found != split.end()) {
+					out[to + k] = found->second;
+				}
+			}
+			for (const auto& [edge, label]: split) {
+				if (edge.first != static_cast<uint32_t>(now)) continue;
+				out.insert(out.end(), {(2u << 16u) | OpLabel, label, (1u << 16u) | OpBegin, (2u << 16u) | OpBranch, blocks[edge.second].label});
+			}
+		}
+		if (main_now && op == OpFunctionEnd) main_now = false;
+		i += count;
+	}
+	out[3] = bound;
+	size_t extra = 0;
+	for (const auto b: begin_here) extra += b;
+	why = "begin moved to the end of block " + std::to_string(place) + " of " + std::to_string(n) + ", " + std::to_string(extra - 1u + split.size()) + " on the ways around it";
+	return true;
+}
 bool StripBufferCoherent(std::span<const uint32_t> spirv, std::vector<uint32_t>& out, uint32_t& arrays,
-                         uint32_t& loads) {
+                         uint32_t& loads, bool force, bool images) {
 	constexpr uint32_t OpDecorate = 71u, DecorationCoherent = 23u;
 	arrays = 0;
 	loads  = 0;
 	out.clear();
 	const auto scan = ScanPopsSpirv(spirv);
-	if (!scan.valid || !scan.interlock || scan.polls || scan.buffer_stores) {
+	if (!scan.valid || !scan.interlock || (!force && (scan.polls || scan.buffer_stores))) {
 		return false;
 	}
 	loads = scan.buffer_loads;
@@ -916,7 +1225,8 @@ bool StripBufferCoherent(std::span<const uint32_t> spirv, std::vector<uint32_t>&
 		bool           drop   = false;
 		if (opcode == OpDecorate && count == 3 && spirv[i + 2] == DecorationCoherent) {
 			const auto found = scan.variables.find(spirv[i + 1]);
-			drop             = found != scan.variables.end() && found->second == PopsSpirvScan::Kind::Buffers;
+			drop             = found != scan.variables.end() && (found->second == PopsSpirvScan::Kind::Buffers ||
+			                                                     (images && found->second == PopsSpirvScan::Kind::Images));
 			arrays += drop ? 1u : 0u;
 		}
 		if (!drop) {
@@ -1259,7 +1569,7 @@ PrepareGraphicsPipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipel
 		// the heap. KYTY_GPL_NOPUSH: 0 push allowed, 1 (default) no push in linked pipelines,
 		// 2 only mesh ones without push.
 		static const uint32_t gpl_no_push = [] {
-			const char* value = std::getenv("KYTY_GPL_NOPUSH");
+			const char* value = KYTY_ENV("KYTY_GPL_NOPUSH");
 			return value == nullptr ? 1u : static_cast<uint32_t>(std::strtoul(value, nullptr, 0));
 		}();
 		// v445x (Mac 11-21): tessellated pipelines are built whole by default (bit 2). Linked from
@@ -1267,7 +1577,7 @@ PrepareGraphicsPipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipel
 		// gone over the island since the GPL default of 11-14; back with KYTY_GPL=0 and with bit 2
 		// alone). KYTY_GPL_SKIP set explicitly replaces the default (0: link everything).
 		static const uint32_t gpl_skip = [] {
-			const char* value = std::getenv("KYTY_GPL_SKIP");
+			const char* value = KYTY_ENV("KYTY_GPL_SKIP");
 			return value == nullptr ? 2u : static_cast<uint32_t>(std::strtoul(value, nullptr, 0));
 		}();
 		// v0.5c (11-25): the no-push rule is for linked pipelines; one the skip bits keep whole is
@@ -1277,7 +1587,7 @@ PrepareGraphicsPipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipel
 		// in the opening cinematic until the device was lost; with push descriptors (KYTY_GPL=0, or
 		// KYTY_GPL_NOPUSH=0) it never did. KYTY_WHOLE_PUSH=0 restores the heap sets for them.
 		static const bool whole_push = [] {
-			const char* value = std::getenv("KYTY_WHOLE_PUSH");
+			const char* value = KYTY_ENV("KYTY_WHOLE_PUSH");
 			return value == nullptr || value[0] != '0';
 		}();
 		const bool kept_whole = (mesh && (gpl_skip & 1u) != 0) || (tessellation && (gpl_skip & 2u) != 0);
@@ -1298,11 +1608,11 @@ PrepareGraphicsPipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipel
 		// KYTY_GPL_HASH_MASK / KYTY_GPL_HASH_VALUE (hex): only pairs whose VS^PS hash matches are
 		// linked (bisect to one pipeline, v436o).
 		static const uint64_t hash_mask = [] {
-			const char* v = std::getenv("KYTY_GPL_HASH_MASK");
+			const char* v = KYTY_ENV("KYTY_GPL_HASH_MASK");
 			return v == nullptr ? 0ull : std::strtoull(v, nullptr, 16);
 		}();
 		static const uint64_t hash_value = [] {
-			const char* v = std::getenv("KYTY_GPL_HASH_VALUE");
+			const char* v = KYTY_ENV("KYTY_GPL_HASH_VALUE");
 			return v == nullptr ? 0ull : std::strtoull(v, nullptr, 16);
 		}();
 		const uint64_t pair_hash = vs_input_info.stage.program->shader_hash ^
@@ -1312,7 +1622,7 @@ PrepareGraphicsPipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipel
 		// first blamed on them (v436o/p bisects) were the bindless table's eAll stage flags in an
 		// independent-sets layout (bindlessTable.cpp); with those fixed they link cleanly (v436w).
 		static const bool link_bary = [] {
-			const char* value = std::getenv("KYTY_GPL_BARY");
+			const char* value = KYTY_ENV("KYTY_GPL_BARY");
 			return value == nullptr || value[0] != '0';
 		}();
 		// Any fragment-barycentric use: per-vertex inputs or the BaryCoord built-ins (v436p bisect:
@@ -1358,7 +1668,7 @@ PrepareGraphicsPipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipel
 		// so a library's layout depends on its own stage only, not on whether the other stage
 		// samples bindless (KYTY_GPL_BINDLESS_ALWAYS=0: only when a stage uses it).
 		static const bool bindless_always = [] {
-			const char* value = std::getenv("KYTY_GPL_BINDLESS_ALWAYS");
+			const char* value = KYTY_ENV("KYTY_GPL_BINDLESS_ALWAYS");
 			return value == nullptr || value[0] != '0';
 		}();
 		if (build.gpl && bindless_always && graphics.bindless_layout != nullptr) {
@@ -1719,6 +2029,7 @@ void GplOptimizeWork() {
 		info.basePipelineIndex = -1;
 		const auto   begin = std::chrono::steady_clock::now();
 		vk::Pipeline made;
+		const DrvLock drv_lock_(false); // w28
 		if (job.device.createGraphicsPipelines(job.cache, 1, &info, nullptr, &made) == vk::Result::eSuccess) {
 			job.slot->store(static_cast<VkPipeline>(made), std::memory_order_release);
 			o.made.fetch_add(1, std::memory_order_relaxed);
@@ -1739,7 +2050,7 @@ void GplOptimizePush(GplOptimizeJob job) {
 	}
 	if (o.threads.empty()) {
 		uint32_t count = 2;
-		if (const char* value = std::getenv("KYTY_GPL_OPTIMIZE_THREADS"); value != nullptr) {
+		if (const char* value = KYTY_ENV("KYTY_GPL_OPTIMIZE_THREADS"); value != nullptr) {
 			count = std::clamp(static_cast<uint32_t>(std::strtoul(value, nullptr, 10)), 1u, 16u);
 		}
 		for (uint32_t i = 0; i < count; i++) {
@@ -1756,7 +2067,7 @@ void GplOptimizePush(GplOptimizeJob job) {
 // of the warm record, so it is a knob of its own (KYTY_GPL_RETAIN=0) apart from the optimizer.
 bool GplRetainEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_GPL_RETAIN");
+		const char* value = KYTY_ENV("KYTY_GPL_RETAIN");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled || GplKnob("KYTY_GPL_LTO") != 0;
@@ -1764,7 +2075,7 @@ bool GplRetainEnabled() {
 
 bool GplOptimizeEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_GPL_OPTIMIZE");
+		const char* value = KYTY_ENV("KYTY_GPL_OPTIMIZE");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled && GplRetainEnabled() && GplKnob("KYTY_GPL_LTO") == 0;
@@ -1804,7 +2115,7 @@ bool GplRobustKnob() {
 }
 bool GplShareEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_GPL_SHARE");
+		const char* value = KYTY_ENV("KYTY_GPL_SHARE");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -1933,7 +2244,7 @@ static vk::Result CreateLinkedGraphicsPipeline(const GraphicsPipelineBuild& buil
 	const bool        optimize  = GplOptimizeEnabled();
 	const bool        retain    = GplRetainEnabled();
 	static const bool share     = [] {
-		const char* value = std::getenv("KYTY_GPL_SHARE");
+		const char* value = KYTY_ENV("KYTY_GPL_SHARE");
 		return value == nullptr || value[0] != '0';
 	}();
 	static const uint32_t no_cache = GplKnob("KYTY_GPL_NOCACHE");
@@ -2071,6 +2382,7 @@ static vk::Result CreateLinkedGraphicsPipeline(const GraphicsPipelineBuild& buil
 		feedback_info.pPipelineCreationFeedback = &feedback;
 		feedback_info.pNext                     = info.pNext;
 		info.pNext                              = &feedback_info;
+		const DrvLock drv_lock_(false); // w28
 		result = device.createGraphicsPipelines(library_cache ? library_cache : driver_cache, 1, &info,
 		                                        nullptr, &made);
 		NoteFeedback(feedback);
@@ -2285,6 +2597,7 @@ static vk::Result CreateLinkedGraphicsPipeline(const GraphicsPipelineBuild& buil
 		}
 		info.basePipelineIndex = -1;
 		// A fast link is cheaper than a cache lookup: no cache (an optimized link uses it).
+		const DrvLock drv_lock_(false); // w28
 		result = device.createGraphicsPipelines(lto ? driver_cache : vk::PipelineCache {}, 1, &info, nullptr,
 		                                        pipeline);
 		// Step D6: the optimized link of the same libraries, in the background (into the driver
@@ -2561,6 +2874,7 @@ bool GplWarmLibrary(GraphicContext& graphics, vk::PipelineCache driver_cache, Sh
 		feedback_info.pPipelineCreationFeedback = &feedback;
 		feedback_info.pNext                     = info.pNext;
 		info.pNext                              = &feedback_info;
+		const DrvLock drv_lock_(false); // w28
 		result = device.createGraphicsPipelines(shard ? shard : driver_cache, 1, &info, nullptr, &made);
 		if (cache_miss != nullptr && result == vk::Result::eSuccess) {
 			// v438v: and it took real time. NVIDIA serves ~440 of Mac's libraries from its own disk
@@ -2655,6 +2969,7 @@ vk::Result CreateGraphicsPipeline(const GraphicsPipelineBuild& build, vk::Pipeli
 	// KYTY_GPL_MONO=1: the independent-sets layout but an ordinary (monolithic) pipeline: the
 	// layout and set binding without libraries (bisect, v436t).
 	static const bool gpl_mono = GplKnob("KYTY_GPL_MONO") != 0;
+	const DrvLock drv_lock_(false); // w28
 	auto result = build.gpl && !gpl_mono
 	                  ? CreateLinkedGraphicsPipeline(build, driver_cache, pipeline)
 	                  : build.device.createGraphicsPipelines(driver_cache, 1, &create_info, nullptr, pipeline);
@@ -2793,7 +3108,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	info.pNext                              = &feedback_info;
 	size_t size_before = 0;
 	static const bool cs_diag = [] {
-		const char* value = std::getenv("KYTY_WARM_LOG");
+		const char* value = KYTY_ENV("KYTY_WARM_LOG");
 		return value != nullptr && value[0] == '1';
 	}();
 	const bool play_now = cs_diag && GetShaderPrecompileProgress().startup_wait_done.load(std::memory_order_relaxed);
@@ -2803,6 +3118,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	static std::atomic<int> compute_in_flight {0};
 	const int               others = compute_in_flight.fetch_add(1);
 	const auto create_only_begin = std::chrono::steady_clock::now();
+	const DrvLock drv_lock_(false); // w28
 	result = graphics.device.createComputePipelines(driver_cache, 1, &info, nullptr,
 	                                                &pipeline.pipeline);
 	compute_in_flight.fetch_sub(1);
@@ -2841,7 +3157,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	// creations (KYTY_WARM_LOG=1) and every runtime cache miss after the startup wait.
 	{
 		static const bool warm_log = [] {
-			const char* value = std::getenv("KYTY_WARM_LOG");
+			const char* value = KYTY_ENV("KYTY_WARM_LOG");
 			return value != nullptr && value[0] == '1';
 		}();
 		const bool play = GetShaderPrecompileProgress().startup_wait_done.load(std::memory_order_relaxed);
@@ -2905,7 +3221,7 @@ enum class RtLibrarySharing { Private, Shared, Kept };
 
 RtLibrarySharing RtLibraryMode() {
 	static const RtLibrarySharing mode = [] {
-		const char* value = std::getenv("KYTY_RT_KEEP_LIBRARIES");
+		const char* value = KYTY_ENV("KYTY_RT_KEEP_LIBRARIES");
 		return value == nullptr     ? RtLibrarySharing::Shared
 		       : value[0] == '0' ? RtLibrarySharing::Private
 		       : value[0] == '1' ? RtLibrarySharing::Kept
@@ -2976,10 +3292,88 @@ void DestroyRtShared(GraphicContext& graphics) {
 // v440 M3 (KYTY_RT_CALLABLES): a callable split's ray-tracing pipeline. One general group per
 // shader (ray generation 0, callable i at i + 1), no hit groups and no acceleration structures. The
 // shader binding table is a small host-visible buffer: the ray-generation record, then the callables.
+// w25: the callables being compiled, by guest code hash, in _ShaderCache/rt_inflight.txt (KYTY_RT_BLOCK_CRASHERS).
+static std::mutex               g_rt_inflight_mutex;
+static std::multiset<uint32_t>  g_rt_inflight;
+static bool                     g_rt_inflight_closed = false;
+// w100: the session ends for another reason than a compile (the window was closed, the device was
+// lost): the compiles in flight are not to blame. They used to get a strike each, and two strikes
+// blocked a material for good: its rays came back with nothing (black reflections).
+void RtInflightForgive();
+void RtInflightForgive() {
+	std::unique_lock lock(g_rt_inflight_mutex, std::try_to_lock);
+	g_rt_inflight_closed = true;
+	std::remove("_ShaderCache/rt_inflight.txt");
+}
+// w100: a callable that compiled loses the strikes it had (under g_rt_inflight_mutex).
+static void RtInflightClearStrikes(uint32_t code_hash) {
+	std::vector<uint32_t> kept;
+	bool                  found = false;
+	if (FILE* file = std::fopen("_ShaderCache/rt_suspects.txt", "r"); file != nullptr) {
+		unsigned hash = 0;
+		while (std::fscanf(file, "%x", &hash) == 1) {
+			if (hash == code_hash) {
+				found = true;
+			} else {
+				kept.push_back(hash);
+			}
+		}
+		std::fclose(file);
+	}
+	if (!found) {
+		return;
+	}
+	if (FILE* file = std::fopen("_ShaderCache/rt_suspects.txt", "w"); file != nullptr) {
+		for (const auto hash: kept) {
+			std::fprintf(file, "%08x\n", hash);
+		}
+		std::fclose(file);
+		std::fprintf(stderr, "[rt-block] callable %08x compiled: its strikes are cleared\n", code_hash);
+	}
+}
+static void RtInflightNote(uint32_t code_hash, bool start, bool compiled = false) {
+	static const bool on = [] {
+		const char* value = KYTY_ENV("KYTY_RT_BLOCK_CRASHERS");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (!on) {
+		return;
+	}
+	static const int at_exit = std::at_quick_exit([] { RtInflightForgive(); });
+	(void)at_exit;
+	std::lock_guard lock(g_rt_inflight_mutex);
+	if (g_rt_inflight_closed) {
+		return;
+	}
+	if (compiled) {
+		RtInflightClearStrikes(code_hash);
+	}
+	if (start) {
+		g_rt_inflight.insert(code_hash);
+	} else if (const auto it = g_rt_inflight.find(code_hash); it != g_rt_inflight.end()) {
+		g_rt_inflight.erase(it);
+	}
+	if (FILE* file = std::fopen("_ShaderCache/rt_inflight.txt", "w"); file != nullptr) {
+		for (const auto hash: g_rt_inflight) {
+			std::fprintf(file, "%08x\n", hash);
+		}
+		std::fflush(file);
+		std::fclose(file);
+	}
+}
+
 void CreateRtPipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                               const ShaderComputeInputInfo& input_info, const ShaderProgram& program,
                               vk::PipelineCache driver_cache) {
 	EXIT_IF(!input_info.stage || program.module == nullptr || program.rt_callables == nullptr);
+	// w23: KYTY_RT_DRIVER_CACHE=0 (a test): no driver pipeline cache for the split's libraries and pipeline.
+	static const bool rt_driver_cache = [] {
+		const char* value = KYTY_ENV("KYTY_RT_DRIVER_CACHE");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (!rt_driver_cache) {
+		driver_cache = nullptr;
+	}
 	EXIT_IF(!graphics.ray_tracing_pipeline_enabled);
 	const auto& compiled  = *input_info.stage.program;
 	const auto& callables = program.rt_callables->modules;
@@ -2989,16 +3383,21 @@ void CreateRtPipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline&
 	// v443m, KYTY_RT_ROBUST=1 (a test): the split's libraries and pipeline name robustBufferAccess2
 	// for their buffers themselves (VK_EXT_pipeline_robustness), instead of taking the device's
 	// default, which is the same thing when the driver follows it in the ray-tracing stages.
+	// w88: on by default. Every RT device loss (12-14..12-15) read at VA 0 (or hung) in a callable,
+	// right after unguarded reads such as flattened_srt[record word] and samples through null or
+	// partially bound slots: the device default is not applied in the ray-tracing stages, so a null
+	// descriptor or a read past a range went to address 0 instead of returning zero.
+	// KYTY_RT_ROBUST=0: the device default, as before.
 	static const bool rt_robust_knob = [] {
-		const char* value = std::getenv("KYTY_RT_ROBUST");
-		return value != nullptr && value[0] == '1';
+		const char* value = KYTY_ENV("KYTY_RT_ROBUST");
+		return value == nullptr || value[0] != '0';
 	}();
 	const bool rt_robust = rt_robust_knob && graphics.pipeline_robustness_enabled;
 	vk::PipelineRobustnessCreateInfoEXT rt_robustness {};
 	rt_robustness.storageBuffers = vk::PipelineRobustnessBufferBehaviorEXT::eRobustBufferAccess2;
 	rt_robustness.uniformBuffers = vk::PipelineRobustnessBufferBehaviorEXT::eRobustBufferAccess2;
 	rt_robustness.vertexInputs   = vk::PipelineRobustnessBufferBehaviorEXT::eDeviceDefault;
-	rt_robustness.images         = vk::PipelineRobustnessImageBehaviorEXT::eDeviceDefault;
+	rt_robustness.images         = vk::PipelineRobustnessImageBehaviorEXT::eRobustImageAccess2;
 	if (rt_robust_knob) {
 		static std::atomic<bool> said {false};
 		if (!said.exchange(true)) {
@@ -3012,7 +3411,7 @@ void CreateRtPipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline&
 	// (the ray generation's plus twice the largest callable's, and it reports 0 for every callable).
 	// A stack that is too small is read and written past its end.
 	static const uint32_t rt_stack_bytes = [] {
-		const char* value = std::getenv("KYTY_RT_STACK_BYTES");
+		const char* value = KYTY_ENV("KYTY_RT_STACK_BYTES");
 		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 0)) : 0u;
 	}();
 	const vk::DynamicState                 rt_dynamic_state = vk::DynamicState::eRayTracingPipelineStackSizeKHR;
@@ -3167,7 +3566,7 @@ void CreateRtPipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline&
 			}
 		}
 		static const uint32_t thread_limit = [] {
-			const char* value = std::getenv("KYTY_RT_LIBRARY_THREADS");
+			const char* value = KYTY_ENV("KYTY_RT_LIBRARY_THREADS");
 			const auto  cores = std::max(2u, std::thread::hardware_concurrency());
 			// Default 6: the driver's compiles slow each other down past a few threads, and each one
 			// takes gigabytes at its peak.
@@ -3203,9 +3602,39 @@ void CreateRtPipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline&
 				library_info.layout                       = pipeline.pipeline_layout;
 				library_info.basePipelineIndex            = -1;
 				vk::Pipeline library = nullptr;
+				static const bool lib_trace = [] { // w24
+					const char* value = KYTY_ENV("KYTY_RT_LIB_TRACE");
+					return value != nullptr && value[0] == '1';
+				}();
+				if (lib_trace) {
+					std::fprintf(stderr, "[rt-lib] start %zu module %016llx\n", i, static_cast<unsigned long long>(module_hashes[i]));
+					std::fflush(stderr);
+				}
+				const uint32_t code_hash = i != 0 && i - 1 < program.rt_callables->code_hashes.size()
+				                               ? program.rt_callables->code_hashes[i - 1]
+				                               : 0u;
+				const bool unoptimized = code_hash != 0 && ShaderRecompiler::Decoder::RtCallableUnoptimized(code_hash); // w138
+				if (unoptimized) {
+					library_info.flags |= vk::PipelineCreateFlagBits::eDisableOptimization;
+				}
+				if (code_hash != 0) RtInflightNote(code_hash, true); // w25
 				const auto   t0      = std::chrono::steady_clock::now();
+				const DrvLock drv_lock_(true); // w28
 				const auto   r = graphics.device.createRayTracingPipelinesKHR(nullptr, driver_cache, 1, &library_info, nullptr,
 				                                                              &library);
+				// (w138: one that compiled without the optimizer keeps its strikes, or the next session would
+				// give it to the optimizer again.)
+				if (code_hash != 0) RtInflightNote(code_hash, false, r == vk::Result::eSuccess && !unoptimized);
+				if (unoptimized) {
+					std::fprintf(stderr, "[rt-block] callable %08x without the optimizer: %s in %lld ms\n", code_hash,
+					             vk::to_string(r).c_str(),
+					             static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+					                                        std::chrono::steady_clock::now() - t0).count()));
+				}
+				if (lib_trace) {
+					std::fprintf(stderr, "[rt-lib] end %zu module %016llx\n", i, static_cast<unsigned long long>(module_hashes[i]));
+					std::fflush(stderr);
+				}
 				const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
 				total_us.fetch_add(static_cast<uint64_t>(us));
 				if (us < CachedUs) {
@@ -3221,17 +3650,42 @@ void CreateRtPipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline&
 					failed = true;
 					continue;
 				}
+				// w187 (Mac, 12-25: no memory left after an hour): a library the driver really compiled keeps about 20 MB
+				// of the process's memory, one it takes from its cache about 1.4 MB (246 compiled: 5 GB; 124 cached: 176 MB).
+				// It has not been linked or used yet: destroyed and made again from the cache. KYTY_RT_RELOAD_COMPILED=0: kept.
+				static const bool reload = [] {
+					const char* value = KYTY_ENV("KYTY_RT_RELOAD_COMPILED");
+					return value == nullptr || value[0] != '0';
+				}();
+				if (reload && us >= CachedUs && driver_cache != nullptr) {
+					graphics.device.destroyPipeline(library, nullptr);
+					library       = nullptr;
+					const auto t1 = std::chrono::steady_clock::now();
+					const auto r2 = graphics.device.createRayTracingPipelinesKHR(nullptr, driver_cache, 1, &library_info, nullptr, &library);
+					const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+					static std::atomic<uint32_t> told {0};
+					if (told.fetch_add(1, std::memory_order_relaxed) < 12 || ms > 100.0) {
+						std::fprintf(stderr, "[rt-reload] library %zu: compiled in %.0f ms, again from the cache in %.1f ms (%s)\n", i,
+						             static_cast<double>(us) / 1000.0, ms, vk::to_string(r2).c_str());
+					}
+					if (r2 != vk::Result::eSuccess || library == nullptr) {
+						failed = true;
+						continue;
+					}
+				}
 				linked[i] = library;
 			}
 		};
 		const auto library_begin = std::chrono::steady_clock::now();
+		uint64_t   w184_limit = 0, w184_before = 0, w184_after = 0;
+		(void)Common::VirtualMemory::QueryCommit(w184_limit, w184_before);
 		// v443: as many compiles at once as the free memory has room for (the driver's compile of
 		// one callable takes gigabytes at its peak; g442c ended at the memory guard with six going).
 		// KYTY_RT_LIBRARY_GB: the room one compile is given (default 4; 0: no such limit).
 		size_t memory_limit = thread_limit;
 		{
 			static const uint64_t per_compile = [] {
-				const char* value = std::getenv("KYTY_RT_LIBRARY_GB");
+				const char* value = KYTY_ENV("KYTY_RT_LIBRARY_GB");
 				return (value != nullptr ? std::strtoull(value, nullptr, 10) : 4ull) << 30u;
 			}();
 			uint64_t commit_limit = 0, commit_free = 0;
@@ -3286,6 +3740,10 @@ void CreateRtPipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline&
 		             static_cast<unsigned long long>(compiled.shader_hash), missing.size(),
 		             std::min<size_t>({missing.size(), thread_limit, memory_limit}), compile_ms,
 		             static_cast<double>(total_us.load()) / 1000.0, cached.load(), static_cast<int>(CachedUs / 1000));
+		if (missing.size() >= 8 && Common::VirtualMemory::QueryCommit(w184_limit, w184_after)) {
+			std::fprintf(stderr, "[commit] %zu ray-tracing libraries: %llu -> %llu MB free\n", missing.size(),
+			             static_cast<unsigned long long>(w184_before >> 20u), static_cast<unsigned long long>(w184_after >> 20u));
+		}
 		vk::PipelineLibraryCreateInfoKHR library_list {};
 		library_list.libraryCount = static_cast<uint32_t>(linked.size());
 		library_list.pLibraries   = linked.data();
@@ -3302,8 +3760,35 @@ void CreateRtPipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline&
 		info.layout                       = pipeline.pipeline_layout;
 		info.basePipelineIndex            = -1;
 		const auto t0 = std::chrono::steady_clock::now();
+		const DrvLock drv_lock_(true); // w28
 		result = graphics.device.createRayTracingPipelinesKHR(nullptr, driver_cache, 1, &info, nullptr, &pipeline.pipeline);
 		const double link_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+		{
+			// w69: the stack each library's own shader needs (the linked pipeline answered 0 for every
+			// callable group). A callable deeper than KYTY_RT_STACK_BYTES leaves overwrites the stack.
+			const auto     general = vk::ShaderGroupShaderKHR::eGeneral;
+			vk::DeviceSize most = 0, raygen_lib = 0;
+			size_t         which = 0, zero = 0;
+			for (size_t i = 0; i < linked.size(); i++) {
+				if (linked[i] == nullptr) {
+					continue;
+				}
+				const auto size = graphics.device.getRayTracingShaderGroupStackSizeKHR(linked[i], 0, general);
+				if (i == 0) {
+					raygen_lib = size;
+				} else if (size > most) {
+					most  = size;
+					which = i - 1u;
+				}
+				zero += (i != 0 && size == 0) ? 1u : 0u;
+			}
+			std::fprintf(stderr,
+			             "[rt-stack] %016llx: libraries: ray generation %llu bytes, callables up to %llu bytes "
+			             "(callable %zu), %zu callables answer 0; set per invocation: %u bytes\n",
+			             static_cast<unsigned long long>(compiled.shader_hash),
+			             static_cast<unsigned long long>(raygen_lib), static_cast<unsigned long long>(most), which, zero,
+			             rt_stack_bytes);
+		}
 		// [rt-callables] ... layout <key>: the same key from one generation to the next means the
 		// older libraries could be taken again; "taken" says how many were.
 		std::fprintf(stderr,
@@ -3327,6 +3812,7 @@ void CreateRtPipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline&
 		info.maxPipelineRayRecursionDepth = 1;
 		info.layout                       = pipeline.pipeline_layout;
 		info.basePipelineIndex            = -1;
+		const DrvLock drv_lock_(true); // w28
 		result = graphics.device.createRayTracingPipelinesKHR(nullptr, driver_cache, 1, &info, nullptr, &pipeline.pipeline);
 	}
 	const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
@@ -3367,6 +3853,22 @@ void CreateRtPipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline&
 	size_t record_words = 0;
 	for (const auto& words: records) {
 		record_words = std::max(record_words, words.size());
+	}
+	{
+		// w93: the largest value of each record word across the callables, to check the indices
+		// against the set's capacities ([rt-records]).
+		std::vector<uint32_t> most(record_words, 0u);
+		for (const auto& words: records) {
+			for (size_t w = 0; w < words.size(); w++) {
+				most[w] = std::max(most[w], words[w]);
+			}
+		}
+		std::string text;
+		for (const auto value: most) {
+			text += " " + std::to_string(value);
+		}
+		std::fprintf(stderr, "[rt-records] %016llx: %zu callables, record word maxima:%s\n",
+		             static_cast<unsigned long long>(compiled.shader_hash), records.size(), text.c_str());
 	}
 	const uint64_t record        = align(handle_size + record_words * sizeof(uint32_t), graphics.rt_group_handle_alignment);
 	EXIT_NOT_IMPLEMENTED(graphics.rt_max_group_stride != 0 && record > graphics.rt_max_group_stride);
@@ -3431,7 +3933,7 @@ void CreateRtPipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline&
 	}
 	vk::BufferCreateInfo buffer_info {};
 	// (room to align the start; the counters: IR::RtCounterWords and one word per callable)
-	buffer_info.size  = table_size + targets_bytes + (ShaderRecompiler::IR::RtCounterWords + callables.size()) * sizeof(uint32_t) + 64u +
+	buffer_info.size  = table_size + targets_bytes + (ShaderRecompiler::IR::RtCounterWords + 3u * ShaderRecompiler::IR::RtMatWords + ShaderRecompiler::IR::RtProbeWords + ShaderRecompiler::IR::RtMatWords + ShaderRecompiler::IR::RtVisitWords + callables.size()) * sizeof(uint32_t) + 64u +
 	                    graphics.rt_group_base_alignment;
 	buffer_info.usage = vk::BufferUsageFlagBits::eShaderBindingTableKHR |
 	                    vk::BufferUsageFlagBits::eShaderDeviceAddress | vk::BufferUsageFlagBits::eStorageBuffer;
@@ -3483,7 +3985,7 @@ void CreateRtPipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline&
 	}
 	std::memcpy(bytes + table_size, target_words.data(), static_cast<size_t>(targets_bytes));
 	static const bool count = [] {
-		const char* value = std::getenv("KYTY_RT_COUNT");
+		const char* value = KYTY_ENV("KYTY_RT_COUNT");
 		return value != nullptr && value[0] == '1';
 	}();
 	// (stays mapped: v443e, the callables' loop cap reports here whether or not the counters are on)
@@ -3539,7 +4041,7 @@ bool ComputeWarmPipeline(GraphicContext& graphics, vk::PipelineCache driver_cach
 	g_warm_module_hash = 0;
 	// Diagnosis (v437n, KYTY_WARM_LOG=1): the same pipeline again at once: does the cache serve it?
 	static const bool warm_log = [] {
-		const char* value = std::getenv("KYTY_WARM_LOG");
+		const char* value = KYTY_ENV("KYTY_WARM_LOG");
 		return value != nullptr && value[0] == '1';
 	}();
 	if (warm_log && pipeline.pipeline != nullptr) {
@@ -3566,6 +4068,7 @@ bool ComputeWarmPipeline(GraphicContext& graphics, vk::PipelineCache driver_cach
 			again.basePipelineIndex = -1;
 			const auto   t0 = std::chrono::steady_clock::now();
 			vk::Pipeline second;
+			const DrvLock drv_lock_(false); // w28
 			if (graphics.device.createComputePipelines(shard ? shard : driver_cache, 1, &again, nullptr, &second) ==
 			    vk::Result::eSuccess) {
 				const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

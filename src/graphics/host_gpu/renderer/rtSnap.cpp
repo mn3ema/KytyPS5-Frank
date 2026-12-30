@@ -1,4 +1,6 @@
+#include <map>
 #include "graphics/host_gpu/renderer/rtSnap.h"
+#include "common/cachedGetenv.h"
 
 #include "common/assert.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -37,7 +39,7 @@ struct Config {
 const Config& GetConfig() {
 	static const Config config = [] {
 		Config      c;
-		const char* value = std::getenv("KYTY_RT_SNAP");
+		const char* value = KYTY_ENV("KYTY_RT_SNAP");
 		if (value == nullptr) {
 			return c;
 		}
@@ -228,11 +230,11 @@ struct ProbeConfig {
 	const char* trigger = nullptr;
 };
 
-const ProbeConfig& GetProbeConfig() {
-	static const ProbeConfig config = [] {
+ProbeConfig& GetProbeConfig() {
+	static ProbeConfig config = [] {
 		ProbeConfig c;
-		const char* value   = std::getenv("KYTY_PIXEL_PROBE");
-		const char* trigger = std::getenv("KYTY_PIXEL_PROBE_TRIGGER");
+		const char* value   = KYTY_ENV("KYTY_PIXEL_PROBE");
+		const char* trigger = KYTY_ENV("KYTY_PIXEL_PROBE_TRIGGER");
 		unsigned    tw = 0, th = 0, x = 0, y = 0, w = 0, h = 0;
 		if (value != nullptr && trigger != nullptr &&
 		    std::sscanf(value, "%u%*c%u%*c%u%*c%u%*c%u%*c%u", &tw, &th, &x, &y, &w, &h) == 6 && w != 0 &&
@@ -264,6 +266,8 @@ struct ProbeState {
 	uint32_t                draw       = 0;
 	uint64_t                dropped    = 0;
 	std::vector<ProbeEntry> entries;
+	// w63: the sizes of the colour targets the probed frame draws to, with their draw counts.
+	std::map<std::pair<uint32_t, uint32_t>, uint32_t> sizes;
 };
 
 ProbeState& GetProbeState() {
@@ -280,9 +284,12 @@ bool ProbeEnabled() {
 static void ProbeImage(RenderContext& context, ProbeState& state, Image& image, int attachment,
                        uint64_t vs, uint64_t ps, const char* kind) {
 	const auto& config = GetProbeConfig();
-	const bool  depth  = attachment < 0;
-	uint32_t    texel  = 0;
-	if (depth) {
+	const bool  depth   = attachment < 0;
+	const bool  stencil = attachment == -2; // w77: the stencil aspect of the depth target
+	uint32_t    texel   = 0;
+	if (stencil) {
+		texel = 1;
+	} else if (depth) {
 		switch (image.backing.format) {
 			case vk::Format::eD16Unorm:
 			case vk::Format::eD16UnormS8Uint: texel = 2; break;
@@ -301,7 +308,7 @@ static void ProbeImage(RenderContext& context, ProbeState& state, Image& image, 
 	}
 	vk::BufferImageCopy region {};
 	region.bufferOffset     = state.used;
-	region.imageSubresource = {depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+	region.imageSubresource = {stencil ? vk::ImageAspectFlagBits::eStencil : depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor, 0, 0, 1};
 	region.imageOffset      = vk::Offset3D {static_cast<int32_t>(config.x), static_cast<int32_t>(config.y), 0};
 	region.imageExtent      = vk::Extent3D {config.w, config.h, 1};
 	image.Download(std::span(&region, 1), vk::Buffer(state.buffer), state.used, bytes);
@@ -333,11 +340,27 @@ void ProbeAfterDraw(RenderContext& context, std::span<const ImageId> colors, Ima
 		return;
 	}
 	auto&       state  = GetProbeState();
-	const auto& config = GetProbeConfig();
-	if (state.done) {
-		return;
-	}
+	auto&       config = GetProbeConfig();
 	const auto flip = Sync::GuestFlipCount();
+	if (state.done) {
+		// w63: re-armable. Once the frame's lines are printed, the trigger file is renamed to
+		// <trigger>.done; writing the trigger again (its content may give a new region) probes again.
+		if (!state.entries.empty() || state.checked == flip) {
+			return;
+		}
+		state.checked = flip;
+		std::error_code error;
+		if (!std::filesystem::exists(config.trigger, error)) {
+			return;
+		}
+		state.done       = false;
+		state.armed_flip = UINT64_MAX;
+		state.checked    = UINT64_MAX;
+		state.draw       = 0;
+		state.dropped    = 0;
+		state.used       = 0;
+		state.sizes.clear();
+	}
 	if (state.armed_flip == UINT64_MAX) {
 		if (state.checked == flip) {
 			return;
@@ -346,6 +369,30 @@ void ProbeAfterDraw(RenderContext& context, std::span<const ImageId> colors, Ima
 		std::error_code error;
 		if (!std::filesystem::exists(config.trigger, error)) {
 			return;
+		}
+		{
+			// w63: the trigger file's content, when it parses, replaces the region (same format as
+			// KYTY_PIXEL_PROBE: <target w>+<target h>:<x>+<y>+<w>+<h>).
+			if (FILE* file = std::fopen(config.trigger, "rb"); file != nullptr) {
+				char     text[128] = {};
+				size_t   got       = std::fread(text, 1, sizeof(text) - 1, file);
+				std::fclose(file);
+				text[got] = 0;
+				unsigned tw = 0, th = 0, x = 0, y = 0, w = 0, h = 0;
+				if (std::sscanf(text, "%u%*c%u%*c%u%*c%u%*c%u%*c%u", &tw, &th, &x, &y, &w, &h) == 6 && w != 0 &&
+				    h != 0 && w <= 64 && h <= 64 && x + w <= tw && y + h <= th) {
+					config.target_w = tw;
+					config.target_h = th;
+					config.x        = x;
+					config.y        = y;
+					config.w        = w;
+					config.h        = h;
+				}
+			}
+			std::error_code rename_error;
+			const std::string done_name = std::string(config.trigger) + ".done";
+			std::filesystem::remove(done_name, rename_error);
+			std::filesystem::rename(config.trigger, done_name, rename_error);
 		}
 		state.armed_flip = flip + 1;
 		std::fprintf(stderr, "[pixel-probe] armed for guest flip %llu: %ux%u targets, region %u,%u %ux%u\n",
@@ -360,6 +407,10 @@ void ProbeAfterDraw(RenderContext& context, std::span<const ImageId> colors, Ima
 		state.done = true;
 		std::fprintf(stderr, "[pixel-probe] frame done: %u draws, %zu copies, %llu dropped\n", state.draw,
 		             state.entries.size(), static_cast<unsigned long long>(state.dropped));
+		for (const auto& [size, count]: state.sizes) {
+			std::fprintf(stderr, "[pixel-probe] target size %ux%u: %u draws\n", size.first, size.second, count);
+		}
+		state.checked = flip;
 		return;
 	}
 	if (state.buffer == VK_NULL_HANDLE) {
@@ -386,13 +437,20 @@ void ProbeAfterDraw(RenderContext& context, std::span<const ImageId> colors, Ima
 	bool any = false;
 	for (size_t i = 0; i < colors.size(); i++) {
 		auto* image = cache.TryGetImage(colors[i]);
+		if (image != nullptr && !image->info.IsDepth()) {
+			state.sizes[{image->backing.extent.width, image->backing.extent.height}]++;
+		}
 		if (image != nullptr && !image->info.IsDepth() && fits(*image)) {
-			ProbeImage(context, state, *image, static_cast<int>(i), vs, ps, kind);
+			ProbeImage(context, state, *image, static_cast<int>(colors[i].index), vs, ps, kind); // w63: keyed by image
 			any = true;
 		}
 	}
 	if (auto* image = depth ? cache.TryGetImage(depth) : nullptr; image != nullptr && fits(*image)) {
 		ProbeImage(context, state, *image, -1, vs, ps, kind);
+		const auto f = image->backing.format;
+		if (f == vk::Format::eD32SfloatS8Uint || f == vk::Format::eD24UnormS8Uint || f == vk::Format::eD16UnormS8Uint) {
+			ProbeImage(context, state, *image, -2, vs, ps, kind); // w77
+		}
 		any = true;
 	}
 	if (any) {
@@ -430,14 +488,14 @@ static void ProbeAtFlip(RenderContext& context) {
 			bytes += fmt::format("{:02x}", data[centre * entry.texel + k]);
 		}
 		std::string value;
-		if (entry.attachment < 0 && entry.texel == 4) {
+		if (entry.attachment == -1 && entry.texel == 4) {
 			float f = 0;
 			std::memcpy(&f, data + centre * 4, 4);
 			value = fmt::format(" depth={:.7f}", f);
 		}
 		std::fprintf(stderr, "[pixel-probe] d=%u %s vs=%016llx ps=%016llx att=%s%d fmt=%d centre=%s%s h=%016llx%s\n",
 		             entry.draw, entry.kind, static_cast<unsigned long long>(entry.vs),
-		             static_cast<unsigned long long>(entry.ps), entry.attachment < 0 ? "Z" : "C",
+		             static_cast<unsigned long long>(entry.ps), entry.attachment == -2 ? "S" : entry.attachment < 0 ? "Z" : "C",
 		             entry.attachment < 0 ? 0 : entry.attachment, entry.format, bytes.c_str(),
 		             value.c_str(), static_cast<unsigned long long>(hash), first ? " (first)" : "");
 	}
@@ -467,9 +525,9 @@ struct BufferProbeConfig {
 const BufferProbeConfig& GetBufferProbeConfig() {
 	static const BufferProbeConfig config = [] {
 		BufferProbeConfig c;
-		const char*       value   = std::getenv("KYTY_BUFFER_PROBE");
-		const char*       trigger = std::getenv("KYTY_BUFFER_PROBE_TRIGGER");
-		const char*       dir     = std::getenv("KYTY_BUFFER_PROBE_DIR");
+		const char*       value   = KYTY_ENV("KYTY_BUFFER_PROBE");
+		const char*       trigger = KYTY_ENV("KYTY_BUFFER_PROBE_TRIGGER");
+		const char*       dir     = KYTY_ENV("KYTY_BUFFER_PROBE_DIR");
 		if (value == nullptr || trigger == nullptr || dir == nullptr) {
 			return c;
 		}
@@ -498,13 +556,13 @@ const BufferProbeConfig& GetBufferProbeConfig() {
 			c.targets.push_back(std::move(target));
 			cursor = end != nullptr && *end == '/' ? end + 1 : nullptr;
 		}
-		if (const char* n = std::getenv("KYTY_BUFFER_PROBE_DISPATCHES"); n != nullptr) {
+		if (const char* n = KYTY_ENV("KYTY_BUFFER_PROBE_DISPATCHES"); n != nullptr) {
 			c.dispatches = static_cast<uint32_t>(std::strtoul(n, nullptr, 10));
 		}
-		if (const char* mb = std::getenv("KYTY_BUFFER_PROBE_EACH_MB"); mb != nullptr) {
+		if (const char* mb = KYTY_ENV("KYTY_BUFFER_PROBE_EACH_MB"); mb != nullptr) {
 			c.each = std::strtoull(mb, nullptr, 10) << 20u;
 		}
-		if (const char* mb = std::getenv("KYTY_BUFFER_PROBE_SKIP_MB"); mb != nullptr) {
+		if (const char* mb = KYTY_ENV("KYTY_BUFFER_PROBE_SKIP_MB"); mb != nullptr) {
 			c.skip = std::strtoull(mb, nullptr, 10) << 20u;
 		}
 		c.trigger = trigger;
@@ -602,7 +660,7 @@ void BufferProbeAfterDispatch(RenderContext& context, uint64_t hash, const Prepa
 	// once the file exists reads back the ranges it lists ("<hex address>+<hex bytes>" per line),
 	// e.g. ones computed from the first capture; files bp_99_*.
 	if (state.done) {
-		static const char* ranges_file = std::getenv("KYTY_BUFFER_PROBE_RANGES_FILE");
+		static const char* ranges_file = KYTY_ENV("KYTY_BUFFER_PROBE_RANGES_FILE");
 		std::error_code    error;
 		if (ranges_file == nullptr || !state.written || state.second ||
 		    !std::filesystem::exists(ranges_file, error)) {

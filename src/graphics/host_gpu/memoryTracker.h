@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_MEMORYTRACKER_H_
 
 #include "common/assert.h"
+#include "common/cachedGetenv.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/pageManager.h"
@@ -26,19 +27,19 @@ namespace Libs::Graphics {
 
 // A/B switch for the clean-region skip (KYTY_TRACKER_SKIP_CLEAN=0 disables it).
 inline const bool g_tracker_skip_clean =
-    std::getenv("KYTY_TRACKER_SKIP_CLEAN") == nullptr || std::getenv("KYTY_TRACKER_SKIP_CLEAN")[0] == '1';
+    KYTY_ENV("KYTY_TRACKER_SKIP_CLEAN") == nullptr || KYTY_ENV("KYTY_TRACKER_SKIP_CLEAN")[0] == '1';
 
 // A/B switch for the per-region bitmap fast path (KYTY_TRACKER_BITMAP=0 disables it).
 inline const bool g_tracker_bitmap =
-    std::getenv("KYTY_TRACKER_BITMAP") == nullptr || std::getenv("KYTY_TRACKER_BITMAP")[0] == '1';
+    KYTY_ENV("KYTY_TRACKER_BITMAP") == nullptr || KYTY_ENV("KYTY_TRACKER_BITMAP")[0] == '1';
 
 // A/B switch for the dirty-region walk of read-only uploads (KYTY_TRACKER_DIRTY_WALK=0 disables
 // it): a read-only sync whose regions all exist visits only the regions the bitmap marks
 // CPU-dirty, instead of loading every region of the range. The game binds heap-wide V#s (up to
 // 2.7 GB, ~700 regions) many times a draw; one dirty region anywhere sent each of those through
 // every region (~0.3 us a sync, 27 syncs a draw at the Leap Attack prompt).
-inline const bool g_tracker_dirty_walk = std::getenv("KYTY_TRACKER_DIRTY_WALK") == nullptr ||
-                                         std::getenv("KYTY_TRACKER_DIRTY_WALK")[0] == '1';
+inline const bool g_tracker_dirty_walk = KYTY_ENV("KYTY_TRACKER_DIRTY_WALK") == nullptr ||
+                                         KYTY_ENV("KYTY_TRACKER_DIRTY_WALK")[0] == '1';
 
 // Which path the last ForEachUploadRange on this thread took (KYTY_SYNC_STATS): 0 clean hint,
 // 1 dirty-region walk, 2 full read-only walk, 3 written.
@@ -199,8 +200,9 @@ public:
 		}
 	}
 	// Removes protection from a range and flushes GPU-owned data when required.
+	// w240: `ahead` more pages may be opened with it (one page, inside one region; see AheadPages).
 	template <typename Flush>
-	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush) noexcept {
+	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush, size_t ahead = 0) noexcept {
 		static_assert(std::is_invocable_v<Flush&>);
 		CheckNotInUploadCallback();
 
@@ -212,6 +214,16 @@ public:
 				std::scoped_lock lock(manager->lock);
 				if (manager->IsModified<DirtySource::Gpu>(offset, bytes)) {
 					return true;
+				}
+				if (ahead != 0) {
+					const auto page  = (manager->GetCpuAddr() + offset) & ~(TRACKER_PAGE_SIZE - 1);
+					const auto pages = manager->AheadPages(page, ahead);
+					manager->ChangeState<DirtySource::Cpu, true>(page, (pages + 1) * TRACKER_PAGE_SIZE);
+					g_fault_ahead_stats.opened.fetch_add(pages, std::memory_order_relaxed);
+					if (FaultAheadCheck() != 0) {
+						manager->CheckAhead(page, pages);
+					}
+					return false;
 				}
 				manager->NoteCpuWrite(manager->GetCpuAddr() + offset, bytes);
 				manager->ChangeState<DirtySource::Cpu, true>(manager->GetCpuAddr() + offset, bytes);

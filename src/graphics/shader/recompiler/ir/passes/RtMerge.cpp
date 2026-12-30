@@ -1,8 +1,16 @@
+#include "common/cachedGetenv.h"
 #include "graphics/shader/recompiler/ir/passes/RtMerge.h"
 
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "graphics/shader/recompiler/frontend/decode/ShaderFunctions.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 
+#include <mutex>
+#include <map>
+#include <set>
+#include <vector>
+#include <tuple>
+#include <cstdio>
 #include <fmt/format.h>
 
 #include <algorithm>
@@ -310,7 +318,19 @@ bool MergeRtCallables(Program& raygen, std::vector<Program>& callables, std::str
 		raygen.scratch_dwords     = std::max(raygen.scratch_dwords, callee.scratch_dwords);
 		raygen.has_address_writes = raygen.has_address_writes || callee.has_address_writes;
 	}
-	if (raygen.info.buffers.size() > ShaderInfo::MaxBuffers || raygen.info.images.size() > ShaderInfo::MaxImages ||
+	// w188: how near the limits; KYTY_RT_TEST_BUFFERS=<n> (a test): as if the limit were n.
+	static const size_t max_buffers = [] {
+		const char* value = KYTY_ENV("KYTY_RT_TEST_BUFFERS");
+		return value != nullptr ? static_cast<size_t>(std::strtoul(value, nullptr, 10)) : static_cast<size_t>(ShaderInfo::MaxBuffers);
+	}();
+	std::fprintf(stderr, "[rt-merge] %016llx: %zu callables, %zu of %zu buffers, %zu of %zu images\n",
+	             static_cast<unsigned long long>(raygen.shader_hash), raygen.rt_modules.size(), raygen.info.buffers.size(), max_buffers,
+	             raygen.info.images.size(), static_cast<size_t>(ShaderInfo::MaxImages));
+	Decoder::RtNoteCrowded(raygen.shader_hash, raygen.info.buffers.size() * 100 > max_buffers * 75 ||
+	                                               raygen.info.images.size() * 100 > ShaderInfo::MaxImages * 75 ||
+	                                               raygen.info.samplers.size() * 100 > ShaderInfo::MaxSamplers * 75 ||
+	                                               raygen.info.sampled_pairs.size() * 100 > ShaderInfo::MaxSampledPairs * 75); // w189
+	if (raygen.info.buffers.size() > max_buffers || raygen.info.images.size() > ShaderInfo::MaxImages ||
 	    raygen.info.samplers.size() > ShaderInfo::MaxSamplers ||
 	    raygen.info.sampled_pairs.size() > ShaderInfo::MaxSampledPairs) {
 		reason = fmt::format("{} buffers, {} images, {} samplers, {} sampled pairs together: above the shader limits",
@@ -340,11 +360,412 @@ void EraseInvalidated(Program& program, const std::unordered_set<const Inst*>& r
 
 } // namespace
 
+// w192: one payload for all ray-tracing shaders and sessions. The hit shaders are the same ones in every split, but
+// each split had its own slot places, its own set of stores worth keeping (what ITS ray generation reads) and its own
+// rarely read slots, so a material was compiled again for each of the four shaders and whenever a target set changed
+// (190 slow libraries in a run, none in two shaders; 520 s of builds with the reflections hidden). These three sets are
+// shared now, only grow, and are kept in _ShaderCache/rt_shared_*.txt. KYTY_RT_SHARED_PAYLOAD=0: each its own.
+struct RtSharedPayload {
+	std::mutex                   mutex;
+	std::map<uint32_t, uint32_t> place;  // slot -> place
+	std::set<uint32_t>           out;    // read by some ray generation after its call
+	std::set<uint32_t>           common; // read by several callables, or written: an argument, never cut as rare
+	static bool On() {
+		static const bool on = [] {
+			const char* value = KYTY_ENV("KYTY_RT_SHARED_PAYLOAD");
+			return value == nullptr || value[0] != '0';
+		}();
+		return on;
+	}
+	static RtSharedPayload& Get() {
+		static RtSharedPayload shared;
+		return shared;
+	}
+	static std::vector<uint32_t> Read(const char* path) {
+		std::vector<uint32_t> result;
+		if (FILE* file = std::fopen(path, "r"); file != nullptr) {
+			uint32_t slot = 0;
+			while (result.size() < 1024u && std::fscanf(file, "%u", &slot) == 1) result.push_back(slot);
+			std::fclose(file);
+		}
+		return result;
+	}
+	template <class Slots> static void Write(const char* path, const Slots& slots) {
+		if (FILE* file = std::fopen(path, "w"); file != nullptr) {
+			for (const auto slot: slots) std::fprintf(file, "%u\n", slot);
+			std::fclose(file);
+		}
+	}
+	static constexpr const char* PlacePath  = "_ShaderCache/rt_shared_place.txt";
+	static constexpr const char* OutPath    = "_ShaderCache/rt_shared_out.txt";
+	static constexpr const char* CommonPath = "_ShaderCache/rt_shared_common.txt";
+
+private:
+	RtSharedPayload() {
+		for (const auto slot: Read(PlacePath)) place.try_emplace(slot, static_cast<uint32_t>(place.size()));
+		for (const auto slot: Read(OutPath)) out.insert(slot);
+		for (const auto slot: Read(CommonPath)) common.insert(slot);
+		std::fprintf(stderr, "[rt-shared-payload] %zu places, %zu read after a call, %zu common\n", place.size(), out.size(), common.size());
+	}
+};
+
+// w165, KYTY_RT_PAYLOAD_PACK=1: the payload is declared with the slots still in use only. NVIDIA's compiler
+// copies a callable's whole incoming payload back at its end: with 364 slots declared and ~130 used, every call
+// loaded some 235 slots nobody uses and stored all 364 (spvsize + nvdisasm, Dec 24: ~600 stack slots in every
+// callable whatever its size). A slot keeps its place for the session, so a new generation reuses the libraries.
+static void PackRtPayload(Program& raygen, std::vector<Program>& callables, std::string& stats) {
+	static const bool pack = [] {
+		const char* value = KYTY_ENV("KYTY_RT_PAYLOAD_PACK");
+		return value != nullptr && value[0] == '1';
+	}();
+	if (!pack) {
+		return;
+	}
+	const auto each = [&](const auto& visit) {
+		const auto walk = [&](Program& program) {
+			for (auto* block: program.blocks) {
+				for (auto& inst: block->Instructions()) {
+					uint32_t slot = 0;
+					if ((inst.GetOpcode() == ValueOpcode::PayloadLoad || inst.GetOpcode() == ValueOpcode::PayloadStore) &&
+					    PayloadSlot(inst, slot)) {
+						visit(inst, slot);
+					}
+				}
+			}
+		};
+		walk(raygen);
+		for (auto& callee: callables) walk(callee);
+	};
+	std::set<uint32_t> used;
+	each([&](Inst&, uint32_t slot) { used.insert(slot); });
+	if (used.empty()) {
+		return;
+	}
+	static std::mutex                                                   mutex;
+	static std::unordered_map<uint64_t, std::map<uint32_t, uint32_t>>  places;
+	const bool                                                          shared = RtSharedPayload::On();
+	std::lock_guard                                                     lock(shared ? RtSharedPayload::Get().mutex : mutex);
+	auto&                                                               place = shared ? RtSharedPayload::Get().place : places[raygen.shader_hash];
+	// w183: the size is part of every callable's code: each step of 8 words compiled all of them again (260-360
+	// libraries, 250-310 s on the one thread the memory left; 80, 120, 128, 136 words within an hour). It grows in
+	// steps of 64, and the places are kept across sessions, so a session starts with what the last one ended with.
+	// KYTY_RT_PAYLOAD_STEPS=0: steps of 8, nothing kept.
+	static const bool steps = [] {
+		const char* value = KYTY_ENV("KYTY_RT_PAYLOAD_STEPS");
+		return value == nullptr || value[0] != '0';
+	}();
+	const auto path = shared ? std::string(RtSharedPayload::PlacePath) : fmt::format("_ShaderCache/rt_payload_{:016x}.txt", raygen.shader_hash);
+	if (steps && place.empty()) {
+		if (FILE* file = std::fopen(path.c_str(), "r"); file != nullptr) {
+			uint32_t slot = 0;
+			while (place.size() < 1024u && std::fscanf(file, "%u", &slot) == 1) {
+				place.try_emplace(slot, static_cast<uint32_t>(place.size()));
+			}
+			std::fclose(file);
+		}
+	}
+	const size_t before = place.size();
+	for (const auto slot: used) {
+		place.try_emplace(slot, static_cast<uint32_t>(place.size()));
+	}
+	if (steps && place.size() != before) {
+		std::vector<uint32_t> order(place.size());
+		for (const auto& [slot, at]: place) order[at] = slot;
+		if (FILE* file = std::fopen(path.c_str(), "w"); file != nullptr) {
+			for (const auto slot: order) std::fprintf(file, "%u\n", slot);
+			std::fclose(file);
+		}
+	}
+	const auto     count = static_cast<uint32_t>(place.size());
+	const uint32_t words = !steps ? (count + 7u) & ~7u : count <= 144u ? 144u : 144u + ((count - 144u + 63u) & ~63u);
+	if (words >= raygen.rt_payload_words) {
+		return;
+	}
+	each([&](Inst& inst, uint32_t slot) { inst.SetArg(0, Value(place.at(slot))); });
+	stats += fmt::format(", packed {} -> {} words", raygen.rt_payload_words, words);
+	raygen.rt_payload_words = words;
+	for (auto& callee: callables) {
+		callee.rt_payload_words = words;
+	}
+}
+
+// w168, KYTY_RT_PAYLOAD_LIVE=1: which payload slots carry anything. A callable leaves its temporaries in the guest's
+// registers; the ray generation shader loads them after the call and stores them again before the next one, so dead
+// code elimination, module by module, sees a use on both sides. Here all modules are walked together, from what has
+// an effect: a slot the ray generation really uses after a call keeps its stores in the callables (and its own, for
+// the lanes that do not call); a slot a callable really uses keeps the ray generation's stores. The rest goes.
+class RtPayloadLiveness {
+	// w193: the slots a program itself uses: what its own effects need, its payload stores aside.
+	static std::set<uint32_t> DirectLoads(Program& program) {
+		std::set<uint32_t> result;
+		std::vector<Inst*> pending;
+		const auto         mark = [&](const Value& value) {
+			auto* inst = value.TryInstruction();
+			if (inst != nullptr && inst->Parent() != nullptr && !inst->live) {
+				inst->live = true;
+				pending.push_back(inst);
+			}
+		};
+		for (auto* block: program.blocks) {
+			for (auto& inst: *block) inst.live = false;
+		}
+		for (auto* block: program.blocks) {
+			for (auto& inst: *block) {
+				if (inst.GetOpcode() == ValueOpcode::PayloadStore) continue;
+				bool root = inst.GetOpcode() != ValueOpcode::PayloadLoad && inst.MayHaveSideEffects();
+				for (const auto& use: inst.Uses()) root |= use.user->Parent() == nullptr;
+				if (root) mark(Value(&inst));
+			}
+		}
+		for (const auto& info: program.block_info) {
+			mark(info.condition);
+			mark(info.indirect_target);
+		}
+		while (!pending.empty()) {
+			auto* inst = pending.back();
+			pending.pop_back();
+			for (size_t arg = 0; arg < inst->NumArgs(); ++arg) mark(inst->Arg(arg));
+			uint32_t slot = 0;
+			if (inst->GetOpcode() == ValueOpcode::PayloadLoad && PayloadSlot(*inst, slot)) result.insert(slot);
+		}
+		return result;
+	}
+	// w193: the rare slots (KYTY_RT_PAYLOAD_RARE below: read by one material of hundreds, the caller's leftovers) are
+	// cut BEFORE the walk. After it they had already kept every callable's store of its temporaries in them, and the
+	// ray generation's loads and stores around the call (171 slots read back, up to 229 with that material).
+	static void CutRareLoads(Program& raygen, std::vector<Program>& callables) {
+		static const bool on = [] {
+			const char* early = KYTY_ENV("KYTY_RT_PAYLOAD_RARE_EARLY");
+			const char* rare  = KYTY_ENV("KYTY_RT_PAYLOAD_RARE");
+			return (early == nullptr || early[0] != '0') && (rare == nullptr || rare[0] != '0');
+		}();
+		if (!on || !RtSharedPayload::On()) {
+			return;
+		}
+		// w194: by the reader, not by how many read it: a material reads 40-53 slots, one to three of 250 read 110-250
+		// (every register, the caller's leftovers). A slot only such ones read is no argument. The rule looks at a
+		// callable's own code only, so it says the same in every target set. (With "read by one callable" two of them
+		// in a set made all their slots arguments: 144 of 144 words.)
+		static const size_t own_limit = [] {
+			const char* value = KYTY_ENV("KYTY_RT_PAYLOAD_OWN_LIMIT");
+			return value != nullptr ? static_cast<size_t>(std::strtoul(value, nullptr, 10)) : static_cast<size_t>(100);
+		}();
+		const auto                      back = DirectLoads(raygen);
+		std::vector<std::set<uint32_t>> own;
+		std::set<uint32_t>              read, rare;
+		size_t                          most = 0;
+		for (auto& callee: callables) {
+			own.push_back(DirectLoads(callee));
+			if (own.back().size() > own_limit) continue;
+			most = std::max(most, own.back().size());
+			read.insert(own.back().begin(), own.back().end());
+		}
+		{
+			// (what an earlier set's normal materials read counts too, so a set without them says the same)
+			auto&           shared = RtSharedPayload::Get();
+			std::lock_guard lock(shared.mutex);
+			const size_t    had = shared.common.size();
+			shared.common.insert(read.begin(), read.end());
+			// w195: what a callable leaves behind counts only where a ray generation uses it itself.
+			const size_t had_out = shared.out.size();
+			shared.out.insert(back.begin(), back.end());
+			if (shared.out.size() != had_out) {
+				std::fprintf(stderr, "[rt-shared-payload] %016llx: %zu more slots a ray generation uses after a call\n",
+				             static_cast<unsigned long long>(raygen.shader_hash), shared.out.size() - had_out);
+				RtSharedPayload::Write(RtSharedPayload::OutPath, shared.out);
+			}
+			if (shared.common.size() != had) RtSharedPayload::Write(RtSharedPayload::CommonPath, shared.common);
+			for (const auto& slots: own) {
+				if (slots.size() <= own_limit) continue;
+				for (const auto slot: slots) {
+					if (!shared.common.contains(slot)) rare.insert(slot);
+				}
+			}
+		}
+		std::fprintf(stderr, "[rt-payload] normal materials read %zu slots together, %zu at most\n", read.size(), most);
+		size_t loads = 0, users = 0;
+		for (size_t i = 0; i < callables.size(); i++) {
+			if (std::ranges::none_of(own[i], [&](uint32_t slot) { return rare.contains(slot); })) continue;
+			std::unordered_set<const Inst*> dropped;
+			for (auto* block: callables[i].blocks) {
+				for (auto& inst: block->Instructions()) {
+					uint32_t slot = 0;
+					if (inst.GetOpcode() == ValueOpcode::PayloadLoad && PayloadSlot(inst, slot) && rare.contains(slot)) {
+						inst.ReplaceUsesWith(Value(0u));
+						dropped.insert(&inst);
+					}
+				}
+			}
+			EraseInvalidated(callables[i], dropped);
+			EliminateDeadCode(callables[i].blocks);
+			loads += dropped.size();
+			users++;
+		}
+		std::fprintf(stderr, "[rt-payload] %016llx: the ray generation itself reads %zu slots back; %zu slots only the leftover readers read cut first (%zu loads in %zu callables)\n",
+		             static_cast<unsigned long long>(raygen.shader_hash), back.size(), rare.size(), loads, users);
+	}
+
+public:
+	static void Run(Program& raygen, std::vector<Program>& callables) {
+		static const bool on = [] {
+			const char* value = KYTY_ENV("KYTY_RT_PAYLOAD_LIVE");
+			return value != nullptr && value[0] == '1';
+		}();
+		if (!on) {
+			return;
+		}
+		// A callable's store of the slot's own loaded value changes nothing.
+		for (auto& callee: callables) {
+			std::unordered_set<const Inst*> same;
+			for (auto* block: callee.blocks) {
+				for (auto& inst: block->Instructions()) {
+					uint32_t slot = 0, from = 0;
+					if (inst.GetOpcode() != ValueOpcode::PayloadStore) continue;
+					if (!PayloadSlot(inst, slot)) return;
+					const auto* source = inst.Arg(1).Resolve().TryInstruction();
+					if (source != nullptr && source->GetOpcode() == ValueOpcode::PayloadLoad && PayloadSlot(*source, from) && from == slot) {
+						inst.Invalidate();
+						same.insert(&inst);
+					}
+				}
+			}
+			EraseInvalidated(callee, same);
+		}
+		CutRareLoads(raygen, callables); // w193
+		std::unordered_map<uint32_t, std::vector<Inst*>> raygen_stores, callable_stores;
+		std::vector<Inst*>                               pending[2]; // 0 the ray generation's, 1 the callables'
+		const auto mark = [&](int side, const Value& value) {
+			auto* inst = value.TryInstruction();
+			if (inst != nullptr && inst->Parent() != nullptr && !inst->live) {
+				inst->live = true;
+				pending[side].push_back(inst);
+			}
+		};
+		const auto collect = [&](Program& program, int side) {
+			for (auto* block: program.blocks) {
+				for (auto& inst: *block) inst.live = false;
+			}
+			for (auto* block: program.blocks) {
+				for (auto& inst: *block) {
+					uint32_t slot = 0;
+					if (inst.GetOpcode() == ValueOpcode::PayloadStore) {
+						if (!PayloadSlot(inst, slot)) return false;
+						(side == 0 ? raygen_stores : callable_stores)[slot].push_back(&inst);
+					} else if (inst.GetOpcode() == ValueOpcode::PayloadLoad) {
+						if (!PayloadSlot(inst, slot)) return false;
+						for (const auto& use: inst.Uses()) {
+							if (use.user->Parent() == nullptr) mark(side, Value(&inst));
+						}
+					} else {
+						bool root = inst.MayHaveSideEffects();
+						for (const auto& use: inst.Uses()) root |= use.user->Parent() == nullptr;
+						if (root) mark(side, Value(&inst));
+					}
+				}
+			}
+			for (const auto& info: program.block_info) {
+				mark(side, info.condition);
+				mark(side, info.indirect_target);
+			}
+			return true;
+		};
+		if (!collect(raygen, 0)) return;
+		for (auto& callee: callables) {
+			if (!collect(callee, 1)) return;
+		}
+		std::unordered_set<uint32_t> out, in; // used after a call; used by a callable
+		const auto keep = [&](std::unordered_map<uint32_t, std::vector<Inst*>>& stores, int side, uint32_t slot) {
+			for (auto* store: stores[slot]) mark(side, Value(store));
+		};
+		std::set<uint32_t> used_back; // w195
+		// w196 (GPT, 12-25: one callable's output can be the next one's input without the ray generation using it):
+		// KYTY_RT_PAYLOAD_HANDON=1 keeps those stores, as the guest's registers would. [rt-handon] names the slots.
+		static const bool hand_on = [] {
+			const char* value = KYTY_ENV("KYTY_RT_PAYLOAD_HANDON");
+			return value != nullptr && value[0] == '1';
+		}();
+		const bool only_used = RtSharedPayload::On() && !hand_on && !(KYTY_ENV("KYTY_RT_PAYLOAD_RARE_EARLY") != nullptr);
+		if (RtSharedPayload::On()) { // w192: what any ray generation reads back stays in every callable
+			auto&           shared = RtSharedPayload::Get();
+			std::lock_guard lock(shared.mutex);
+			for (const auto slot: shared.out) keep(callable_stores, 1, slot);
+			used_back = shared.out;
+		}
+		while (!pending[0].empty() || !pending[1].empty()) {
+			const int side = pending[0].empty() ? 1 : 0;
+			auto*     inst = pending[side].back();
+			pending[side].pop_back();
+			for (size_t arg = 0; arg < inst->NumArgs(); ++arg) mark(side, inst->Arg(arg));
+			uint32_t slot = 0;
+			if (inst->GetOpcode() != ValueOpcode::PayloadLoad || !PayloadSlot(*inst, slot)) continue;
+			if (side == 0 && out.insert(slot).second) {
+				// w195: a slot the ray generation only hands on to the next call (one material's leftovers reaching the
+				// next) is no result: the callables do not store it, and it keeps the caller's value (CutRtPayload).
+				if (!only_used || used_back.contains(slot)) keep(callable_stores, 1, slot);
+				keep(raygen_stores, 0, slot);
+			} else if (side == 1 && in.insert(slot).second) {
+				keep(raygen_stores, 0, slot);
+			}
+		}
+		if (RtSharedPayload::On()) {
+			std::string slots;
+			size_t      count = 0;
+			for (const auto slot: std::set<uint32_t>(out.begin(), out.end())) {
+				if (used_back.contains(slot) || !callable_stores.contains(slot)) continue;
+				size_t readers = 0, writers = 0;
+				for (auto& callee: callables) {
+					bool reads = false, writes = false;
+					for (auto* block: callee.blocks) {
+						for (auto& inst: *block) {
+							uint32_t at = 0;
+							if (inst.GetOpcode() == ValueOpcode::PayloadLoad && inst.live && PayloadSlot(inst, at)) reads |= at == slot;
+							if (inst.GetOpcode() == ValueOpcode::PayloadStore && PayloadSlot(inst, at)) writes |= at == slot;
+						}
+					}
+					readers += reads ? 1u : 0u;
+					writers += writes ? 1u : 0u;
+				}
+				slots += fmt::format(" {}:{}r/{}w", slot, readers, writers);
+				count++;
+			}
+			std::fprintf(stderr, "[rt-handon] %016llx: %zu callables, %zu slots go from one call to the next only (%s):%s\n",
+			             static_cast<unsigned long long>(raygen.shader_hash), callables.size(), count, only_used ? "not stored" : "stored", slots.c_str());
+		}
+		const size_t before_in = raygen_stores.size(), before_out = callable_stores.size();
+		const auto   sweep     = [&](Program& program) {
+			std::unordered_set<const Inst*> dropped;
+			for (auto* block: program.blocks) {
+				for (auto& inst: block->Instructions()) {
+					if (inst.GetOpcode() == ValueOpcode::PayloadStore && !inst.live) {
+						inst.Invalidate();
+						dropped.insert(&inst);
+					}
+				}
+			}
+			EraseInvalidated(program, dropped);
+			EliminateDeadCode(program.blocks);
+		};
+		sweep(raygen);
+		for (auto& callee: callables) sweep(callee);
+		std::string line;
+		for (const auto slot: std::set<uint32_t>(in.begin(), in.end())) line += fmt::format(" {}", slot);
+		line += " | after a call:";
+		for (const auto slot: std::set<uint32_t>(out.begin(), out.end())) line += fmt::format(" {}", slot);
+		std::fprintf(stderr, "[rt-payload-live] stored by the ray generation %zu, by callables %zu slots; really used by callables %zu, after a call %zu:%s\n",
+		             before_in, before_out, in.size(), out.size(), line.c_str());
+	}
+};
+
 void CutRtPayload(Program& raygen, std::vector<Program>& callables, std::string& stats) {
+	RtPayloadLiveness::Run(raygen, callables); // w168
 	std::unordered_set<uint32_t> read_slots;
 	std::unordered_set<uint32_t> written_slots;
 	size_t                       identity_stores = 0;
+	// w155: which callables read how much of the payload ([rt-payload]).
+	std::unordered_map<uint32_t, uint32_t>                     readers;
+	std::vector<std::tuple<size_t, size_t, size_t, uint64_t>> loads_of; // loads, stores, index, address
 	for (auto& callee: callables) {
+		std::unordered_set<uint32_t> own_reads, own_writes;
 		std::unordered_set<const Inst*> removed;
 		for (auto* block: callee.blocks) {
 			for (auto& inst: block->Instructions()) {
@@ -369,14 +790,79 @@ void CutRtPayload(Program& raygen, std::vector<Program>& callables, std::string&
 				uint32_t slot = 0;
 				if (inst.GetOpcode() == ValueOpcode::PayloadLoad && PayloadSlot(inst, slot)) {
 					read_slots.insert(slot);
+					if (own_reads.insert(slot).second) readers[slot]++;
 				} else if (inst.GetOpcode() == ValueOpcode::PayloadStore && PayloadSlot(inst, slot)) {
 					written_slots.insert(slot);
+					own_writes.insert(slot);
 				} else if (inst.GetOpcode() == ValueOpcode::PayloadStore || inst.GetOpcode() == ValueOpcode::PayloadLoad) {
 					stats = "a payload slot is not an immediate: not cut";
 					return;
 				}
 			}
 		}
+		loads_of.emplace_back(own_reads.size(), own_writes.size(), loads_of.size(), callee.rt_code_address);
+	}
+	{
+		std::sort(loads_of.rbegin(), loads_of.rend());
+		std::string line = "[rt-payload] loads/stores per callable:";
+		for (size_t i = 0; i < loads_of.size(); i++) {
+			if (i < 14 || i % 16 == 0) {
+				line += fmt::format(" #{}:{}/{}@{:x}", i, std::get<0>(loads_of[i]), std::get<1>(loads_of[i]), std::get<3>(loads_of[i]));
+			}
+		}
+		line += " | slots read by at least n callables:";
+		for (const uint32_t n: {1u, 2u, 3u, 5u, 10u, 20u, 50u, 100u}) {
+			size_t count = 0;
+			for (const auto& [slot, users]: readers) count += users >= n ? 1u : 0u;
+			line += fmt::format(" {}:{}", n, count);
+		}
+		std::fprintf(stderr, "%s\n", line.c_str());
+	}
+	// w156: one material of about 300 read 246 slots, the other ones 125 together: every ray stored 314 registers
+	// for it at each call. The slots only one callable reads and none writes are the caller's temporaries, no
+	// argument of the call: they read as 0 there, as an unwritten register does. KYTY_RT_PAYLOAD_RARE=0: as before.
+	static const bool cut_rare = [] {
+		const char* value = KYTY_ENV("KYTY_RT_PAYLOAD_RARE");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (cut_rare && callables.size() >= 20 && !RtSharedPayload::On()) { // (w194: CutRareLoads)
+		std::unordered_set<uint32_t> rare;
+		for (const auto& [slot, users]: readers) {
+			if (users == 1 && !written_slots.contains(slot)) rare.insert(slot);
+		}
+		if (RtSharedPayload::On()) { // w192
+			auto&           shared = RtSharedPayload::Get();
+			std::lock_guard lock(shared.mutex);
+			const size_t    had = shared.common.size();
+			for (const auto& [slot, users]: readers) {
+				if (!rare.contains(slot)) shared.common.insert(slot);
+			}
+			if (shared.common.size() != had) RtSharedPayload::Write(RtSharedPayload::CommonPath, shared.common);
+			std::erase_if(rare, [&](uint32_t slot) { return shared.common.contains(slot); });
+		}
+		size_t loads = 0, users = 0;
+		for (auto& callee: callables) {
+			std::unordered_set<const Inst*> dropped;
+			for (auto* block: callee.blocks) {
+				for (auto& inst: block->Instructions()) {
+					uint32_t slot = 0;
+					if (inst.GetOpcode() == ValueOpcode::PayloadLoad && PayloadSlot(inst, slot) && rare.contains(slot)) {
+						inst.ReplaceUsesWith(Value(0u));
+						dropped.insert(&inst);
+					}
+				}
+			}
+			if (!dropped.empty()) {
+				loads += dropped.size();
+				users++;
+				EliminateDeadCode(callee.blocks);
+			}
+		}
+		std::string line;
+		for (const auto slot: std::set<uint32_t>(rare.begin(), rare.end())) line += fmt::format(" {}", slot);
+		for (const auto slot: rare) read_slots.erase(slot);
+		std::fprintf(stderr, "[rt-payload] %zu slots read by one callable only read as 0 there (%zu loads in %zu callables), %zu left:%s\n",
+		             rare.size(), loads, users, read_slots.size(), line.c_str());
 	}
 	// The ray generation side: the values stored before the call (per slot) stand in for the loads
 	// after it of the slots no callable writes. Lanes that do not call keep what they stored, so a
@@ -442,6 +928,7 @@ void CutRtPayload(Program& raygen, std::vector<Program>& callables, std::string&
 	stats = fmt::format("payload cut: {} call(s), callables read {} / write {} slots, {} identity stores dropped, "
 	                    "ray generation stores {} and loads {} slots",
 	                    calls, read_slots.size(), written_slots.size(), identity_stores, kept_stores, kept_loads);
+	PackRtPayload(raygen, callables, stats);
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

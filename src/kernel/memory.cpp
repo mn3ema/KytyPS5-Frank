@@ -1,4 +1,5 @@
 #include "kernel/memory.h"
+#include "common/cachedGetenv.h"
 #include "loader/systemContent.h"
 
 #include "common/assert.h"
@@ -6,6 +7,10 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
+#include "common/floorStats.h"
+#include "common/protectStats.h"
+#include "graphics/host_gpu/renderer/cleanStamp.h"
+#include "graphics/host_gpu/renderer/sliceDiag.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
@@ -151,6 +156,7 @@ static void MapGpuRange(uint64_t vaddr, uint64_t size) {
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
 		return;
 	}
+	Graphics::CleanStamp::BumpAll(); // v495 W4
 	const auto begin = CostNowNs();
 	GetGpuResources().MapMemory(vaddr, size);
 	t_gpu_map_ns += CostNowNs() - begin;
@@ -160,6 +166,7 @@ void PrepareGpuUnmap(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
 	if (g_gpu_resources == nullptr || ranges.empty()) {
 		return;
 	}
+	Graphics::CleanStamp::BumpAll(); // v495 W4
 	const auto begin = CostNowNs();
 	g_gpu_resources->UnmapMemoryRanges(ranges);
 	t_gpu_unmap_ns += CostNowNs() - begin;
@@ -171,6 +178,7 @@ static void UnmapGpuRange(uint64_t vaddr, uint64_t size) {
 	}
 	const auto begin = CostNowNs();
 	GetGpuResources().UnmapMemory(vaddr, size);
+	Graphics::CleanStamp::BumpAll(); // v495 W4
 	t_gpu_unmap_ns += CostNowNs() - begin;
 	t_gpu_unmaps++;
 }
@@ -183,7 +191,7 @@ static void UnmapGpuRange(uint64_t vaddr, uint64_t size) {
 // 3f3825158 / e6dfd8e6b).
 static bool RemapTrackerProtectionEnabled() {
 	static const bool enabled = [] {
-		const auto* value = std::getenv("KYTY_REMAP_TRACKER_PROTECTION");
+		const auto* value = KYTY_ENV("KYTY_REMAP_TRACKER_PROTECTION");
 		return value == nullptr || !(value[0] == '0' && value[1] == '\0');
 	}();
 	return enabled;
@@ -406,7 +414,7 @@ private:
 // address-space queries, while maps, unmaps and guest mprotect still wait for them).
 static bool AddressSpaceSharedProtect() {
 	static const bool on = [] {
-		const char* value = std::getenv("KYTY_ADDRESS_SPACE_SHARED");
+		const char* value = KYTY_ENV("KYTY_ADDRESS_SPACE_SHARED");
 		return value == nullptr || value[0] != '0';
 	}();
 	return on;
@@ -444,6 +452,12 @@ public:
 		m_mutex.SetWhere(where);
 	}
 	~DiagLockGuard() { m_mutex.unlock(); }
+	// For a slow host call in the middle (w247); locked again before the guard goes.
+	void Unlock() { m_mutex.unlock(); }
+	void Lock(const char* where) {
+		m_mutex.lock();
+		m_mutex.SetWhere(where);
+	}
 	DiagLockGuard(const DiagLockGuard&)            = delete;
 	DiagLockGuard& operator=(const DiagLockGuard&) = delete;
 
@@ -812,7 +826,7 @@ public:
 		// below ran under the lock at ~4 us a call (the helicopter cut, 2026-10-09).
 		// KYTY_CLAMP_SPANS=0 walks the ranges as before.
 		static const bool spans = [] {
-			const char* value = std::getenv("KYTY_CLAMP_SPANS");
+			const char* value = KYTY_ENV("KYTY_CLAMP_SPANS");
 			return value == nullptr || value[0] != '0';
 		}();
 		if (spans && IncrementalSpans()) {
@@ -952,7 +966,7 @@ private:
 	// KYTY_CLAMP_INCREMENTAL=0: rebuild every span after each coverage change, as before.
 	static bool IncrementalSpans() {
 		static const bool enabled = [] {
-			const char* value = std::getenv("KYTY_CLAMP_INCREMENTAL");
+			const char* value = KYTY_ENV("KYTY_CLAMP_INCREMENTAL");
 			return value == nullptr || value[0] != '0';
 		}();
 		return enabled;
@@ -1442,7 +1456,7 @@ static std::recursive_mutex g_memory_operation_mutex;
 // that ([mem-lock] lines, the first 256), naming the function that held it.
 static uint32_t MemLockLogMs() {
 	static const uint32_t ms = [] {
-		const char* value = std::getenv("KYTY_MEMLOCK_LOG");
+		const char* value = KYTY_ENV("KYTY_MEMLOCK_LOG");
 		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
 	}();
 	return ms;
@@ -1604,6 +1618,7 @@ uint64_t StartGpuBufferReadback(uint64_t vaddr, uint64_t size) {
 		return 0;
 	}
 	DrawPipeDrainForGpuState();
+	Graphics::SliceDiag::NoteRead(vaddr, size); // v488
 	return GetGpuResources().GetBufferCache().StartSrtReadback(vaddr, size);
 }
 
@@ -1613,6 +1628,7 @@ uint32_t PeekGpuDword(uint64_t vaddr) {
 		return 0;
 	}
 	DrawPipeDrainForGpuState();
+	Graphics::SliceDiag::NoteRead(vaddr, sizeof(uint32_t)); // v488
 	return GetGpuResources().GetBufferCache().PeekDword(vaddr);
 }
 
@@ -1631,6 +1647,7 @@ bool IsGpuBufferWritten(uint64_t vaddr, uint64_t size) {
 		return false;
 	}
 	DrawPipeDrainForGpuState();
+	Graphics::SliceDiag::NoteRead(vaddr, size); // v488
 	return GetGpuResources().GetBufferCache().HasGpuDirtyBytes(vaddr, size);
 }
 
@@ -1642,8 +1659,17 @@ bool IsGpuBufferPending(uint64_t vaddr, uint64_t size) {
 		return IsGpuBufferWritten(vaddr, size);
 	}
 	DrawPipeDrainForGpuState();
+	Graphics::SliceDiag::NoteRead(vaddr, size); // v488
 	auto& buffers = GetGpuResources().GetBufferCache();
 	return buffers.HasGpuDirtyBytes(vaddr, size) || buffers.HasPendingDownload(vaddr, size);
+}
+
+bool IsGpuBufferDownloading(uint64_t vaddr, uint64_t size) {
+	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size) || t_gpu_read_delegate ||
+	    !Graphics::GuestGpu::IsGpuThread()) {
+		return false;
+	}
+	return GetGpuResources().GetBufferCache().HasPendingDownload(vaddr, size);
 }
 
 void SetGpuReadDelegate(bool delegate) {
@@ -1666,6 +1692,7 @@ static bool MaybeGpuDirtyForClean(uint64_t vaddr, uint64_t size) {
 		return true;
 	}
 	DrawPipeDrainForGpuState();
+	Graphics::SliceDiag::NoteRead(vaddr, size); // v488
 	return buffers.HasGpuDirtyBytes(vaddr, size) || buffers.HasPendingDownload(vaddr, size);
 }
 
@@ -1676,6 +1703,10 @@ const uint8_t* FindGpuCleanBacking(uint64_t vaddr, uint64_t size) {
 	return g_guest_address_space->FindBacking(vaddr, size);
 }
 
+const uint8_t* FindBackingUnchecked(uint64_t vaddr, uint64_t size) {
+	return g_guest_address_space != nullptr ? g_guest_address_space->FindBacking(vaddr, size) : nullptr;
+}
+
 bool TryReadGpuCleanBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return !MaybeGpuDirtyForClean(vaddr, size) && TryReadBacking(vaddr, data, size);
 }
@@ -1684,6 +1715,17 @@ bool TryReadCleanFaultingBytes(uint64_t fault_vaddr, uint64_t vaddr, void* data,
 	return g_gpu_resources != nullptr &&
 	       g_gpu_resources->CanServeCleanRead(fault_vaddr, vaddr, size) &&
 	       TryReadBacking(vaddr, data, size);
+}
+
+const uint8_t* FindCleanWatchedBacking(uint64_t vaddr, uint64_t size) {
+	if (g_gpu_resources == nullptr || g_guest_address_space == nullptr) {
+		return nullptr;
+	}
+	if (!g_gpu_resources->CanServeCleanRead(vaddr, vaddr, size) &&
+	    !g_gpu_resources->CanServeCleanRead(vaddr + size - 1, vaddr, size)) {
+		return nullptr;
+	}
+	return g_guest_address_space->FindBacking(vaddr, size);
 }
 
 int TryLiftCleanFaultingPage(uint64_t fault_vaddr) noexcept {
@@ -1704,7 +1746,7 @@ uint64_t TryClampRangeSize(uint64_t vaddr, uint64_t size) {
 	};
 	// KYTY_CLAMP_CACHE=0 walks the ranges every time, as before.
 	static const bool cached = [] {
-		const char* value = std::getenv("KYTY_CLAMP_CACHE");
+		const char* value = KYTY_ENV("KYTY_CLAMP_CACHE");
 		return value == nullptr || value[0] != '0';
 	}();
 	// 1024 entries (64 before): a frame binds thousands of distinct ranges.
@@ -1714,7 +1756,7 @@ uint64_t TryClampRangeSize(uint64_t vaddr, uint64_t size) {
 	// saw once and voids only the answers they touch (v146 walked them again for every query:
 	// the same ~25 % of the GPU thread, 10-26 05:44 profile).
 	static const bool ring = [] {
-		const char* value = std::getenv("KYTY_CLAMP_RING");
+		const char* value = KYTY_ENV("KYTY_CLAMP_RING");
 		return value == nullptr || value[0] != '0';
 	}();
 	thread_local uint64_t seen = 0;
@@ -1743,8 +1785,8 @@ uint64_t TryClampRangeSize(uint64_t vaddr, uint64_t size) {
 	}
 	// KYTY_CLAMP_SNAPSHOT=0: the locked lookup, as before.
 	static const bool snapshot = [] {
-		const char* value  = std::getenv("KYTY_CLAMP_SNAPSHOT");
-		const char* spans  = std::getenv("KYTY_CLAMP_SPANS");
+		const char* value  = KYTY_ENV("KYTY_CLAMP_SNAPSHOT");
+		const char* spans  = KYTY_ENV("KYTY_CLAMP_SPANS");
 		return (value == nullptr || value[0] != '0') && (spans == nullptr || spans[0] != '0');
 	}();
 	const auto clamped_size = snapshot ? g_virtual_ranges->ClampRangeSizeSnapshot(vaddr, size)
@@ -2283,7 +2325,7 @@ void PhysicalMemory::ReclaimAutomatic(uint64_t start, uint64_t size) {
 
 int PhysicalMemory::UnmapIndexMode() {
 	static const int mode = [] {
-		const char* value = std::getenv("KYTY_UNMAP_INDEX");
+		const char* value = KYTY_ENV("KYTY_UNMAP_INDEX");
 		if (value == nullptr) {
 			return 1;
 		}
@@ -5357,7 +5399,7 @@ int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
 	// (PrepareGpuUnmap), instead of one trip per entry: a batch of 512 unmaps spent 46 of its 58 ms
 	// in those trips (cutscene, 2026-10-18). KYTY_BATCHMAP_GPU_UNMAP=0: one trip per entry.
 	static const bool batch_gpu_unmap = [] {
-		const char* value = std::getenv("KYTY_BATCHMAP_GPU_UNMAP");
+		const char* value = KYTY_ENV("KYTY_BATCHMAP_GPU_UNMAP");
 		return value == nullptr || value[0] != '0';
 	}();
 	std::vector<std::pair<uint64_t, uint64_t>> run_ranges;

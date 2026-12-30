@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_RTDRAWLOG_H_
 
 #include <cstdint>
+#include "common/cachedGetenv.h"
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -18,7 +19,7 @@ namespace Libs::Graphics::RtDrawLog {
 
 inline uint64_t Address() {
 	static const uint64_t address = [] {
-		const char* value = std::getenv("KYTY_RT_DRAWLOG");
+		const char* value = KYTY_ENV("KYTY_RT_DRAWLOG");
 		return value != nullptr ? std::strtoull(value, nullptr, 16) : uint64_t {0};
 	}();
 	return address;

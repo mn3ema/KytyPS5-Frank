@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
+#include "common/cachedGetenv.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 
 #include <algorithm>
@@ -537,10 +538,10 @@ static uint32_t LdsPadDwords(uint64_t shader_hash) {
 			uint32_t              dwords = 0;
 			std::vector<uint64_t> hashes;
 		} result;
-		if (const char* value = std::getenv("KYTY_LDS_PAD_DWORDS"); value != nullptr) {
+		if (const char* value = KYTY_ENV("KYTY_LDS_PAD_DWORDS"); value != nullptr) {
 			result.dwords = static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
 		}
-		if (const char* value = std::getenv("KYTY_LDS_PAD_HASHES"); value != nullptr) {
+		if (const char* value = KYTY_ENV("KYTY_LDS_PAD_HASHES"); value != nullptr) {
 			const std::string list(value);
 			size_t            start = 0;
 			while (start < list.size()) {
@@ -612,6 +613,11 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 	access.object_pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, pointer_type, access.object_pointer, variable,
 	                          BufferBindingIndex(state, array_index));
+	// w87: a shared callable's buffer index is from its shader record (RtRecordNonUniform).
+	if (RtRecordNonUniform(state) && GetStorageBufferNonUniform()) {
+		access.non_uniform = true;
+		MarkRtNonUniform(state, access.object_pointer, spv::CapabilityStorageBufferArrayNonUniformIndexing);
+	}
 	access.byte_offset = MemoryByteOffset(state, array_index);
 	if (state.emitting_write && mem.kind == IR::ResourceKind::Buffer &&
 	    state.program.bindings.write_tracking && mem.resource < state.program.info.buffers.size() &&
@@ -631,7 +637,7 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 	// storage buffers, or reading zero through a null descriptor, in the ray-tracing stages (the
 	// device losses that read at 0x0: g443b, g443c, g443o). KYTY_RT_DEVICE_BOUNDS=1: as before.
 	static const bool rt_device_bounds = [] {
-		const char* value = std::getenv("KYTY_RT_DEVICE_BOUNDS");
+		const char* value = KYTY_ENV("KYTY_RT_DEVICE_BOUNDS");
 		return value != nullptr && value[0] == '1';
 	}();
 	access.device_bounded =
@@ -788,6 +794,9 @@ uint32_t EmitStorageBufferElementPointer(EmitterState& state,
 	const auto pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, pointer_type, pointer, access.object_pointer,
 	                          ConstantU32(state, 0), index);
+	if (access.non_uniform) {
+		state.builder.AddAnnotation(spv::OpDecorate, pointer, spv::DecorationNonUniform); // w87
+	}
 	return pointer;
 }
 

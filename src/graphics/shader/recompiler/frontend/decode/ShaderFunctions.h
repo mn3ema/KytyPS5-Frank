@@ -1,6 +1,7 @@
 #ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_SHADERFUNCTIONS_H_
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_SHADERFUNCTIONS_H_
 
+#include "graphics/shader/recompiler/ir/RtCallable.h"
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -33,8 +34,8 @@ bool InlineShaderFunctions(std::span<const uint32_t> code, uint64_t base,
 // (s_setpc_b64 of the return pair) replaced by s_endpgm. A target's callable index is its position.
 struct ShaderCallSplit {
 	struct Target {
-		uint64_t              address = 0;
-		std::vector<uint32_t> code;
+		uint64_t   address = 0;
+		IR::RtCode code; // w216: shared
 	};
 	uint32_t              call_pc    = 0; // byte offset of the call in main_code
 	uint32_t              source_reg = 0; // SGPR pair with the target address
@@ -45,10 +46,37 @@ struct ShaderCallSplit {
 	// to them call nothing); the first one's reason.
 	uint32_t              skipped_targets = 0;
 	std::string           skipped_reason;
+	// w57: each target's code as read (before its returns became s_endpgm), parallel to targets: a
+	// later split with this one as `previous` reads that many words and compares, instead of
+	// decoding the function again.
+	using RawCode = IR::RtCode; // w216: the words themselves
+	std::vector<RawCode>  raw;
+	// w164: the targets left out, with the words their decoding read. While those words read the same, a later
+	// split leaves them out again without decoding: with ~95 of them (code the game has not loaded, found or
+	// not from start to start) every refresh took 40 ms on the GPU thread, two a second, in half the runs.
+	struct BadTarget {
+		uint64_t    address = 0;
+		RawCode     raw;
+		std::string reason;
+	};
+	std::vector<BadTarget> bad;
 };
+// previous (w57): an earlier split of the same shader: a target at the same address whose code
+// reads the same is taken from it without decoding (~60 ms for e6d76d24's 236 targets otherwise).
+// w217: what the thread's last split spent its time on (us), and on how much.
+struct SplitTimes {
+	double   analysis = 0, resolve = 0, table_read = 0, known_read = 0, decode = 0;
+	uint32_t resolve_reads = 0, table_words = 0, known = 0, known_changed = 0, bad = 0, bad_changed = 0, kept = 0 /* w218 */, decoded = 0, decoded_bad = 0;
+	uint64_t known_words = 0;
+	double   worst_read = 0;
+	uint64_t worst_address = 0;
+	uint32_t worst_words = 0;
+};
+SplitTimes& LastSplitTimes();
 bool SplitShaderCalls(std::span<const uint32_t> code, uint64_t base,
                       std::span<const uint32_t> user_data, const ShaderCodeReader& read,
-                      uint32_t wave_size, ShaderCallSplit& split, std::string& reason);
+                      uint32_t wave_size, ShaderCallSplit& split, std::string& reason,
+                      const ShaderCallSplit* previous = nullptr);
 
 // InlineShaderFunctions for a caller that expands the same shaders over and over (the pipeline
 // cache, once per dispatch). The decoded shader is kept while its code is unchanged, and an
@@ -81,6 +109,19 @@ private:
 	struct Impl;
 	std::unique_ptr<Impl> m_impl;
 };
+
+// w25/w26 (KYTY_RT_BLOCK_CRASHERS): a callable (by IR::RtCodeHash of its code) the driver crashed compiling.
+[[nodiscard]] bool RtCallableBlocked(uint32_t code_hash);
+// w188: left out for this session (it does not translate); a shader's split was refused (taken once).
+void               RtBlockCallable(uint32_t code_hash);
+void               RtNoteRefused(uint64_t shader_hash);
+[[nodiscard]] bool RtTakeRefused(uint64_t shader_hash);
+// w189: the last merged generation of this shader is near the limits of one shader (buffers, images).
+void               RtNoteCrowded(uint64_t shader_hash, bool crowded);
+[[nodiscard]] bool RtIsCrowded(uint64_t shader_hash);
+// w138: the driver crashed compiling it twice: compiled without the driver's optimizer. Blocked only after
+// four strikes (two of them without it).
+[[nodiscard]] bool RtCallableUnoptimized(uint32_t code_hash);
 
 } // namespace Libs::Graphics::ShaderRecompiler::Decoder
 

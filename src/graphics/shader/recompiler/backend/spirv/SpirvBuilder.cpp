@@ -170,6 +170,12 @@ void Builder::AddFunction(std::span<const uint32_t> words) {
 	AppendInstructionWords(m_functions, words.data(), words.size());
 }
 
+void Builder::MoveFunctionTail(size_t start, size_t offset) {
+	EXIT_IF(m_unpatched_phi_incomings != 0 || offset > start || start > m_functions.size());
+	const auto begin = m_functions.begin();
+	std::rotate(begin + static_cast<std::ptrdiff_t>(offset), begin + static_cast<std::ptrdiff_t>(start), m_functions.end());
+}
+
 DeferredPhi Builder::AddDeferredPhi(uint32_t type, uint32_t result, size_t incoming_count) {
 	std::vector<uint32_t> words {spv::OpPhi, type, result};
 	words.resize(words.size() + incoming_count * 2u);

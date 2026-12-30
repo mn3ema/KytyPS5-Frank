@@ -107,6 +107,10 @@ public:
 	[[nodiscard]] Result Convert(const CommandRecorder& command, vk::DeviceAddress args,
 	                             bool pre_barrier = true, bool post_barrier = true);
 
+	// KYTY_EMPTY_DRAWS (emptyDraws.h): the ring of converted commands, 16 bytes each.
+	[[nodiscard]] vk::Buffer                RingHandle() const { return m_commands.Handle(); }
+	[[nodiscard]] static constexpr uint64_t RingBytes() { return uint64_t {Entries} * EntryDwords * 4u; }
+
 private:
 	static constexpr uint32_t Entries     = 4096;
 	static constexpr uint32_t EntryDwords = 4;

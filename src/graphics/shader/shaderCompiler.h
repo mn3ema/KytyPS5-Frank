@@ -20,6 +20,14 @@ struct ShaderParams {
 	uint32_t                  user_data_count = 0;
 	uint64_t                  hash = 0;
 	std::span<const uint32_t> back_code;
+	const uint32_t*           code_copy = nullptr; // w177: see Source()
+
+	// w177: the words to translate: the copy made when the game created the shader, the bytes `hash`
+	// names. `code` is the guest memory itself, which the game may have reused for something else by
+	// the time a draw recorded earlier is translated. Base() stays the guest address.
+	[[nodiscard]] std::span<const uint32_t> Source() const {
+		return code_copy != nullptr ? std::span<const uint32_t>(code_copy, code.size()) : code;
+	}
 
 	[[nodiscard]] uint64_t Base() const {
 		return reinterpret_cast<uint64_t>(code.data());

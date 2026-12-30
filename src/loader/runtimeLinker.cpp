@@ -1,4 +1,5 @@
 #include "loader/runtimeLinker.h"
+#include "common/cachedGetenv.h"
 
 #include "common/assert.h"
 #include "common/common.h"
@@ -17,14 +18,17 @@
 #include "graphics/host_gpu/aftermath.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/faultBench.h"
+#include "graphics/host_gpu/timeline.h" // w238
 #include "kernel/fileSystem.h"
 #include "kernel/guestWait.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
+#include "loader/cleanLoads.h" // w239
 #include "loader/elf.h"
 #include "loader/gamePatch.h"
 #include "loader/guestInstructionPatcher.h"
 #include "loader/jit.h"
+#include "loader/silentVoice.h" // w259
 #include "loader/symbolDatabase.h"
 #include "loader/x64InstructionEmulator.h"
 
@@ -831,10 +835,11 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 		// runs again (before the emulation below, which would leave it faulting every read).
 		if (Libs::LibKernel::Memory::ResolveGpuStaleFault(access, info->access_violation_vaddr)) {
 			guest_wait.SetPrim(Libs::LibKernel::GuestWait::Prim::FaultStale);
+			Libs::Graphics::Timeline::Mark("f-stale", info->access_violation_vaddr, info->exception_address); // w238
 			return true;
 		}
 		static const bool emulate_clean_reads =
-		    std::getenv("KYTY_NO_CLEAN_READ_EMULATION") == nullptr;
+		    KYTY_ENV("KYTY_NO_CLEAN_READ_EMULATION") == nullptr;
 		// v445s (KYTY_FAST_FINISH_CLEANREAD / toggle mode "ffclean", with fastfinish on): a page
 		// with no GPU-written bytes left is lifted instead of serving this one read from the
 		// backing and leaving it to fault at the next one. 2 (KYTY_FAST_FINISH_VERIFY): not
@@ -846,6 +851,7 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 				RecordTrackedFault(info->exception_address, info->access_violation_vaddr, true,
 				                   Libs::Graphics::GuestGpu::IsGpuThread(), elapsed(), false);
 				guest_wait.SetPrim(Libs::LibKernel::GuestWait::Prim::FaultCleanLift);
+				Libs::Graphics::Timeline::Mark("f-lift", info->access_violation_vaddr, info->exception_address); // w238
 				return true;
 			}
 		}
@@ -856,9 +862,11 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 			RecordTrackedFault(info->exception_address, info->access_violation_vaddr, true,
 			                   Libs::Graphics::GuestGpu::IsGpuThread(), elapsed(), true);
 			guest_wait.SetPrim(Libs::LibKernel::GuestWait::Prim::FaultCleanRead);
+			Libs::Graphics::Timeline::Mark("f-clean", info->access_violation_vaddr, info->exception_address); // w238
 			return true;
 		}
 		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
+			Libs::Graphics::Timeline::Mark(access == GpuAccess::Read ? "f-read" : "f-write", info->access_violation_vaddr, info->exception_address); // w238
 			guest_wait.SetPrim(access == GpuAccess::Read ? Libs::LibKernel::GuestWait::Prim::FaultRead
 			                                             : Libs::LibKernel::GuestWait::Prim::FaultWrite);
 			RecordTrackedFault(info->exception_address, info->access_violation_vaddr,
@@ -873,6 +881,44 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 	    Libs::LibKernel::Memory::ResolveQueuedMap(info->access_violation_vaddr)) {
 		return true;
 	}
+#if defined(_WIN32)
+	// w265: a voice reset while the audio thread takes its next buffer: "no data yet" (silentVoice.h).
+	if (info->type == Common::HostException::ExceptionType::AccessViolation && info->access_violation_type == Common::HostException::AccessViolationType::Read &&
+	    info->native_context != nullptr && static_cast<const CONTEXT*>(info->native_context)->R8 - 6u <= 0xffffffffu - 6u) {
+		auto*    context = static_cast<CONTEXT*>(info->native_context);
+		uint64_t rip = info->exception_address, rsp = context->Rsp, rbx = context->Rbx;
+		if (Loader::SilentVoice::NoBufferYet(rip, rsp, rbx, context->R8, [](uint64_t a, uint64_t n) { return IsReadableRange(a, n); })) {
+			static std::atomic<uint32_t> count {0};
+			if (const auto n = ++count; n <= 20u || n % 1000u == 0) {
+				std::fprintf(stderr, "[silent-voice] %u: a voice was reset while the audio thread took its next buffer; no data this time\n", n);
+			}
+			context->Rip = rip;
+			context->Rsp = rsp;
+			context->Rbx = rbx;
+			return true;
+		}
+	}
+	// w259: a voice without samples in the game's audio mixer plays silence instead of closing the game (silentVoice.h).
+	if (info->type == Common::HostException::ExceptionType::AccessViolation && info->access_violation_type == Common::HostException::AccessViolationType::Read &&
+	    info->native_context != nullptr && IsReadableRange(info->exception_address - 0x140, 0x150)) {
+		static const bool silent_voice = [] {
+			const char* value = KYTY_ENV("KYTY_SILENT_VOICE");
+			return value == nullptr || value[0] != '0';
+		}();
+		auto*    context = static_cast<CONTEXT*>(info->native_context);
+		uint64_t r9 = context->R9, rbx = context->Rbx;
+		if (silent_voice && Loader::SilentVoice::Redirect(info->exception_address, r9, rbx)) {
+			static std::atomic<uint32_t> count {0};
+			if (const auto n = ++count; n <= 20u || n % 1000u == 0) {
+				std::fprintf(stderr, "[silent-voice] %u: the audio mixer got a voice without samples (read at 0x%llx); silence instead\n", n,
+				             static_cast<unsigned long long>(info->access_violation_vaddr));
+			}
+			context->R9  = r9;
+			context->Rbx = rbx;
+			return true;
+		}
+	}
+#endif
 	// Report whatever guest context can be read safely before terminating: which guest thread
 	// faulted, the register file, the faulting code bytes and the top of its stack.
 	{
@@ -939,6 +985,72 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 					std::printf("%s %016" PRIx64, (i % 4 == 0) ? "\n " : "", bytes[i]);
 				}
 				std::printf("\n");
+			}
+		}
+		// GTA VI: the objects registers point at, read as C++ objects (their vtable's first entries).
+		const std::pair<const char*, uint64_t> objs[] = {{"rax", info->rax}, {"rbx", info->rbx}, {"rcx", info->rcx},
+		                                                 {"rdx", info->rdx}, {"rsi", info->rsi}, {"rdi", info->rdi},
+		                                                 {"r8", info->r8},   {"r9", info->r9},   {"r12", info->r12},
+		                                                 {"r13", info->r13}, {"r14", info->r14}, {"r15", info->r15}};
+		for (const auto& [name, value]: objs) {
+			if (value <= 0x10000 || !IsReadableRange(value, 64)) continue;
+			const auto* obj = reinterpret_cast<const uint64_t*>(value);
+			std::printf("[%s obj] %016" PRIx64 ":", name, value);
+			for (int i = 0; i < 8; i++) std::printf(" %016" PRIx64, obj[i]);
+			std::printf("\n");
+			const auto vt = obj[0];
+			if (vt > 0x10000 && IsReadableRange(vt, 16 * 8)) {
+				const auto* entries = reinterpret_cast<const uint64_t*>(vt);
+				std::printf("[%s vtable %s]:", name, DescribeCodeAddress(vt).c_str());
+				for (int i = 0; i < 16; i++) {
+					const auto where = DescribeCodeAddress(entries[i]);
+					std::printf(" +%x=%s", i * 8, where.empty() ? "-" : where.c_str());
+				}
+				std::printf("\n");
+			}
+		}
+		// KYTY_FAULT_VTABLES=<hex>[,<hex>...]: print 128 entries of the tables at those offsets in the
+		// first loaded program (eboot.bin), named by code address.
+		if (const char* spec = KYTY_ENV("KYTY_FAULT_VTABLES"); spec != nullptr &&
+		                                                           g_module_range_count.load() > 0) {
+			const auto base = g_module_ranges[0].base;
+			for (const char* q = spec; *q != 0;) {
+				char*      end = nullptr;
+				const auto off = std::strtoull(q, &end, 16);
+				if (end == q) break;
+				const auto addr = base + off;
+				if (IsReadableRange(addr, 128 * 8)) {
+					const auto* entries = reinterpret_cast<const uint64_t*>(addr);
+					std::printf("[table eboot.bin+0x%llx]:", static_cast<unsigned long long>(off));
+					for (int i = 0; i < 128; i++) {
+						const auto where = DescribeCodeAddress(entries[i]);
+						std::printf("%s+%x=%s", (i % 8 == 0) ? "\n " : " ", i * 8, where.empty() ? "-" : where.c_str());
+					}
+					std::printf("\n");
+				}
+				q = (*end == ',') ? end + 1 : end;
+			}
+		}
+		// KYTY_FAULT_HEX=<hex off>:<hex len>[,...]: qwords at those offsets in eboot.bin.
+		if (const char* spec = KYTY_ENV("KYTY_FAULT_HEX"); spec != nullptr && g_module_range_count.load() > 0) {
+			const auto base = g_module_ranges[0].base;
+			for (const char* q = spec; *q != 0;) {
+				char*      end = nullptr;
+				const auto off = std::strtoull(q, &end, 16);
+				if (end == q || *end != ':') break;
+				const char* q2  = end + 1;
+				const auto  len = std::strtoull(q2, &end, 16);
+				if (end == q2) break;
+				const auto addr = base + off;
+				if (IsReadableRange(addr, len)) {
+					const auto* words = reinterpret_cast<const uint64_t*>(addr);
+					std::printf("[hex eboot.bin+0x%llx]:", static_cast<unsigned long long>(off));
+					for (uint64_t i = 0; i < len / 8; i++) {
+						std::printf("%s%016" PRIx64, (i % 4 == 0) ? "\n " : " ", words[i]);
+					}
+					std::printf("\n");
+				}
+				q = (*end == ',') ? end + 1 : end;
 			}
 		}
 		std::fflush(stdout);
@@ -1176,6 +1288,39 @@ static KYTY_MS_ABI uint8_t* TlsMainGetAddr() {
 	return g_tls_cached_main_tcb;
 }
 
+// KYTY_TLS_GS=1 (Windows): guest fs:[0] reads become gs:[TEB TLS slot] reads that hold the
+// thread's TCB, as upstream does. The default call into a handler pushes its return address into
+// the guest's red zone (the 128 bytes below rsp leaf functions use without moving rsp), which
+// corrupted GTA VI's archive decryption.
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+static const DWORD g_tcb_slot = TlsAlloc(); // before main: later slots are not at a fixed TEB offset
+static bool TlsViaGs() {
+	static const bool on = [] {
+		const char* v = KYTY_ENV("KYTY_TLS_GS");
+		return v != nullptr && v[0] == '1' && g_tcb_slot < 64;
+	}();
+	return on;
+}
+static uint32_t TcbGsOffset() {
+	return 0x1480 + 8 * g_tcb_slot;
+}
+#else
+static bool TlsViaGs() {
+	return false;
+}
+static uint32_t TcbGsOffset() {
+	return 0;
+}
+#endif
+
+void RuntimeLinker::BindThreadTcb() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (TlsViaGs() && g_tls_main_program != nullptr) {
+		EXIT_IF(TlsSetValue(g_tcb_slot, TlsMainGetAddr()) == 0);
+	}
+#endif
+}
+
 static void PatchProgram(Program* program, uint64_t address, uint64_t size) {
 	EXIT_IF(program == nullptr);
 	EXIT_IF(program->elf == nullptr);
@@ -1234,12 +1379,21 @@ static void PatchProgram(Program* program, uint64_t address, uint64_t size) {
 			}
 
 			const uint8_t modrm = inst_ptr[3];
-			if (memcmp(inst_ptr, tls_pattern, 3) == 0 && (modrm & 0xc7u) == 0x04u &&
+			// REX.W (0x48: rax..rdi) or REX.W+R (0x4c: r8..r15).
+			const bool rex_r = inst_ptr[0] == tls_pattern[0] && inst_ptr[1] == 0x4Cu && inst_ptr[2] == tls_pattern[2];
+			if ((memcmp(inst_ptr, tls_pattern, 3) == 0 || rex_r) && (modrm & 0xc7u) == 0x04u &&
 			    inst_ptr[4] == tls_pattern[4] &&
 			    memcmp(inst_ptr + 5, zero_displacement, sizeof(zero_displacement)) == 0) {
 				LOGF("Patch tls at addr: [%016" PRIx64 "]\n", reinterpret_cast<uint64_t>(inst_ptr));
 
-				const auto reg = (modrm >> 3u) & 7u;
+				const auto reg = ((modrm >> 3u) & 7u) | (rex_r ? 8u : 0u);
+				if (TlsViaGs()) {
+					inst_ptr[0]         = 0x65; // gs:
+					const auto offset   = TcbGsOffset();
+					std::memcpy(inst_ptr + 5, &offset, sizeof(offset));
+					ptr += prefix_count + 8;
+					continue;
+				}
 				EXIT_NOT_IMPLEMENTED(reg == 4u);
 
 				// A raw scan can encounter a 0x66 in the preceding instruction, so do not
@@ -1520,6 +1674,50 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 		Common::TracePoints::Install(main_program->base_vaddr, main_program->mapped_size,
 		                             main_program->file_name.filename().string().c_str());
 	}
+	// KYTY_RET_AT=<hex off>:<hex bytes>[,...]: where eboot.bin holds those bytes, its first byte becomes a ret
+	// (GTA VI: 8bd3a40:c704250000000021d48b4dc3, the hang watchdog's abort, which fires while the emulator
+	// compiles pipelines; upstream reporters bypassed it the same way).
+	if (const char* spec = KYTY_ENV("KYTY_RET_AT"); spec != nullptr && !m_programs.empty()) {
+		auto*       main_program = m_programs.front();
+		std::string text(spec);
+		size_t      start = 0;
+		while (start < text.size()) {
+			auto end = text.find(',', start);
+			if (end == std::string::npos) end = text.size();
+			const auto item  = text.substr(start, end - start);
+			const auto colon = item.find(':');
+			start            = end + 1;
+			if (colon == std::string::npos) continue;
+			// <off>:<bytes> writes a ret; <off>:<bytes>=<new bytes> writes the new bytes instead.
+			const auto           off = std::strtoull(item.substr(0, colon).c_str(), nullptr, 16);
+			const auto           eq  = item.find('=', colon);
+			const auto           hex = [](const std::string& t) {
+                std::vector<uint8_t> out;
+                for (size_t i = 0; i + 1 < t.size(); i += 2) {
+                    out.push_back(static_cast<uint8_t>(std::strtoul(t.substr(i, 2).c_str(), nullptr, 16)));
+                }
+                return out;
+			};
+			const auto bytes = hex(item.substr(colon + 1, eq == std::string::npos ? std::string::npos : eq - colon - 1));
+			auto       repl  = eq == std::string::npos ? std::vector<uint8_t> {0xc3} : hex(item.substr(eq + 1));
+			if (bytes.empty() || repl.empty() || repl.size() > bytes.size() || off + bytes.size() > main_program->base_size) continue;
+			auto* code = reinterpret_cast<uint8_t*>(main_program->base_vaddr + off);
+			if (std::memcmp(code, bytes.data(), bytes.size()) != 0) {
+				std::printf("[ret-at] eboot.bin+0x%llx: bytes differ, left alone\n", static_cast<unsigned long long>(off));
+				continue;
+			}
+			const auto page = (main_program->base_vaddr + off) & ~static_cast<uint64_t>(0x3fff);
+			Libs::LibKernel::Memory::ProtectGuestMemory(page, 0x8000, Common::VirtualMemory::Mode::ExecuteReadWrite);
+			std::memcpy(code, repl.data(), repl.size());
+			Libs::LibKernel::Memory::ProtectGuestMemory(page, 0x8000, Common::VirtualMemory::Mode::Execute);
+			Common::VirtualMemory::FlushInstructionCache(main_program->base_vaddr + off, 1);
+			std::printf("[ret-at] eboot.bin+0x%llx: patched %zu bytes\n", static_cast<unsigned long long>(off), repl.size());
+		}
+	}
+	if (!m_programs.empty()) {
+		InstallCleanLoads(m_programs.front()->base_vaddr, m_programs.front()->base_size); // w239
+	}
+	BindThreadTcb();
 	if (libc != nullptr && libc->dynamic_info->init_vaddr != 0) {
 		StartModule(libc, 0, nullptr, nullptr);
 	}
@@ -2380,7 +2578,7 @@ void RuntimeLinker::SetupTlsHandler(Program* program) {
 
 	code->SetFunc(TlsMainGetAddr);
 
-	for (uint8_t reg = 1; reg < 8; reg++) {
+	for (uint8_t reg = 1; reg < 16; reg++) { // r8-r15 too (REX.R forms of the fs:[0] read)
 		if (reg == 4) {
 			continue;
 		}

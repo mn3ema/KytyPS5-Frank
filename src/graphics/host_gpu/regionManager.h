@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_REGIONMANAGER_H_
 
 #include "common/assert.h"
+#include "common/cachedGetenv.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/timeline.h"
@@ -115,7 +116,7 @@ inline std::atomic<uint64_t> g_bda_resync_seq {0};
 // address table (ResourceTracking.cpp); the host side of it.
 [[nodiscard]] inline bool G6Compute() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_G6");
+		const char* value = KYTY_ENV("KYTY_G6");
 		return value != nullptr && std::string_view(value).starts_with("compute");
 	}();
 	return enabled;
@@ -135,14 +136,14 @@ inline std::atomic<uint64_t> g_bda_resync_seq {0};
 // stops being hot every 60 s and turns hot again only if it still faults.
 inline bool HotPagesEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_HOT_PAGES");
+		const char* value = KYTY_ENV("KYTY_HOT_PAGES");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
 }
 inline uint32_t HotPageFaults() {
 	static const uint32_t faults = [] {
-		const char* value = std::getenv("KYTY_HOT_PAGE_FAULTS");
+		const char* value = KYTY_ENV("KYTY_HOT_PAGE_FAULTS");
 		const auto  n     = value != nullptr ? std::strtoul(value, nullptr, 10) : 6ul;
 		return static_cast<uint32_t>(n < 2 ? 2 : n > 200 ? 200 : n);
 	}();
@@ -165,8 +166,77 @@ inline void BumpHotGeneration() {
 	}
 }
 
+// w240, KYTY_FAULT_AHEAD=<pages> (0 off): a game thread's write trap also opens the pages that follow
+// it in its 64 KB block, up to the first one that is not plain CPU memory: a page with GPU-written
+// bytes, one an image or a descriptor heap watches too, one with a download on its way. The opened
+// pages count as CPU-written, so their bytes are only uploaded once more than needed.
+// KYTY_FAULT_AHEAD_CHECK=1 looks at every opened page again, 2 counts the page that stopped the run
+// as opened (the check has to report it).
+struct FaultAheadStats {
+	std::atomic<uint64_t> traps {0}, opened {0}, stop_gpu {0}, stop_watch {0}, stop_unclean {0}, checked {0}, wrong {0}, uploaded {0};
+};
+inline FaultAheadStats g_fault_ahead_stats;
+inline uint32_t FaultAheadPages() noexcept {
+	static const uint32_t pages = [] {
+		const char* value = KYTY_ENV("KYTY_FAULT_AHEAD");
+		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) & 63u : 0u;
+	}();
+	return pages;
+}
+inline int FaultAheadCheck() noexcept {
+	static const int mode = [] {
+		const char* value = KYTY_ENV("KYTY_FAULT_AHEAD_CHECK");
+		return value != nullptr ? std::atoi(value) : 0;
+	}();
+	return mode;
+}
+inline bool FaultAheadCounts() noexcept {
+	static const bool on = KYTY_ENV("KYTY_FAULT_AHEAD_STATS") != nullptr;
+	return on;
+}
+
 class RegionManager final {
 public:
+	// Under the lock, for the CPU write of one page (not GPU-dirty): how many of the pages after it,
+	// at most `limit`, can be opened with it.
+	[[nodiscard]] size_t AheadPages(uint64_t vaddr, size_t limit) {
+		const size_t page = (vaddr - m_cpu_addr) / TRACKER_PAGE_SIZE;
+		const size_t end  = std::min<size_t>(TRACKER_REGION_PAGES, page + 1 + limit);
+		size_t       last = page; // the last page worth opening
+		for (size_t p = page + 1; p < end; p++) {
+			if (m_gpu_dirty.Get(p)) {
+				g_fault_ahead_stats.stop_gpu.fetch_add(1, std::memory_order_relaxed);
+				break;
+			}
+			if (m_cpu_dirty.Get(p)) {
+				continue; // open already
+			}
+			if (!PageManager::HasOneWriteWatcher(m_cpu_addr + p * TRACKER_PAGE_SIZE)) {
+				g_fault_ahead_stats.stop_watch.fetch_add(1, std::memory_order_relaxed);
+				break;
+			}
+			last = p;
+		}
+		return last - page;
+	}
+	// Under the lock, after the change: every opened page is CPU-dirty, not GPU-dirty and unwatched.
+	void CheckAhead(uint64_t vaddr, size_t pages) {
+		const size_t page = (vaddr - m_cpu_addr) / TRACKER_PAGE_SIZE;
+		if (FaultAheadCheck() == 2 && page + pages + 1 < TRACKER_REGION_PAGES) {
+			pages++;
+		}
+		for (size_t p = page + 1; p <= page + pages; p++) {
+			g_fault_ahead_stats.checked.fetch_add(1, std::memory_order_relaxed);
+			const auto address = m_cpu_addr + p * TRACKER_PAGE_SIZE;
+			if (!m_cpu_dirty.Get(p) || m_gpu_dirty.Get(p) || PageManager::HasOneWriteWatcher(address)) {
+				if (g_fault_ahead_stats.wrong.fetch_add(1) < 8) {
+					std::fprintf(stderr, "[fault-ahead] WRONG 0x%llx cpu=%d gpu=%d\n", static_cast<unsigned long long>(address),
+					             m_cpu_dirty.Get(p) ? 1 : 0, m_gpu_dirty.Get(p) ? 1 : 0);
+				}
+			}
+		}
+	}
+
 	RegionManager(PageManager& page_manager, uint64_t cpu_addr)
 	    : m_page_manager(page_manager), m_cpu_addr(cpu_addr) {
 		if (m_cpu_addr % TRACKER_REGION_SIZE != 0) {
@@ -338,6 +408,13 @@ public:
 		}
 		RegionBits mask(bits, start, end);
 		if constexpr (source == DirtySource::Cpu && clear) {
+			if (FaultAheadCounts()) { // w240
+				uint64_t pages = 0;
+				for (const auto [first, last]: mask) {
+					pages += last - first;
+				}
+				g_fault_ahead_stats.uploaded.fetch_add(pages, std::memory_order_relaxed);
+			}
 			if (m_hot) {
 				SyncHotEpoch();
 				RegionBits hot_in(m_hot->hot, start, end);

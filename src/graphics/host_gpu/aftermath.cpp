@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/aftermath.h"
+#include "common/cachedGetenv.h"
 #include "graphics/host_gpu/addressBindings.h"
 
 #include "graphics/host_gpu/renderer/image/imageHistory.h"
@@ -297,7 +298,7 @@ void __cdecl OnShaderDebugInfo(const void* info, uint32_t size, void* /*user_dat
 } // namespace
 
 void Initialize() {
-	const char* path = std::getenv("KYTY_AFTERMATH_DLL");
+	const char* path = KYTY_ENV("KYTY_AFTERMATH_DLL");
 	if (path == nullptr) {
 		return;
 	}

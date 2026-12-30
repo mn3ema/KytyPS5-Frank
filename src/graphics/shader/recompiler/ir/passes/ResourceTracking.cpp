@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
+#include "common/cachedGetenv.h"
 
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -37,7 +38,7 @@ struct TrackingFailure {};
 // (BDA) for A/B runs instead of the SRT snapshot: a load of memory the GPU just wrote drains
 // the GPU when the host evaluates it.
 bool SrtRawReadsOnGpu() {
-	static const bool on_gpu = std::getenv("KYTY_SRT_RAW_READS_ON_GPU") != nullptr;
+	static const bool on_gpu = KYTY_ENV("KYTY_SRT_RAW_READS_ON_GPU") != nullptr;
 	return on_gpu;
 }
 
@@ -51,7 +52,7 @@ bool GpuResources(uint64_t shader_hash) {
 	};
 	static const auto list = [] {
 		List        result;
-		const char* value = std::getenv("KYTY_GPU_RESOURCES");
+		const char* value = KYTY_ENV("KYTY_GPU_RESOURCES");
 		if (value == nullptr) return result;
 		const std::string_view text(value);
 		for (size_t begin = 0; begin < text.size();) {
@@ -76,7 +77,7 @@ bool GpuResources(uint64_t shader_hash) {
 // applies to. Compute shaders that loop on their data hung the GPU in this mode (11-08).
 bool GpuResourcesStage(ShaderType stage) {
 	static const int stages = [] {
-		const char* value = std::getenv("KYTY_GPU_RESOURCES_STAGES");
+		const char* value = KYTY_ENV("KYTY_GPU_RESOURCES_STAGES");
 		if (value == nullptr) return 3;
 		const std::string_view text(value);
 		return text == "graphics" ? 1 : text == "compute" ? 2 : 3;
@@ -94,14 +95,14 @@ bool GpuResourcesStage(ShaderType stage) {
 // (narrowing the 11-09 GPU hang). Unset: off.
 bool G6Stage(ShaderType stage) {
 	static const bool compute = [] {
-		const char* value = std::getenv("KYTY_G6");
+		const char* value = KYTY_ENV("KYTY_G6");
 		return value != nullptr && std::string_view(value).starts_with("compute");
 	}();
 	return compute && stage == ShaderType::Compute;
 }
 bool G6NoScalar() {
 	static const bool no_scalar = [] {
-		const char* value = std::getenv("KYTY_G6");
+		const char* value = KYTY_ENV("KYTY_G6");
 		return value != nullptr && std::string_view(value) == "compute-noscalar";
 	}();
 	return no_scalar;
@@ -110,7 +111,7 @@ bool G6NoScalar() {
 // KYTY_GPU_RESOURCES_FORMATTED=1: KYTY_GPU_RESOURCES also takes buffers read by formatted loads.
 bool GpuResourcesFormatted() {
 	static const bool formatted = [] {
-		const char* value = std::getenv("KYTY_GPU_RESOURCES_FORMATTED");
+		const char* value = KYTY_ENV("KYTY_GPU_RESOURCES_FORMATTED");
 		return value != nullptr && value[0] == '1';
 	}();
 	return formatted;
@@ -2746,7 +2747,7 @@ private:
 	// (arguments 0-2). KYTY_BINDLESS_ADDRESS=0 turns it off (such shaders give up, as before).
 	static bool BindlessAddressEnabled() {
 		static const bool enabled = [] {
-			const char* value = std::getenv("KYTY_BINDLESS_ADDRESS");
+			const char* value = KYTY_ENV("KYTY_BINDLESS_ADDRESS");
 			return value == nullptr || value[0] != '0';
 		}();
 		return enabled;
@@ -2764,7 +2765,7 @@ private:
 			    return ImageOpcodeInfoOf(use.user->GetOpcode()).resource_class ==
 			           ImageResourceClass::Sampled;
 		    })) {
-			if (std::getenv("KYTY_BINDLESS_ADDRESS_DIAG") != nullptr) {
+			if (KYTY_ENV("KYTY_BINDLESS_ADDRESS_DIAG") != nullptr) {
 				std::fprintf(stderr, "[bindless-address-diag] %016llx: not sampled only (%s)\n",
 				             static_cast<unsigned long long>(m_program.shader_hash),
 				             std::string(ValueOpcodeName(handle.Uses().front().user->GetOpcode())).c_str());
@@ -2774,7 +2775,7 @@ private:
 		uint64_t first = 0;
 		static std::atomic<uint32_t> diag {0};
 		const auto why = [&](uint32_t dword, const char* reason, const Inst* inst) {
-			if (std::getenv("KYTY_BINDLESS_ADDRESS_DIAG") != nullptr && m_unresolved_table_handle == &handle &&
+			if (KYTY_ENV("KYTY_BINDLESS_ADDRESS_DIAG") != nullptr && m_unresolved_table_handle == &handle &&
 			    diag.fetch_add(1) < 400u) {
 				std::fprintf(stderr, "[bindless-address-diag] %016llx dword %u: %s (%s)\n",
 				             static_cast<unsigned long long>(m_program.shader_hash), dword, reason,
@@ -2795,7 +2796,7 @@ private:
 			const auto* read = resolved_reads ? m_unresolved_table_reads[dword]
 			                                  : descriptor.dwords[dword].Resolve().TryInstruction();
 			if (read != nullptr && read->GetOpcode() == ValueOpcode::Phi && dword == 0u &&
-			    std::getenv("KYTY_BINDLESS_ADDRESS_DIAG") != nullptr) {
+			    KYTY_ENV("KYTY_BINDLESS_ADDRESS_DIAG") != nullptr) {
 				static std::atomic<uint32_t> phi_diag {0};
 				if (phi_diag.fetch_add(1) < 8u) {
 					std::string text;
@@ -2903,7 +2904,7 @@ private:
 	// its arguments. KYTY_BINDLESS_VALUE=0 turns it off (such shaders give up, as before).
 	static bool BindlessValueEnabled() {
 		static const bool enabled = [] {
-			const char* value = std::getenv("KYTY_BINDLESS_VALUE");
+			const char* value = KYTY_ENV("KYTY_BINDLESS_VALUE");
 			return value == nullptr || value[0] != '0';
 		}();
 		return enabled;
@@ -2916,7 +2917,7 @@ private:
 			return false;
 		}
 		const auto why = [&](const char* reason) {
-			if (std::getenv("KYTY_BINDLESS_ADDRESS_DIAG") != nullptr) {
+			if (KYTY_ENV("KYTY_BINDLESS_ADDRESS_DIAG") != nullptr) {
 				std::fprintf(stderr, "[bindless-value-diag] %016llx pc=0x%x: %s\n",
 				             static_cast<unsigned long long>(m_program.shader_hash),
 				             handle.Uses().front().user->Flags<MemoryFlags>().pc, reason);
@@ -3259,7 +3260,7 @@ private:
 	// whose heap key is loaded from memory are bindless even when the host could read the key.
 	bool KeyedSamplersBindless() const {
 		static const bool enabled = [] {
-			const char* value = std::getenv("KYTY_BINDLESS_SAMPLERS_KEYED");
+			const char* value = KYTY_ENV("KYTY_BINDLESS_SAMPLERS_KEYED");
 			return value != nullptr && value[0] == '1';
 		}();
 		return enabled || (m_program.info.translation_variant & 4u) != 0u;
@@ -3384,8 +3385,8 @@ private:
 		// (DEBUGGING.md, 2026-09-28) no longer shows (title and jungle frames compared with the
 		// default sampler), and the linear/wrap stand-in tiles textures the game samples with
 		// clamp, such as the moon (ISSUES #2). KYTY_BINDLESS_SAMPLERS=0 uses the stand-in.
-		static const bool enabled = std::getenv("KYTY_BINDLESS_SAMPLERS") == nullptr ||
-		                            std::getenv("KYTY_BINDLESS_SAMPLERS")[0] != '0';
+		static const bool enabled = KYTY_ENV("KYTY_BINDLESS_SAMPLERS") == nullptr ||
+		                            KYTY_ENV("KYTY_BINDLESS_SAMPLERS")[0] != '0';
 		if (!m_program.bindless_images || !enabled) {
 			return;
 		}
@@ -3423,7 +3424,7 @@ private:
 				if (TryMakeBindlessSampler(*sampler, plan)) {
 					m_bindless_samplers.push_back(plan);
 					// KYTY_LOG_BINDLESS_SAMPLERS=1: what each bindless sampler key is made of.
-					if (std::getenv("KYTY_LOG_BINDLESS_SAMPLERS") != nullptr) {
+					if (KYTY_ENV("KYTY_LOG_BINDLESS_SAMPLERS") != nullptr) {
 						std::string what;
 						Value       cursor = plan.key;
 						for (int depth = 0; depth < 6; depth++) {
@@ -3743,7 +3744,7 @@ private:
 			// up, to see what the rest of the shader contributes. Not a fix.
 			if (expected == ValueOpcode::GetImageResource && Frontend::TranslationNonFatal()) {
 				static const std::string listed = [] {
-					const char* value = std::getenv("KYTY_NULL_IMAGE_SHADERS");
+					const char* value = KYTY_ENV("KYTY_NULL_IMAGE_SHADERS");
 					return value != nullptr ? std::string(value) : std::string();
 				}();
 				if (!listed.empty() &&
@@ -4038,10 +4039,15 @@ private:
 			               memory.resource * 4u, handle, source)) {
 				if (memory.kind != (op == ValueOpcode::ReadConstBuffer ? ResourceKind::ScalarBuffer
 				                                                        : ResourceKind::Buffer) ||
-				    (!memory.SupportsIndirectBufferLoad(op) && !memory.SupportsIndirectSubwordLoad(op))) {
+				    (!memory.SupportsIndirectBufferLoad(op) && !memory.SupportsIndirectSubwordLoad(op) &&
+				     !memory.SupportsIndirectTypedLoad(op) && !memory.SupportsIndirectBufferStore(op))) {
 					Fail(flags.pc,
 					     "buffer descriptor is not a valid runtime value; GPU-selected access "
-					     "requires a scalar, raw byte/short/DWORD x1/x2/x3/x4, or formatted X load");
+					     "requires a scalar, raw byte/short/DWORD x1/x2/x3/x4, formatted or typed load, "
+					     "or a raw DWORD store");
+				}
+				if (memory.SupportsIndirectBufferStore(op)) {
+					m_program.has_address_writes = true;
 				}
 				m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
 				m_info.uses_dma                         = true;

@@ -1,4 +1,5 @@
 #include "kernel/fileSystem.h"
+#include "common/cachedGetenv.h"
 
 #include "common/gameStarted.h"
 
@@ -412,7 +413,7 @@ namespace {
 // KYTY_LOG_IO_FAIL=1: print every guest path that fails to open/stat (once per path) to stderr, to
 // spot assets the game asks for that the dump or the mount table cannot provide.
 void LogIoFail(const char* what, const char* path, int error) {
-	static const bool enabled = std::getenv("KYTY_LOG_IO_FAIL") != nullptr;
+	static const bool enabled = KYTY_ENV("KYTY_LOG_IO_FAIL") != nullptr;
 	if (!enabled || path == nullptr) {
 		return;
 	}

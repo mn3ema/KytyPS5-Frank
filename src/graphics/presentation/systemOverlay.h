@@ -35,6 +35,8 @@ void                     NotifyTrophyUnlocked(std::string_view name, int32_t gra
 // itself on the title screen (the startup preparation done) until the player loads a save or starts
 // a new game (Common::GameStarted), when frame generation can run.
 void                     ShowFrameGenerationHint(bool on, int seconds);
+// w203: F6, the options (frame generation, ray tracing, this one) shown on screen or hidden. Returns the new state.
+bool                     ToggleOptionsShown();
 
 class SystemOverlay final {
 public:

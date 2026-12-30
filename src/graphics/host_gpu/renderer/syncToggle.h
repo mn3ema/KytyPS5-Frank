@@ -1,11 +1,20 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_SYNCTOGGLE_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_SYNCTOGGLE_H_
 
+#include "graphics/host_gpu/rangeSet.h"
+#include "common/cachedGetenv.h"
+#include "common/rtSwitch.h"
+#include "graphics/host_gpu/renderer/frameAb.h"
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
+#include <vector>
+#include <algorithm>
+#include <array>
 #include <cstring>
 #include <string_view>
 
@@ -41,9 +50,13 @@ void DrainProtectionHelperBeforeToggleOff() noexcept;
 // settings.
 namespace Libs::Graphics::SyncToggle {
 
+// w163 (KYTY_FRAMES_AHEAD_RT, sync.cpp): the tick of the last ray trace recorded, and how many there were.
+inline std::atomic<uint64_t> g_rt_trace_tick {0};
+inline std::atomic<uint64_t> g_rt_traces {0};
+
 inline uint32_t PeriodSeconds() {
 	static const uint32_t period = [] {
-		const char* value = std::getenv("KYTY_SYNC_TOGGLE");
+		const char* value = KYTY_ENV("KYTY_SYNC_TOGGLE");
 		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
 	}();
 	return period;
@@ -98,15 +111,25 @@ enum Mode : uint64_t {
 	ModeExactRange      = 35184372088832ull,
 	ModeBitmapClean     = 70368744177664ull,
 	ModeRunOverlap      = 140737488355328ull,
-	ModeVariant         = 281474976710656ull
+	ModeVariant         = 281474976710656ull,
+	ModeEmpty1          = 562949953421312ull,
+	ModeEmpty2          = 1125899906842624ull,
+	ModeEmpty3          = 2251799813685248ull,
+	ModeObtainMemo2     = 4503599627370496ull,
+	ModeSegSink         = 9007199254740992ull,
+	ModeUpBound         = 18014398509481984ull,
+	ModeSrtPredict      = 36028797018963968ull,
+	ModeLsNoGpu         = 72057594037927936ull,
+	ModeLsSkip          = 144115188075855872ull,
+	ModeMarkMemo        = 288230376151711744ull,
+	ModeIndGate         = 576460752303423488ull,
+	ModeNoOverlap       = 1152921504606846976ull,
+	ModeTakeCache       = 2305843009213693952ull,
+	ModeStampValidate   = 4611686018427387904ull,
+	ModeRangeContain    = 9223372036854775808ull
 };
 
-// KYTY_SYNC_TOGGLE_MODE: one name, or several separated by commas (v304), toggled together.
-inline uint64_t ModeMask() {
-	static const uint64_t mask = [] {
-		const char* value = std::getenv("KYTY_SYNC_TOGGLE_MODE");
-		if (value == nullptr || std::strcmp(value, "all") == 0) return static_cast<uint64_t>(ModeLabels | ModeIdle);
-		const auto one = [](std::string_view name) -> uint64_t {
+inline uint64_t ModeBit(std::string_view name) {
 			if (name == "labels") return ModeLabels;
 			if (name == "idle") return ModeIdle;
 			if (name == "upload") return ModeUpload;
@@ -156,18 +179,41 @@ inline uint64_t ModeMask() {
 			if (name == "bitmapclean") return ModeBitmapClean;
 			if (name == "runoverlap") return ModeRunOverlap;
 			if (name == "variant") return ModeVariant;
+			if (name == "empty1") return ModeEmpty1;
+			if (name == "empty2") return ModeEmpty2;
+			if (name == "empty3") return ModeEmpty3;
+			if (name == "obtainmemo2") return ModeObtainMemo2;
+			if (name == "segsink") return ModeSegSink;
+			if (name == "upbound") return ModeUpBound;
+			if (name == "srtpredict") return ModeSrtPredict;
+			if (name == "lsnogpu") return ModeLsNoGpu;
+			if (name == "lsskip") return ModeLsSkip;
+			if (name == "markmemo") return ModeMarkMemo;
+			if (name == "indgate") return ModeIndGate;
+			if (name == "nooverlap") return ModeNoOverlap;
+			if (name == "takecache") return ModeTakeCache;
+			if (name == "stampval") return ModeStampValidate;
+			if (name == "rscontain") return ModeRangeContain;
 			return 0;
-		};
+}
+
+// KYTY_SYNC_TOGGLE_MODE: one name, or several separated by commas (v304), toggled together.
+inline uint64_t ModeMask() {
+	static const uint64_t mask = [] {
+		const char* value = KYTY_ENV("KYTY_SYNC_TOGGLE_MODE");
+		if (value == nullptr || std::strcmp(value, "all") == 0) return static_cast<uint64_t>(ModeLabels | ModeIdle);
 		uint64_t         result = 0;
 		std::string_view list(value);
 		while (!list.empty()) {
 			const auto comma = list.find(',');
-			result |= one(list.substr(0, comma));
+			result |= ModeBit(list.substr(0, comma));
 			if (comma == std::string_view::npos) {
 				break;
 			}
 			list.remove_prefix(comma + 1);
 		}
+		// v514: "itemplan" has no bit (ItemPlanListed); alone it must not fall back to "all".
+		if (result == 0 && std::string_view(value).find("itemplan") != std::string_view::npos) return uint64_t {0};
 		return result != 0 ? result : static_cast<uint64_t>(ModeLabels | ModeIdle);
 	}();
 	return mask;
@@ -178,6 +224,31 @@ inline std::atomic<bool>& State() {
 	return on;
 }
 
+// w245, KYTY_SYNC_TOGGLE_ROTATE=1: the modes of the list take turns, one an on window ([ab] names it), so one
+// paused scene judges many of them. Only modes asked through ModeOn follow it.
+inline std::atomic<uint64_t> g_rotate_bit {0}; // 0: every listed mode is on in an on window
+inline const std::vector<std::string>& RotateNames() {
+	static const std::vector<std::string> names = [] {
+		std::vector<std::string> out;
+		const char*              rotate = KYTY_ENV("KYTY_SYNC_TOGGLE_ROTATE");
+		const char*              value  = KYTY_ENV("KYTY_SYNC_TOGGLE_MODE");
+		if (rotate == nullptr || rotate[0] != '1' || value == nullptr) return out;
+		const std::string text(value);
+		for (size_t at = 0; at <= text.size();) {
+			const auto end = std::min(text.find(',', at), text.size());
+			if (end > at) out.push_back(text.substr(at, end - at));
+			at = end + 1;
+		}
+		return out;
+	}();
+	return names;
+}
+inline bool ModeOn(uint64_t mode) {
+	if ((ModeMask() & mode) == 0 || !State().load(std::memory_order_relaxed)) return false;
+	const auto active = g_rotate_bit.load(std::memory_order_relaxed);
+	return active == 0 || (active & mode) != 0;
+}
+
 // KYTY_PROTECT_DEFER=1 (or the toggle mode "protectdefer", v368): the GPU thread's GPU-ownership
 // protection changes go through the helper's queue as with "helper", but no helper thread applies
 // them: they wait in the queue, adjacent ones merged, until the next drain (before every
@@ -186,7 +257,7 @@ inline std::atomic<bool>& State() {
 // a CPU access before it sees the bytes as they are, as on the console.
 inline bool ProtectDeferAlwaysEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_PROTECT_DEFER");
+		const char* value = KYTY_ENV("KYTY_PROTECT_DEFER");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -199,7 +270,7 @@ inline bool ProtectDeferConfigured() {
 
 inline bool ProtectHelperAlwaysEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_PROTECT_HELPER");
+		const char* value = KYTY_ENV("KYTY_PROTECT_HELPER");
 		return (value != nullptr && value[0] == '1') || ProtectDeferAlwaysEnabled();
 	}();
 	return enabled;
@@ -218,6 +289,47 @@ inline bool ProtectHelperEnabled() {
 }
 
 // Called once per guest flip on the GPU thread: updates the state (constant within a frame).
+// w244, KYTY_AB=<name>[,<name>...] with KYTY_SYNC_TOGGLE=<seconds> and KYTY_SYNC_TOGGLE_MODE=variant: these
+// switches are on in the on windows only (each must also be set by its own variable where it has one):
+// "ahead" (KYTY_FAULT_AHEAD), "rtwait" (KYTY_FRAMES_AHEAD_RT=1), "clean" (KYTY_CLEAN_LOADS). For a paused
+// scene, where the frames of the two kinds of window do the same work ([ab] lines, abwin.py).
+inline bool AbNamed(std::string_view name) {
+	static const std::string list = [] {
+		const char* value = KYTY_ENV("KYTY_AB");
+		return value != nullptr && PeriodSeconds() != 0 ? "," + std::string(value) + "," : std::string();
+	}();
+	return !list.empty() && list.find("," + std::string(name) + ",") != std::string::npos;
+}
+// The frame times of each window, without its first 8 frames: "[ab] on|off <frames> mean <ms> median <ms>".
+inline void AbFrame(bool on, const std::string& name) {
+	static std::string         last_name = "on";
+	static std::vector<double> frames;
+	static bool                last_on = false;
+	static uint32_t            skip    = 8;
+	static auto                last    = std::chrono::steady_clock::now();
+	const auto                 now     = std::chrono::steady_clock::now();
+	const double               ms      = std::chrono::duration<double, std::milli>(now - last).count();
+	last = now;
+	if (on != last_on) {
+		if (frames.size() > 16) {
+			double sum = 0.0;
+			for (const auto value: frames) sum += value;
+			std::sort(frames.begin(), frames.end());
+			std::fprintf(stderr, "[ab] %s %zu mean %.3f median %.3f\n", last_on ? last_name.c_str() : "off", frames.size(),
+			             sum / static_cast<double>(frames.size()), frames[frames.size() / 2]);
+		}
+		frames.clear();
+		last_on = on;
+		last_name = name;
+		skip    = 8;
+		return;
+	}
+	if (skip != 0) {
+		skip--;
+		return;
+	}
+	frames.push_back(ms);
+}
 inline void AtFlip(uint64_t flip) {
 	const auto period = PeriodSeconds();
 	if (period == 0) {
@@ -227,8 +339,16 @@ inline void AtFlip(uint64_t flip) {
 	const auto        seconds = std::chrono::duration_cast<std::chrono::seconds>(
 	                         std::chrono::steady_clock::now() - start)
 	                         .count();
-	const bool on = ((static_cast<uint64_t>(seconds) / period) % 2u) == 1u;
+	// v521: with KYTY_ITEM_PLAN_BLOCKS the modes follow per-frame blocks (frameAb.h) instead of seconds.
+	const bool on = FrameAb::Blocks() != 0 ? FrameAb::CurrentOn()
+	                                       : ((static_cast<uint64_t>(seconds) / period) % 2u) == 1u;
 	const bool was_on = State().load(std::memory_order_relaxed);
+	static std::string active_name = "on"; // w245
+	if (const auto& names = RotateNames(); !names.empty() && on && !was_on) {
+		active_name = names[(static_cast<uint64_t>(seconds) / period / 2u) % names.size()];
+		g_rotate_bit.store(ModeBit(active_name), std::memory_order_relaxed);
+	}
+	AbFrame(on, active_name);
 	if (was_on && !on && (ModeMask() & (ModeProtectHelper | ModeProtectDefer)) != 0 &&
 	    !ProtectHelperAlwaysEnabled()) {
 		// Drain before the helper mode becomes observably off: later Protect calls are synchronous.
@@ -238,26 +358,27 @@ inline void AtFlip(uint64_t flip) {
 		std::fprintf(stderr, "[sync-toggle] flip=%llu %s\n", static_cast<unsigned long long>(flip),
 		             on ? "on" : "off");
 	}
+	// v501 "rscontain": RangeSet::Add skips ranges already contained (rangeSet.h).
+	if ((ModeMask() & ModeRangeContain) != 0) {
+		RangeSet::g_contain_fast.store(on, std::memory_order_relaxed);
+	}
 }
 
 inline bool LabelsAtCompletion() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeLabels) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeLabels);
 }
 
 // "upload": every buffer range a draw or dispatch binds read-only is uploaded again from guest
 // memory first (unless the GPU wrote it), whatever the write tracker says. Tests whether the
 // host copies miss CPU writes.
 inline bool ForceUpload() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeUpload) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeUpload);
 }
 
 // "dispatchbarrier": a MEASUREMENT ONLY (v445g): no write-hazard barrier before or after dispatches
 // while on, races included. It gives the upper bound of what removing them could save on the GPU.
 inline bool SkipDispatchBarrier() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeDispatchBarrier) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeDispatchBarrier);
 }
 
 // "uploadprotect" (v445j): KYTY_UPLOAD_PROTECT_BATCH's one protection pass per tracker region
@@ -328,7 +449,7 @@ inline bool ReadbackSubmitConfigured() {
 }
 inline bool ReadbackSubmitAlways() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_READBACK_SUBMIT_THREAD");
+		const char* value = KYTY_ENV("KYTY_READBACK_SUBMIT_THREAD");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -356,7 +477,7 @@ inline bool WindowScanWindow() {
 }
 inline bool WindowScan() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_WINDOW_SCAN");
+		const char* value = KYTY_ENV("KYTY_WINDOW_SCAN");
 		return value == nullptr || value[0] != '0';
 	}();
 	return WindowScanConfigured() ? State().load(std::memory_order_relaxed) : enabled;
@@ -372,7 +493,7 @@ inline bool SetReuseWindow() {
 }
 inline bool SetReuse() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_DESC_SET_REUSE");
+		const char* value = KYTY_ENV("KYTY_DESC_SET_REUSE");
 		return value == nullptr || value[0] != '0';
 	}();
 	return SetReuseConfigured() ? State().load(std::memory_order_relaxed) : enabled;
@@ -389,7 +510,7 @@ inline bool SyncStatsLocalWindow() {
 }
 inline bool SyncStatsLocal() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_SYNC_STATS_LOCAL");
+		const char* value = KYTY_ENV("KYTY_SYNC_STATS_LOCAL");
 		return value == nullptr || value[0] != '0';
 	}();
 	return SyncStatsLocalConfigured() ? State().load(std::memory_order_relaxed) : enabled;
@@ -412,33 +533,29 @@ inline bool TimersCutWindow() {
 }
 inline bool TimersCut() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_TIMERS_CUT");
+		const char* value = KYTY_ENV("KYTY_TIMERS_CUT");
 		return value == nullptr || value[0] != '0';
 	}();
 	return TimersCutConfigured() ? State().load(std::memory_order_relaxed) : enabled;
 }
 
 inline bool SkipDrawWriteBarrier() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeDrawBarrier) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeDrawBarrier);
 }
 
 // "replay": KYTY_MULTI_DRAW_REPLAY's replay of multi-draw packets on (RenderStats).
 inline bool ReplayWindow() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeReplay) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeReplay);
 }
 
 // "indirectreplay": replay consecutive GPU-argument fast-launch mesh draws.
 inline bool IndirectReplayWindow() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeIndirectReplay) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeIndirectReplay);
 }
 
 // "gfxprio": the GPU thread takes the graphics queue first (KYTY_GFX_PRIORITY).
 inline bool GfxPriorityWindow() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeGfxPriority) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeGfxPriority);
 }
 
 // "async": the compute queues run on the async-compute thread (KYTY_ASYNC_THREAD).
@@ -455,33 +572,30 @@ inline bool AsyncWindow() {
 // KYTY_HOTPATH=1: always on; =0 or unset: off (in-run A/B with KYTY_SYNC_TOGGLE_MODE=hotpath).
 inline bool HotPath() {
 	static const bool always = [] {
-		const char* value = std::getenv("KYTY_HOTPATH");
+		const char* value = KYTY_ENV("KYTY_HOTPATH");
 		return value != nullptr && value[0] == '1';
 	}();
-	return always || (PeriodSeconds() != 0 && (ModeMask() & ModeHotPath) != 0 &&
-	                  State().load(std::memory_order_relaxed));
+	return always || (PeriodSeconds() != 0 && ModeOn(ModeHotPath));
 }
 
 // "obtainmemo" (v359): KYTY_OBTAIN_MEMO's per-recording memo of read-only buffer obtains.
 // KYTY_OBTAIN_MEMO=1: always on.
 inline bool ObtainMemo() {
 	static const bool always = [] {
-		const char* value = std::getenv("KYTY_OBTAIN_MEMO");
+		const char* value = KYTY_ENV("KYTY_OBTAIN_MEMO");
 		return value != nullptr && value[0] == '1';
 	}();
-	return always || (PeriodSeconds() != 0 && (ModeMask() & ModeObtainMemo) != 0 &&
-	                  State().load(std::memory_order_relaxed));
+	return always || (PeriodSeconds() != 0 && ModeOn(ModeObtainMemo));
 }
 
 // "computememo" (v363): KYTY_COMPUTE_MEMO, a compute dispatch with exactly the previous lookup's
 // inputs reuses its program (ProgramCache::Get). KYTY_COMPUTE_MEMO=1: always on.
 inline bool ComputeMemo() {
 	static const bool always = [] {
-		const char* value = std::getenv("KYTY_COMPUTE_MEMO");
+		const char* value = KYTY_ENV("KYTY_COMPUTE_MEMO");
 		return value != nullptr && value[0] == '1';
 	}();
-	return always || (PeriodSeconds() != 0 && (ModeMask() & ModeComputeMemo) != 0 &&
-	                  State().load(std::memory_order_relaxed));
+	return always || (PeriodSeconds() != 0 && ModeOn(ModeComputeMemo));
 }
 
 // "protectgap" (v445e): KYTY_PROTECT_GAP's split of page-protection calls (pageManager.cpp), in
@@ -496,29 +610,25 @@ inline bool ProtectGapWindow() {
 
 // "tbatch": KYTY_TRACKED_BATCH's one-pass sync + mark of a tracked binding's predicted ranges.
 inline bool TrackedBatchWindow() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeTrackedBatch) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeTrackedBatch);
 }
 
 // "region" (v304): KYTY_SYNC_SKIP_REGION's per-range memo key (the range's region versions instead
 // of the global epochs any page anywhere moves).
 inline bool RegionMemoWindow() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeRegionMemo) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeRegionMemo);
 }
 
 // "mbarrier" (v305): KYTY_INDIRECT_MERGED_BARRIERS (two barriers instead of four around each indirect
 // dispatch's thread-count conversion).
 inline bool MergedBarrierWindow() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeMergedBarrier) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeMergedBarrier);
 }
 
 // "nrw" (v306, MEASUREMENT ONLY, wrong results): KYTY_TEST_NO_READBACK_WAIT in the on windows: game
 // threads read GPU-written pages without a readback, to bound what the readback waits cost.
 inline bool NoReadbackWaitWindow() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeNoReadbackWait) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeNoReadbackWait);
 }
 
 // "noguestbarrier" (v332; upstream 70668fbd): the guest's cache writeback events, RELEASE_MEM cache
@@ -527,31 +637,27 @@ inline bool NoReadbackWaitWindow() {
 // transitions). Partial flushes keep their barrier: dispatch runs rely on them. KYTY_NO_GUEST_BARRIERS=1: always.
 inline bool NoGuestBarriers() {
 	static const bool always = [] {
-		const char* value = std::getenv("KYTY_NO_GUEST_BARRIERS");
+		const char* value = KYTY_ENV("KYTY_NO_GUEST_BARRIERS");
 		return value != nullptr && value[0] == '1';
 	}();
-	return always || (PeriodSeconds() != 0 && (ModeMask() & ModeNoGuestBarrier) != 0 &&
-	                  State().load(std::memory_order_relaxed));
+	return always || (PeriodSeconds() != 0 && ModeOn(ModeNoGuestBarrier));
 }
 
 // "precise" (v307): KYTY_PRECISE_FLUSHES (partial-flush events as stage-scoped barriers).
 inline bool PreciseFlushWindow() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModePreciseFlush) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModePreciseFlush);
 }
 
 // "inflight" (v308): KYTY_COPY_QUEUE_INFLIGHT (a readback whose writer has not finished is copied on
 // the second queue behind that writer's tick only, not behind everything recorded since).
 inline bool CopyInflightWindow() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeCopyInflight) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeCopyInflight);
 }
 
 // "dma" (v309, with KYTY_DMA_READBACK=1): copy-queue readbacks on the copy engine's queue in the on
 // windows, on the graphics family's second queue in the off windows.
 inline bool DmaReadbackWindow() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeDmaReadback) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeDmaReadback);
 }
 
 // "eager" (v310): eager readbacks of the windows the game threads keep reading back
@@ -566,22 +672,19 @@ inline bool EagerReadbackWindow() {
 // "dmainflight" (v314): copy-queue readbacks whose writer is still running, on the copy engine
 // behind that writer's tick, when that tick has already been submitted (KYTY_DMA_INFLIGHT=1: always).
 inline bool DmaInflightWindow() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeDmaInflight) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeDmaInflight);
 }
 
 // "narrowcopy" (v315): copy-engine readback of the faulting 1 MiB block when the 4 MiB window has
 // a running writer elsewhere (KYTY_NARROW_COPY=1: always).
 inline bool NarrowCopyWindow() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeNarrowCopy) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeNarrowCopy);
 }
 
 // "protectcoalesce" (v316, Codex): KYTY_PROTECT_COALESCE's one-page-gap merge of predicted tracked
 // write runs, on in this window.
 inline bool ProtectCoalesceWindow() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeProtectCoalesce) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeProtectCoalesce);
 }
 
 // Whether this run can leave stale pages, including while its A/B window is off.
@@ -596,14 +699,12 @@ inline bool ProtectLazyReleaseWindow() {
 
 // "flush4" (v317): CompleteDraw submits every 4 draws in the on windows.
 inline bool Flush4Window() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeFlush4) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeFlush4);
 }
 
 // "fastfinish" (v318, Codex): lift the faulting clean page after its copy readback is published.
 inline bool FastFinishWindow() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeFastFinish) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeFastFinish);
 }
 
 // "ffclean" (v445s, KYTY_FAST_FINISH_CLEANREAD): the fault handler lifts a clean page it would
@@ -647,20 +748,237 @@ inline bool BitmapCleanWindow() {
 // formats, 2 wave-uniform branches everywhere), as separate programs; off windows the default
 // translation. Scene-matched A/B of translation choices (pipelineCache.cpp TranslationVariantFor).
 inline bool VariantWindow() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeVariant) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeVariant);
+}
+
+// "obtainmemo2" (v450) / KYTY_OBTAIN_MEMO2=1: BufferCache::ObtainBuffer's memo keyed on the range's
+// own tracker-region versions instead of the global dirty epochs (which any page anywhere moves),
+// and without the recording tick (a hit touches the buffer itself).
+// "segsink" (v457, parallel apply step P2) / KYTY_SEG_SINK=1: the producer records through a
+// segment sink (CommandScheduler::BeginSegmentSink): a private chunk list spliced into the recording
+// queue in order. Same thread, same order: the picture and the logs must not change.
+inline bool SegSink() {
+	static const bool always = [] {
+		const char* value = KYTY_ENV("KYTY_SEG_SINK");
+		return value != nullptr && value[0] == '1';
+	}();
+	return always || (PeriodSeconds() != 0 && ModeOn(ModeSegSink));
+}
+
+// "srtpredict" (v468, experiment, never default-on) / KYTY_SRT_PREDICT=1: an SRT read of
+// GPU-written bytes whose (shader, address) left the words unchanged in 16 consecutive downloads
+// is served from the backing store at once instead of deferring the dispatch; its download still
+// starts and is compared when it lands ([srt-mispredict], the key is then never predicted again).
+inline bool SrtPredictAlways() {
+	static const bool always = [] {
+		const char* value = KYTY_ENV("KYTY_SRT_PREDICT");
+		return value != nullptr && value[0] == '1';
+	}();
+	return always;
+}
+inline bool SrtPredictConfigured() {
+	return SrtPredictAlways() || (PeriodSeconds() != 0 && (ModeMask() & ModeSrtPredict) != 0);
+}
+inline bool SrtPredict() {
+	return SrtPredictAlways() || (PeriodSeconds() != 0 && ModeOn(ModeSrtPredict));
+}
+
+// "upbound" (v464, X2b) / KYTY_UPLOAD_BARRIER_BOUNDED=1: the barriers around an upload copy cover
+// only the bytes the copies write instead of the whole buffer (BufferCache::SynchronizeBuffer).
+inline bool UpBound() {
+	static const bool always = [] {
+		const char* value = KYTY_ENV("KYTY_UPLOAD_BARRIER_BOUNDED");
+		return value != nullptr && value[0] == '1';
+	}();
+	return always || (PeriodSeconds() != 0 && ModeOn(ModeUpBound));
+}
+
+// "markmemo" (v486) / KYTY_MARK_MEMO=1: BufferCache::MarkGpuWritten skips an untracked mark of the
+// exact range it already marked in this recording while nothing that could change the answer
+// happened (no GPU-written range removed, no tracked mark, no bitmap era change, no buffer set
+// change). Reviewer lead (Argon 11-29): same-shader runs mark the same written range per dispatch.
+// "indgate" (v490) / KYTY_IND_GATE=1: a non-mesh indirect draw skips its EndRendering and
+// AllCommands -> DrawIndirect barrier when no GPU write was marked on its argument bytes since the
+// last barrier that made such writes visible to indirect reads (indirectGate.h). Reviewers 11-29.
+inline bool IndGate() {
+	static const bool always = [] {
+		const char* value = KYTY_ENV("KYTY_IND_GATE");
+		return value != nullptr && value[0] == '1';
+	}();
+	return always || (PeriodSeconds() != 0 && ModeOn(ModeIndGate));
+}
+
+// "nooverlap" (v493) / KYTY_NO_OVERLAP_CHECK=1: CommitBindings skips the check that scalar reads the
+// host specialized on do not overlap what the draw or dispatch writes. The check only stops the
+// emulator (an image or address write overlapping) or logs a warning (a buffer write); the game ran
+// through it with warnings only. It costs ~26 ms/s in the fight (f30cc_f). Same picture expected.
+// "takecache" (v493) / KYTY_TAKE_CACHE=1: DrawPrep::Take remembers the packet it found for the current
+// key; the next stage (and the next draw of the packet) finds it without the store's mutex.
+inline bool NoOverlapCheck() {
+	static const bool always = [] {
+		const char* value = KYTY_ENV("KYTY_NO_OVERLAP_CHECK");
+		return value != nullptr && value[0] == '1';
+	}();
+	return always || (PeriodSeconds() != 0 && ModeOn(ModeNoOverlap));
+}
+// "itemplan" (R2, v514): the GPU thread uses the scanner's item plans (itemPlan.h) while on. The 64 mode
+// bits are taken, so this name is looked up in KYTY_SYNC_TOGGLE_MODE directly.
+inline bool ItemPlanListed() {
+	static const bool listed = [] {
+		const char* value = KYTY_ENV("KYTY_SYNC_TOGGLE_MODE");
+		return value != nullptr && std::string_view(value).find("itemplan") != std::string_view::npos;
+	}();
+	return listed;
+}
+inline bool ItemPlanConsume() {
+	static const bool always = [] {
+		const char* value = KYTY_ENV("KYTY_ITEM_PLAN");
+		return value != nullptr && value[0] == '1';
+	}();
+	return always || (PeriodSeconds() != 0 && ItemPlanListed() && State().load(std::memory_order_relaxed));
+}
+inline bool ItemPlanConfigured() {
+	static const bool on = [] {
+		const char* value = KYTY_ENV("KYTY_ITEM_PLAN");
+		return (value != nullptr && value[0] == '1') || (PeriodSeconds() != 0 && ItemPlanListed());
+	}();
+	return on;
+}
+
+// "stampval" (v495 W4): ReadSet::Validate trusts unchanged clean stamps (drawPrep.cpp, cleanStamp.h).
+inline bool StampValidate() {
+	return PeriodSeconds() != 0 && ModeOn(ModeStampValidate);
+}
+inline bool TakeCache() {
+	static const bool always = [] {
+		const char* value = KYTY_ENV("KYTY_TAKE_CACHE");
+		return value != nullptr && value[0] == '1';
+	}();
+	return always || (PeriodSeconds() != 0 && ModeOn(ModeTakeCache));
+}
+
+inline bool MarkMemo() {
+	static const bool always = [] {
+		const char* value = KYTY_ENV("KYTY_MARK_MEMO");
+		return value != nullptr && value[0] == '1';
+	}();
+	return always || (PeriodSeconds() != 0 && ModeOn(ModeMarkMemo));
+}
+
+inline bool ObtainMemo2() {
+	static const bool always = [] {
+		const char* value = KYTY_ENV("KYTY_OBTAIN_MEMO2");
+		return value != nullptr && value[0] == '1';
+	}();
+	return always || (PeriodSeconds() != 0 && ModeOn(ModeObtainMemo2));
+}
+
+// "empty1" / "empty2" (v449, MEASUREMENT ONLY, the picture is wrong in the on windows): the guest's
+// command stream stays whole (every draw, dispatch, barrier, bind and submit is recorded) but the
+// work inside it is cut. Level 1: guest draws get a 1x1 scissor (no pixel work). Level 2: also one
+// triangle or one mesh group per guest draw and one group per guest dispatch (indirect ones become
+// direct ones of that size). GPU time in the on windows is the floor of how the work is issued.
+// v470 (addendum 8 A1, designed diagnostics, test saves only): the lockstep group's ceiling.
+// Shaders: KYTY_LS_SHADERS (hex hashes, comma separated; default the walk's four). Both modes
+// honour KYTY_EMPTY_AFTER (no effect before that much run time).
+// "lsnogpu": a listed shader's dispatch is prepared as always but not recorded (no vkCmdDispatch).
+// "lsskip":  a listed shader's dispatch returns at DispatchDirect / DispatchIndirect entry, keyed
+//            by its guest code address (learnt from its first dispatch that ran).
+// The picture may be wrong in on-windows (stale results): expected for these two modes.
+inline bool LsListed(uint64_t hash) {
+	static const std::vector<uint64_t> list = [] {
+		std::vector<uint64_t> out;
+		const char*           value = KYTY_ENV("KYTY_LS_SHADERS");
+		std::string           text  = value != nullptr && value[0] != '\0' && !Common::RtSwitch::Never()
+		                                  ? value
+		                                  : "bad108e74fb72e9f,c4df2a00067e0666,4e7f2c6bb9b158a1,8bfd230b9cd875a2";
+		size_t                pos   = 0;
+		while (pos < text.size()) {
+			const size_t comma = text.find(',', pos);
+			const auto   item  = text.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+			if (!item.empty()) out.push_back(std::strtoull(item.c_str(), nullptr, 16));
+			if (comma == std::string::npos) break;
+			pos = comma + 1;
+		}
+		return out;
+	}();
+	return std::find(list.begin(), list.end(), hash) != list.end();
+}
+inline bool LsAfterStart() {
+	static const auto   start = std::chrono::steady_clock::now();
+	static const double after = [] {
+		const char* value = KYTY_ENV("KYTY_EMPTY_AFTER");
+		return value != nullptr ? std::atof(value) : 0.0;
+	}();
+	return after <= 0.0 || std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() >= after;
+}
+inline bool LsConfigured() {
+	if (Common::RtSwitch::Never()) return true; // w260
+	return PeriodSeconds() != 0 && (ModeMask() & (ModeLsNoGpu | ModeLsSkip)) != 0;
+}
+inline bool LsNoGpu() {
+	return PeriodSeconds() != 0 && ModeOn(ModeLsNoGpu) &&
+	       LsAfterStart();
+}
+inline bool LsSkip() {
+	if (Common::RtSwitch::Never()) return true; // w260
+	return PeriodSeconds() != 0 && ModeOn(ModeLsSkip) &&
+	       LsAfterStart();
+}
+namespace LsDetail {
+inline std::array<std::atomic<uint64_t>, 64>& Addrs() {
+	static std::array<std::atomic<uint64_t>, 64> addrs {};
+	return addrs;
+}
+} // namespace LsDetail
+// Record time: a listed shader ran from guest code address `addr`.
+inline void LsNoteAddr(uint64_t addr, uint64_t hash) {
+	if (addr == 0 || !LsConfigured() || !LsListed(hash)) return;
+	auto& a = LsDetail::Addrs();
+	for (auto& slot: a) {
+		uint64_t cur = slot.load(std::memory_order_relaxed);
+		if (cur == addr) return;
+		if (cur == 0 && slot.compare_exchange_strong(cur, addr, std::memory_order_relaxed)) return;
+	}
+}
+inline bool LsSkipAddr(uint64_t addr) {
+	if (addr == 0) return false;
+	for (const auto& slot: LsDetail::Addrs()) {
+		const uint64_t cur = slot.load(std::memory_order_relaxed);
+		if (cur == 0) return false;
+		if (cur == addr) return true;
+	}
+	return false;
+}
+
+inline uint32_t EmptyWorkLevel() {
+	if (PeriodSeconds() == 0 || !State().load(std::memory_order_relaxed)) {
+		return 0;
+	}
+	const auto mask = ModeMask();
+	// KYTY_EMPTY_AFTER=<seconds>: no empty work before this much run time (keeps loading intact).
+	static const auto   start = std::chrono::steady_clock::now();
+	static const double after = [] {
+		const char* value = KYTY_ENV("KYTY_EMPTY_AFTER");
+		return value != nullptr ? std::atof(value) : 0.0;
+	}();
+	if (after > 0.0 &&
+	    std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() < after) {
+		return 0;
+	}
+	// 1: 1x1 scissors. 2: also minimal draws. 3: also 1x1x1 compute dispatches.
+	return (mask & ModeEmpty3) != 0 ? 3u
+	       : (mask & ModeEmpty2) != 0 ? 2u : ((mask & ModeEmpty1) != 0 ? 1u : 0u);
 }
 
 inline bool RunOverlapWindow() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeRunOverlap) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeRunOverlap);
 }
 
 // "flipnow" (v319): KYTY_FLIP_IMMEDIATE in the on windows (a ready flip is presented at once instead
 // of at the next 60 Hz vblank), to measure what vblank quantization costs.
 inline bool FlipNowWindow() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeFlipNow) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeFlipNow);
 }
 
 // "gpuslow" (v321): a causal test, not an optimization. In the on windows every draw and dispatch
@@ -673,7 +991,7 @@ inline void GpuSlowSpin() {
 		return;
 	}
 	static const int64_t ns = [] {
-		const char* value = std::getenv("KYTY_GPU_SLOW_NS");
+		const char* value = KYTY_ENV("KYTY_GPU_SLOW_NS");
 		return value != nullptr ? std::strtoll(value, nullptr, 10) : int64_t {1500};
 	}();
 	const auto end = std::chrono::steady_clock::now() + std::chrono::nanoseconds(ns);
@@ -692,8 +1010,7 @@ inline bool DirtyFilterWindow() {
 }
 
 inline bool IdleAtFlip() {
-	return PeriodSeconds() != 0 && (ModeMask() & ModeIdle) != 0 &&
-	       State().load(std::memory_order_relaxed);
+	return PeriodSeconds() != 0 && ModeOn(ModeIdle);
 }
 
 } // namespace Libs::Graphics::SyncToggle

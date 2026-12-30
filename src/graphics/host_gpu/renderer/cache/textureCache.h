@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 #include "graphics/host_gpu/renderer/image/image.h"
+#include "graphics/host_gpu/renderer/cache/imagePeek.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
 
 #include <algorithm>
@@ -53,13 +54,18 @@ public:
 		// minimum LOD). Not part of any lookup.
 		bool          whole_chain = false;
 	};
+	// R1: PeekImageLocked over the lock-free published records (imagePeek.h); any thread.
+	[[nodiscard]] static int PeekImageShared(const ImageDesc& desc, bool exact_format, ImageId& id,
+	                                         ImagePeek::Token* token = nullptr);
 
 	TextureCache(GraphicContext& graphics, CommandScheduler& scheduler, PageManager& page_manager,
 	             BufferCache& buffer_cache);
 	~TextureCache();
 	KYTY_CLASS_NO_COPY(TextureCache);
 
-	[[nodiscard]] ImageId       FindImage(ImageDesc& desc, bool exact_format = false);
+	// v517: plan_token/plan_id: a lock-free lookup made earlier (R2 item plans), used when still valid.
+	[[nodiscard]] ImageId       FindImage(ImageDesc& desc, bool exact_format = false,
+	                                      const ImagePeek::Token* plan_token = nullptr, ImageId plan_id = {});
 	void                        UpdateImage(ImageId id);
 	[[nodiscard]] ImageId       FindImageFromRange(uint64_t address, uint64_t size,
 	                                               bool ensure_valid = true);
@@ -122,6 +128,8 @@ public:
 	// v386 [mem-census]: what the cache holds.
 	[[nodiscard]] uint64_t TotalUsedMemory() const noexcept { return m_total_used_memory; }
 	[[nodiscard]] uint64_t PinnedMemory() const noexcept { return m_pinned_bytes; }
+	// v471 (KYTY_MEM_DETAIL=1, [mem-textures]): registered images by pinned / last access, largest pinned.
+	[[nodiscard]] std::string DescribeImages(uint64_t frame) const;
 	[[nodiscard]] size_t   ImageCount() const noexcept { return m_slot_images.size(); }
 	[[nodiscard]] uint64_t PressureThreshold() const noexcept { return m_pressure_gc_memory; }
 	[[nodiscard]] size_t   EvictableCount() const noexcept { return m_bindless_evictable.size(); }
@@ -267,6 +275,8 @@ private:
 	// Caller holds m_lock; it also serializes the per-image query epoch.
 	[[nodiscard]] ImageIds      FindImagesInRegion(uint64_t address, uint64_t size,
 	                                               bool page_overlap) const;
+	// v498 check-only peek (KYTY_PEEK_CHECK; textureCache.cpp). m_lock held.
+	[[nodiscard]] int PeekImageLocked(const ImageDesc& desc, bool exact_format, ImageId& id) const;
 	[[nodiscard]] OverlapResult ResolveOverlap(const ImageInfo& requested, BindingType binding,
 	                                           ImageId cached, ImageId merged);
 	[[nodiscard]] ImageId       ResolveDepthOverlap(const ImageInfo& requested, BindingType binding,
@@ -285,6 +295,9 @@ private:
 	void DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset);
 	void CommitGpuWrite(Image& image);
 	// Caller holds m_lock. Volume layer ranges select depth slices.
+	// w178: zeroes the 64 KB blocks of a one-level, one-layer colour image that lie in guest [begin, end); false: not that kind.
+	bool ZeroImageBlocks(Image& image, uint64_t begin, uint64_t end);
+	std::unique_ptr<Buffer> m_zero_blocks;
 	void ClearImage(CommandBuffer& command, ImageId id, vk::Format format,
 	                const vk::ImageSubresourceRange& range, const vk::ClearValue& clear);
 	void PrepareImageCopy(Image& image);

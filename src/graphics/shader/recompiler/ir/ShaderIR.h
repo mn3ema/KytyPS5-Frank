@@ -2,6 +2,7 @@
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_SHADERIR_H_
 
 #include "graphics/shader/recompiler/ir/RtCallable.h"
+#include "common/cachedGetenv.h"
 #include "common/common.h"
 #include "common/stringUtils.h"
 #include "graphics/guest_gpu/gpu_defs.h"
@@ -34,7 +35,7 @@ namespace Libs::Graphics::ShaderRecompiler::IR {
 // normally in this mode (the descriptor the host evaluated).
 inline bool G6Verify() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_G6_VERIFY");
+		const char* value = KYTY_ENV("KYTY_G6_VERIFY");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -118,6 +119,27 @@ struct MemoryInfo {
 		return !typed && !formatted &&
 		       ((data_bits == 8u && opcode == ValueOpcode::LoadBufferU8) ||
 		        (data_bits == 16u && opcode == ValueOpcode::LoadBufferU16));
+	}
+
+	// Raw DWORD stores through a V# the GPU computes (GTA VI compute): they write guest memory by
+	// device address (has_address_writes). Only where the descriptor is not a valid runtime value.
+	[[nodiscard]] bool SupportsIndirectBufferStore(ValueOpcode opcode) const {
+		if (formatted) {
+			// BUFFER_STORE_FORMAT_X: the V#'s format is encoded in the shader.
+			return !typed && data_bits == 32u && opcode == ValueOpcode::StoreBufferU32;
+		}
+		return !typed && data_bits == 32u &&
+		       (opcode == ValueOpcode::StoreBufferU32 || opcode == ValueOpcode::StoreBufferU32x2 ||
+		        opcode == ValueOpcode::StoreBufferU32x3 || opcode == ValueOpcode::StoreBufferU32x4);
+	}
+
+	// TBUFFER_LOAD_FORMAT_* through a GPU-selected descriptor (GTA VI compute): the format is the
+	// instruction's, so it is decoded at compile time; only the address and bounds come from the
+	// V# the shader computed. Only where the descriptor is not a valid runtime value.
+	[[nodiscard]] bool SupportsIndirectTypedLoad(ValueOpcode opcode) const {
+		return typed && formatted && data_bits == 32u &&
+		       (opcode == ValueOpcode::LoadBufferU32 || opcode == ValueOpcode::LoadBufferU32x2 ||
+		        opcode == ValueOpcode::LoadBufferU32x3 || opcode == ValueOpcode::LoadBufferU32x4);
 	}
 
 	bool operator==(const MemoryInfo& other) const = default;
@@ -690,9 +712,9 @@ struct BindingLayout {
 // Serialized by the shader disk cache (shaderDiskCache.cpp, Visit): a new field goes there too.
 struct ShaderInfo {
 	static constexpr uint32_t MaxBuffers      = 64;
-	static constexpr uint32_t MaxImages       = 64;
+	static constexpr uint32_t MaxImages       = 128;
 	static constexpr uint32_t MaxSamplers     = 32;
-	static constexpr uint32_t MaxSampledPairs = 64;
+	static constexpr uint32_t MaxSampledPairs = 256;
 	static_assert(RtBufferCapacity == MaxBuffers);
 
 	std::vector<BufferResource>      buffers;
@@ -935,6 +957,18 @@ struct Program: ResourcePlan {
 	// While one module of a merged split is emitted (program.blocks its range): every module's
 	// blocks, which the binding layout was made from (CollectMemoryResources, UsesFlattenedSrt).
 	const BlockList*              layout_blocks    = nullptr;
+	// w56: the whole-program answers about layout_blocks, made once for all the modules (each
+	// module's emission walked every module's blocks three times: quadratic in the callables,
+	// 6.6 s for e6d76d24 with 119 of them, 19 s with 202). Set (and owned) by CompileProgram.
+	struct LayoutAnswers {
+		bool                  collected = false; // CollectMemoryResources
+		std::vector<uint32_t> buffers;
+		bool                  lds = false, gds = false;
+		int8_t                flattened      = -1; // UsesFlattenedSrt: -1 not asked yet
+		int8_t                lane_sensitive = -1; // a lane-sensitive block anywhere
+		uint32_t              lane_scope     = 0;  // the wave LDS scope that answer was for
+	};
+	LayoutAnswers*                layout_answers   = nullptr;
 	CFG::FailureKind              cfg_failure_kind    = CFG::FailureKind::None;
 	std::string                   fallback_reason;
 	std::vector<BlockInfo>        block_info;

@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_COMMON_FRAMESKIPS_H_
 
 #include <atomic>
+#include "common/cachedGetenv.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -20,7 +21,7 @@ enum Reason : uint32_t { GaveUp, SkipList, Resources, PipelinePending, NoPipelin
 
 inline bool Enabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_FRAME_SKIPS");
+		const char* value = KYTY_ENV("KYTY_FRAME_SKIPS");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -47,7 +48,7 @@ inline bool Watched(uint64_t ps_hash) {
 			uint64_t hashes[16] {};
 			int      count = 0;
 		} result;
-		const char* value = std::getenv("KYTY_FRAME_SKIPS_PS");
+		const char* value = KYTY_ENV("KYTY_FRAME_SKIPS_PS");
 		if (value == nullptr) {
 			value = "fcfb268bca438b2d,1574cecd82c28df4,845545cc4ff30ff8";
 		}

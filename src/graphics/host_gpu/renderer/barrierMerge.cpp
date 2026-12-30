@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/barrierMerge.h"
+#include "common/cachedGetenv.h"
 
 #include "graphics/host_gpu/renderer/barrierSink.h"
 
@@ -23,7 +24,7 @@ bool MergeConfigured() {
 	static const bool configured = [] {
 		// Default on since v438c (fps plan step 2, 11-15: GPU -1.2 ms a frame in the fight with replay
 		// on; a full barrier right behind another adds nothing). KYTY_BARRIER_MERGE=0: off.
-		const char* value = std::getenv("KYTY_BARRIER_MERGE");
+		const char* value = KYTY_ENV("KYTY_BARRIER_MERGE");
 		return (value == nullptr || value[0] != '0') ||
 		       (SyncToggle::PeriodSeconds() != 0 &&
 		        (SyncToggle::ModeMask() & SyncToggle::ModeBarrierMerge) != 0);
@@ -33,7 +34,7 @@ bool MergeConfigured() {
 
 bool MergeActive() {
 	static const bool always = [] {
-		const char* value = std::getenv("KYTY_BARRIER_MERGE");
+		const char* value = KYTY_ENV("KYTY_BARRIER_MERGE");
 		const bool  toggled = SyncToggle::PeriodSeconds() != 0 && (SyncToggle::ModeMask() & SyncToggle::ModeBarrierMerge) != 0;
 		return !toggled && (value == nullptr || value[0] != '0');
 	}();
@@ -151,7 +152,7 @@ PFN_vkCmdPipelineBarrier2 g_barrier2_khr = nullptr;
 
 bool CoalesceConfigured() {
 	static const bool configured = [] {
-		const char* value = std::getenv("KYTY_BARRIER_COALESCE");
+		const char* value = KYTY_ENV("KYTY_BARRIER_COALESCE");
 		const bool  wanted = (value != nullptr && value[0] == '1') ||
 		                     (SyncToggle::PeriodSeconds() != 0 &&
 		                      (SyncToggle::ModeMask() & SyncToggle::ModeBarrierCoalesce) != 0);
@@ -164,7 +165,7 @@ bool CoalesceActive() {
 	static const bool toggled = SyncToggle::PeriodSeconds() != 0 &&
 	                            (SyncToggle::ModeMask() & SyncToggle::ModeBarrierCoalesce) != 0;
 	if (!CoalesceConfigured()) return false;
-	return !toggled || SyncToggle::State().load(std::memory_order_relaxed);
+	return !toggled || SyncToggle::ModeOn(SyncToggle::ModeBarrierCoalesce);
 }
 
 // The group of barriers held back for one command buffer. A command buffer is recorded by one
@@ -197,6 +198,23 @@ inline PendingGroup& PendingOf(VkCommandBuffer command) {
 // g_pending_mutex held. Records the group as one barrier.
 void RecordGroup(PendingGroup& group) {
 	if (!group.active) return;
+	// w246: a layout change and another barrier of the group may order each other only through the stage they
+	// share (write -> barrier to stage A -> layout change from stage A). In one call every barrier waits for
+	// its own source only, so with a layout change in the group all of it takes the group's union.
+	if (group.image_count != 0 && (group.has_memory || group.image_count > 1)) {
+		for (uint32_t i = 0; i < group.image_count; i++) {
+			group.src_stage |= group.images[i].srcStageMask;
+			group.dst_stage |= group.images[i].dstStageMask;
+			group.src_access |= group.images[i].srcAccessMask;
+			group.dst_access |= group.images[i].dstAccessMask;
+		}
+		for (uint32_t i = 0; i < group.image_count; i++) {
+			group.images[i].srcStageMask  = group.src_stage;
+			group.images[i].dstStageMask  = group.dst_stage;
+			group.images[i].srcAccessMask = group.src_access;
+			group.images[i].dstAccessMask = group.dst_access;
+		}
+	}
 	VkMemoryBarrier2 memory {};
 	memory.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
 	memory.srcStageMask  = group.src_stage;
@@ -457,6 +475,13 @@ struct Hook<Id, R(VKAPI_PTR*)(VkCommandBuffer, A...)> {
 	static R VKAPI_PTR Call(VkCommandBuffer command, A... args) {
 		// KYTY_BARRIER_COALESCE: the barriers held back for this command buffer come first
 		// (hooks 0 and 2, begin and reset: the command buffer starts over, nothing to record).
+		if constexpr (Id >= 72 && Id <= 80) { // w246: how often the barrier after it would have been left out
+			static std::atomic<uint32_t> behind {0}, all {0};
+			if (t_merge_thread && BehindFullBarrier(command)) behind.fetch_add(1, std::memory_order_relaxed);
+			if (const auto n = all.fetch_add(1, std::memory_order_relaxed) + 1; (n & (n - 1u)) == 0 && n >= 64) {
+				std::fprintf(stderr, "[barrier-merge] ray tracing command %d: %u recorded, %u right behind a full barrier\n", Id, n, behind.load());
+			}
+		}
 		RecordPendingBefore(command, Id == 0 || Id == 2);
 		NoteCommand(command);
 		return original(command, args...);
@@ -571,6 +596,19 @@ void InstallBarrierMerge() {
 	KYTY_MERGE_HOOK(69, vkCmdSetEvent2KHR);
 	KYTY_MERGE_HOOK(70, vkCmdResetEvent2KHR);
 	KYTY_MERGE_HOOK(71, vkCmdWaitEvents2KHR);
+	// w246: ray tracing work. Without these a trace was no command here: the barrier after one was left out
+	// when a full barrier stood right before it ("behind a full barrier"), so what read the trace's output
+	// did not wait for it, and held-back barriers would have been recorded after the trace.
+	KYTY_MERGE_HOOK(72, vkCmdTraceRaysKHR);
+	KYTY_MERGE_HOOK(73, vkCmdTraceRaysIndirectKHR);
+	KYTY_MERGE_HOOK(74, vkCmdTraceRaysIndirect2KHR);
+	KYTY_MERGE_HOOK(75, vkCmdBuildAccelerationStructuresKHR);
+	KYTY_MERGE_HOOK(76, vkCmdBuildAccelerationStructuresIndirectKHR);
+	KYTY_MERGE_HOOK(77, vkCmdCopyAccelerationStructureKHR);
+	KYTY_MERGE_HOOK(78, vkCmdCopyAccelerationStructureToMemoryKHR);
+	KYTY_MERGE_HOOK(79, vkCmdCopyMemoryToAccelerationStructureKHR);
+	KYTY_MERGE_HOOK(80, vkCmdWriteAccelerationStructuresPropertiesKHR);
+	KYTY_MERGE_HOOK(81, vkCmdDispatchBaseKHR);
 #undef KYTY_MERGE_HOOK
 	std::fprintf(stderr, "[barrier-merge] barriers behind a full barrier are left out%s\n",
 	             SyncToggle::PeriodSeconds() != 0 ? " (in the toggle's on windows)" : "");

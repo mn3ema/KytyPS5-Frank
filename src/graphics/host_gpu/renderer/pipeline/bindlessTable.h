@@ -12,6 +12,7 @@
 #include <atomic>
 #include <deque>
 #include <mutex>
+#include <thread>
 #include <utility>
 #include <memory>
 #include <span>
@@ -61,7 +62,7 @@ public:
 	static constexpr uint32_t Placeholders       = ImageArrays * PlaceholderColors;
 	static constexpr uint32_t MaxImagesPerArray  = 65536; // E3 settles every entry of a heap
 	static_assert(MaxImagesPerArray == ShaderRecompiler::IR::BindlessMaxSlots);
-	static constexpr uint32_t TranslationEntries = 1u << 20u;
+	static constexpr uint32_t TranslationEntries = 1u << 22u; // w175: 1 << 20 was full after 12 minutes
 	static constexpr uint32_t MaxSamplers        = 4096;
 
 	BindlessTable(GraphicContext& graphics, CommandScheduler& scheduler, PageManager& page_manager);
@@ -163,7 +164,8 @@ public:
 	// the translation buffer is full.
 	[[nodiscard]] Heap* FindOrCreateHeap(uint64_t base, uint32_t table_offset, uint32_t binding,
 	                                     uint32_t entries,
-	                                     const ShaderRecompiler::IR::ImageResource& resource);
+	                                     const ShaderRecompiler::IR::ImageResource& resource,
+	                       bool exact = false);
 	[[nodiscard]] std::deque<Heap>& Heaps() noexcept { return m_heaps; }
 	// v375 (device loss): every heap key whose T# in guest memory now points into [lo, hi), and
 	// every key Kyty settled from such a T#, with its slot, translation entry and resolved image.
@@ -258,7 +260,13 @@ public:
 	// the key's reference. Its slot keeps the old view, which frames in flight may still sample;
 	// a new resolution takes a new slot. True when the image has no reference left, so it need
 	// not stay pinned in the texture cache.
-	[[nodiscard]] bool ReleaseKey(Heap& heap, uint32_t key);
+	// w133: keep_visible = the GPU goes on finding the old slot; the caller settles the key again and
+	// then hands the old slot to HoldUntilPublished.
+	[[nodiscard]] bool ReleaseKey(Heap& heap, uint32_t key, bool keep_visible = false);
+	// w133: the slot a key had before it was settled again is retired once the key's new translation
+	// entry is visible to the GPU (PublishSafe). Until then the old texture is sampled: a pending
+	// entry in between showed as a frame or two of placeholders (reflections with wrong pictures).
+	void HoldUntilPublished(const Heap& heap, uint32_t key, uint32_t binding, uint32_t slot);
 
 	// A guest sampler heap as one kind of use samples it: a region of the sampler array that
 	// mirrors its S# records, key for key. Uses differ in whether the depth-compare function is
@@ -317,6 +325,10 @@ public:
 	// KYTY_FAULT_MAP=1: names the slots that still hold one of these views.
 	void ReportHeldViews(std::span<const vk::ImageView> views, const char* what);
 	[[nodiscard]] bool ReleaseViews(std::span<const vk::ImageView> views);
+	// w198: whether a slot holds the view; yes for a thread that does not write the slots.
+	[[nodiscard]] bool HoldsView(vk::ImageView view) const {
+		return m_slot_thread != std::this_thread::get_id() || m_view_slots.contains(static_cast<VkImageView>(view));
+	}
 	// KYTY_FAULT_MAP=1, at device loss: every translation entry (live heap regions and the regions
 	// heaps moved away from) against what the CPU thinks its slot holds: destroyed views, free
 	// slots, slots past the allocated range ([bindless-audit]).
@@ -328,7 +340,7 @@ public:
 	void PublishSafe();
 
 private:
-	[[nodiscard]] bool AllocateRegion(Heap& heap, uint32_t entries);
+	[[nodiscard]] bool AllocateRegion(Heap& heap, uint32_t entries, bool exact = false);
 public:
 
 private:
@@ -361,6 +373,7 @@ private:
 	std::atomic<uint64_t> m_watch_high {0};
 	std::atomic<uint64_t> m_watch_generation {1};
 	uint64_t              m_unregistered_keys = 0;
+	std::thread::id       m_slot_thread; // w198: the one that writes the slots
 	std::deque<Heap>        m_heaps;
 	std::array<std::deque<std::pair<uint32_t, uint64_t>>, ImageArrays> m_free_slots; // slot, tick
 	std::unordered_map<uint64_t, std::vector<std::pair<Heap*, uint32_t>>> m_image_refs;
@@ -372,6 +385,9 @@ private:
 	std::array<std::vector<Heap*>, ImageArrays>         m_address_heaps;
 	std::unordered_map<uint64_t, Heap*>                 m_address_heap_index; // block | phase / 4 | binding << 3 (blocks are 16 KB aligned)
 	uint32_t                                            m_address_directory_full = 0;
+	std::vector<uint64_t>                               m_address_births; // w175: per directory slot, when it was filled
+	uint64_t                                            m_address_birth = 0;
+	uint32_t                                            m_region_told   = 0;
 	std::array<Heap, ShaderRecompiler::IR::BindlessValueBindings> m_value_heaps;
 	uint32_t                                            m_value_directory_full = 0;
 	std::array<uint32_t, ImageArrays> m_next_slot {PlaceholderColors, PlaceholderColors,
@@ -421,6 +437,11 @@ private:
 	// finished the current tick (RetireSlot). Slots waiting for that, as binding << 32 | slot.
 	void                                RetireSlot(uint32_t binding, uint32_t slot);
 	std::unordered_map<uint64_t, bool>  m_retiring;
+	// w133 (under m_publish_mutex): translation entry -> the old slots it still names or named.
+	std::unordered_map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> m_held_slots;
+	[[nodiscard]] std::vector<std::pair<uint32_t, uint32_t>> TakeHeldSlots(uint32_t entry); // lock held
+	void DropHeldSlot(uint32_t binding, uint32_t slot, bool hide);
+	uint64_t m_held_count = 0;
 	// v122 sweep (RecordSlotSweep).
 	vk::DescriptorSetLayout m_sweep_set_layout      = nullptr;
 	vk::PipelineLayout      m_sweep_pipeline_layout = nullptr;

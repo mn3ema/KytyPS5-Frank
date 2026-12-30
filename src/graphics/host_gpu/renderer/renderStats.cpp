@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/renderStats.h"
+#include "common/cachedGetenv.h"
 
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/renderer/syncToggle.h"
@@ -169,7 +170,7 @@ MultiStats& GetMultiStats() {
 
 bool MultiDrawProbeEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_MULTI_DRAW_PROBE");
+		const char* value = KYTY_ENV("KYTY_MULTI_DRAW_PROBE");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -238,7 +239,7 @@ void NoteMultiDrawPacket(uint32_t draws, uint32_t same_as_first, uint32_t draw_i
 
 bool MultiDrawReplayConfigured() {
 	static const bool configured = [] {
-		const char* value = std::getenv("KYTY_MULTI_DRAW_REPLAY");
+		const char* value = KYTY_ENV("KYTY_MULTI_DRAW_REPLAY");
 		return (value != nullptr && value[0] == '1') ||
 		       (SyncToggle::PeriodSeconds() != 0 &&
 		        (SyncToggle::ModeMask() & SyncToggle::ModeReplay) != 0);
@@ -248,7 +249,7 @@ bool MultiDrawReplayConfigured() {
 
 bool MultiDrawReplayActive() {
 	static const bool always = [] {
-		const char* value = std::getenv("KYTY_MULTI_DRAW_REPLAY");
+		const char* value = KYTY_ENV("KYTY_MULTI_DRAW_REPLAY");
 		return value != nullptr && value[0] == '1';
 	}();
 	return always || SyncToggle::ReplayWindow();
@@ -256,7 +257,7 @@ bool MultiDrawReplayActive() {
 
 bool IndirectReplayConfigured() {
 	static const bool configured = [] {
-		const char* value = std::getenv("KYTY_INDIRECT_REPLAY");
+		const char* value = KYTY_ENV("KYTY_INDIRECT_REPLAY");
 		return (value != nullptr && value[0] == '1') ||
 		       (SyncToggle::PeriodSeconds() != 0 &&
 		        (SyncToggle::ModeMask() & SyncToggle::ModeIndirectReplay) != 0);
@@ -266,7 +267,7 @@ bool IndirectReplayConfigured() {
 
 bool IndirectReplayActive() {
 	static const bool always = [] {
-		const char* value = std::getenv("KYTY_INDIRECT_REPLAY");
+		const char* value = KYTY_ENV("KYTY_INDIRECT_REPLAY");
 		return value != nullptr && value[0] == '1';
 	}();
 	return always || SyncToggle::IndirectReplayWindow();
@@ -407,7 +408,7 @@ void NoteMultiPacket(MultiPacketNote note, uint64_t count) {
 
 bool Enabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_RENDER_STATS");
+		const char* value = KYTY_ENV("KYTY_RENDER_STATS");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;

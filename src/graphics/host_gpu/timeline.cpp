@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/timeline.h"
+#include "common/cachedGetenv.h"
 
 #include "common/logging/log.h"
 #include "kernel/pthread.h"
@@ -45,7 +46,7 @@ const auto g_process_start = std::chrono::steady_clock::now();
 const Window& GetWindow() {
 	static const Window window = [] {
 		Window result;
-		const char* value = std::getenv("KYTY_TIMELINE");
+		const char* value = KYTY_ENV("KYTY_TIMELINE");
 		if (value != nullptr) {
 			char* end = nullptr;
 			if (value[0] == 't') {
@@ -183,7 +184,7 @@ namespace {
 
 int64_t HitchCostMs() {
 	static const int64_t ms = [] {
-		const char* value = std::getenv("KYTY_HITCH_COST_MS");
+		const char* value = KYTY_ENV("KYTY_HITCH_COST_MS");
 		return value != nullptr ? static_cast<int64_t>(std::strtoll(value, nullptr, 10)) : int64_t {0};
 	}();
 	return ms;
@@ -500,3 +501,16 @@ void Record(char kind, uint64_t hash, uint64_t ticks) {
 }
 
 } // namespace Libs::Graphics::CpuCost
+
+// v519 (itemPlan.h): the calling thread's CPU cycles (immune to clock changes, excludes waits).
+namespace Libs::Graphics::ItemPlan {
+uint64_t ThreadCycles() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	ULONG64 cycles = 0;
+	if (QueryThreadCycleTime(GetCurrentThread(), &cycles) == 0) return 0;
+	return static_cast<uint64_t>(cycles);
+#else
+	return 0;
+#endif
+}
+} // namespace Libs::Graphics::ItemPlan

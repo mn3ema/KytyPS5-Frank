@@ -2,6 +2,8 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMGTRACE_H_
 
 #include <atomic>
+#include "common/cachedGetenv.h"
+#include "graphics/host_gpu/renderer/liveKnobs.h"
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -16,10 +18,11 @@ namespace Libs::Graphics::ImgTrace {
 
 inline uint64_t Address() {
 	static const uint64_t address = [] {
-		const char* value = std::getenv("KYTY_IMG_TRACE");
+		const char* value = KYTY_ENV("KYTY_IMG_TRACE");
 		return value != nullptr ? std::strtoull(value, nullptr, 16) : uint64_t {0};
 	}();
-	return address;
+	const auto live = LiveKnobs::g_trace.load(std::memory_order_relaxed);
+	return live != 0 ? live : address;
 }
 
 uint64_t CurrentFlip();

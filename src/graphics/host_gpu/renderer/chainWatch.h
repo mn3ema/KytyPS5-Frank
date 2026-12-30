@@ -10,6 +10,7 @@
 // to stderr with the prefix [chain].
 
 #include "kernel/memory.h"
+#include "common/cachedGetenv.h"
 
 #include <array>
 #include <cinttypes>
@@ -46,7 +47,7 @@ inline State& Get() {
 
 inline const std::string& List() {
 	static const std::string list = [] {
-		const char* value = std::getenv("KYTY_CHAIN_WATCH");
+		const char* value = KYTY_ENV("KYTY_CHAIN_WATCH");
 		return value != nullptr ? std::string(value) : std::string();
 	}();
 	return list;

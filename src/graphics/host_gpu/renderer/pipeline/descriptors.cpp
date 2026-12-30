@@ -1,4 +1,8 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+#include "graphics/host_gpu/renderer/p3d.h"
+#include "common/cachedGetenv.h"
+#include "graphics/host_gpu/renderer/itemPlan.h"
+#include "graphics/host_gpu/renderer/cache/bufferPeek.h"
 #include "common/frameSkips.h"
 #include "graphics/host_gpu/renderer/htileWatch.h"
 #include "graphics/host_gpu/renderer/imgTrace.h"
@@ -7,6 +11,7 @@
 
 #include "graphics/host_gpu/renderer/image/imageHistory.h"
 #include "graphics/host_gpu/timeline.h"
+#include "graphics/host_gpu/renderer/constCensus.h"
 #include "common/floorStats.h"
 #include "common/fpsLog.h"
 
@@ -50,6 +55,7 @@
 #include <unordered_set>
 #include <mutex>
 #include <algorithm>
+#include <optional>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -107,7 +113,7 @@ void LogWords(const uint32_t* words, size_t count) {
 
 static uint64_t WatchedShaderHash() {
 	static const uint64_t hash = [] {
-		const char* value = std::getenv("KYTY_WATCH_SHADER");
+		const char* value = KYTY_ENV("KYTY_WATCH_SHADER");
 		return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
 	}();
 	return hash;
@@ -121,7 +127,7 @@ uint64_t WatchedShaderFirstFrame() {
 
 bool InWatchedShaderFrame(uint64_t hash, uint64_t presented_frame, std::atomic<uint32_t>& logged) {
 	static const uint64_t delta = [] {
-		const char* value = std::getenv("KYTY_WATCH_SHADER_FRAME");
+		const char* value = KYTY_ENV("KYTY_WATCH_SHADER_FRAME");
 		return value != nullptr ? std::strtoull(value, nullptr, 10) : UINT64_MAX;
 	}();
 	if (hash == 0 || hash != WatchedShaderHash()) {
@@ -250,7 +256,7 @@ static bool IsMultisampledTexture(Prospero::ImageType type) {
 // A/B switch for bounded buffer writes (KYTY_BOUNDED_BUFFER_WRITES=0 marks every written buffer's
 // whole range GPU-written, as before).
 static const bool g_bounded_buffer_writes = [] {
-	const char* value = std::getenv("KYTY_BOUNDED_BUFFER_WRITES");
+	const char* value = KYTY_ENV("KYTY_BOUNDED_BUFFER_WRITES");
 	return value == nullptr || value[0] != '0';
 }();
 
@@ -270,7 +276,7 @@ struct DiagShaderScope {
 // KYTY_WRITE_BITMAP_MIN_KB (default 1024), as BufferCache's.
 static uint64_t WriteBitmapMinBytesForBinding() {
 	static const uint64_t bytes = [] {
-		const char* value = std::getenv("KYTY_WRITE_BITMAP_MIN_KB");
+		const char* value = KYTY_ENV("KYTY_WRITE_BITMAP_MIN_KB");
 		return (value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {1024}) * 1024u;
 	}();
 	return bytes;
@@ -280,7 +286,7 @@ static uint64_t WriteBitmapMinBytesForBinding() {
 // the same range and kind in the same recording (the hit ceiling of a per-submission obtain memo),
 // and how long obtains take, first vs repeat. [obtain-memo] every 5 s.
 static void NoteObtain(uint64_t tick, uint64_t address, uint64_t size, uint32_t kind, uint64_t ns) {
-	static const bool enabled = std::getenv("KYTY_MEMO_STATS") != nullptr;
+	static const bool enabled = KYTY_ENV("KYTY_MEMO_STATS") != nullptr;
 	if (!enabled) {
 		return;
 	}
@@ -338,6 +344,9 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 		if (ShaderRecompiler::Spirv::GetRobustBufferAccess()) {
 			return {nullptr, 0, VK_WHOLE_SIZE};
 		}
+		if (auto* p3d = P3d::Current(); p3d != nullptr) {
+			return {vk::Buffer(reinterpret_cast<VkBuffer>(p3d->null_handle)), 0, 16};
+		}
 		return {context.GetBufferCache().GetBuffer(NULL_BUFFER_ID).Handle(), 0, 16};
 	}
 	const auto& graphics  = context.GetGraphics();
@@ -367,10 +376,39 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	                                   : tracked   ? "Rebind::ObtainTracked"
 	                                               : "Rebind::Obtain");
 	// The obtain is timed only for KYTY_MEMO_STATS (two clock reads per binding, ~600 k a second).
-	static const bool memo_stats = std::getenv("KYTY_MEMO_STATS") != nullptr;
+	static const bool memo_stats = KYTY_ENV("KYTY_MEMO_STATS") != nullptr;
 	const bool        time_obtain = memo_stats || !SyncToggle::HotPath();
 	const auto        obtain_start =
 	    time_obtain ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+	if (auto* p3d = P3d::Current(); p3d != nullptr) { // w05: no cache access on the worker
+		const auto* rec = BufferPeek::Peek(address, size);
+		if (rec == nullptr || tracked) {
+			p3d->Fail(rec == nullptr ? "peek" : "tracked");
+			return {vk::Buffer(reinterpret_cast<VkBuffer>(p3d->null_handle)), 0, 16};
+		}
+		const uint64_t p3d_offset  = address - rec->cpu_address;
+		const auto     p3d_aligned = Common::AlignDown(p3d_offset, alignment);
+		const auto     p3d_adjust  = p3d_offset - p3d_aligned;
+		if (p3d_adjust >= 256 || size > graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange - p3d_adjust) {
+			p3d->Fail("adjustment");
+			return {vk::Buffer(reinterpret_cast<VkBuffer>(p3d->null_handle)), 0, 16};
+		}
+		buffer_offset = static_cast<uint32_t>(p3d_adjust);
+		P3d::Intent intent;
+		intent.vaddr           = address;
+		intent.size            = size;
+		intent.slot_index      = rec->slot_index;
+		intent.slot_generation = rec->slot_generation;
+		intent.handle          = rec->handle;
+		intent.offset          = p3d_offset;
+		intent.written         = resource.written;
+		intent.texel           = resource.formatted;
+		intent.bounded         = bounded_write;
+		intent.written_vaddr   = address + written_begin;
+		intent.written_size    = written_end - std::min(written_begin, written_end);
+		p3d->intents.push_back(intent);
+		return {vk::Buffer(reinterpret_cast<VkBuffer>(rec->handle)), p3d_aligned, size + p3d_adjust};
+	}
 	auto [buffer, offset] =
 	    bounded_write
 	        ? context.GetBufferCache().ObtainBufferWritten(address, size, address + written_begin,
@@ -441,6 +479,10 @@ bool IsSupportedDepthTextureEncoding(const ShaderTextureResource& descriptor, bo
 	       (metadata_addr & 0x7fffu) == 0 &&
 	       descriptor.TileMode() == Prospero::TileMode::kDepth;
 }
+
+// w114: set while a T# found by its words or address is resolved (ResolveBindlessKey): a view the cached
+// image cannot give is no texture for that key, not the end of the run.
+static thread_local bool t_bindless_soft = false;
 
 static void ValidateSampledDepthBinding(const ShaderRecompiler::IR::ImageResource& resource,
                                         const ShaderTextureResource& descriptor, const Image& image,
@@ -770,7 +812,7 @@ static ImageViewInfo TextureViewInfo(const ShaderRecompiler::IR::ImageResource& 
 	}
 	const auto base_lod = view.base_level * 256u;
 	// KYTY_IGNORE_MIN_LOD=1: diagnostic, sample every mip regardless of the T#'s MIN_LOD clamp.
-	static const bool ignore_min_lod = std::getenv("KYTY_IGNORE_MIN_LOD") != nullptr;
+	static const bool ignore_min_lod = KYTY_ENV("KYTY_IGNORE_MIN_LOD") != nullptr;
 	if (!ignore_min_lod && descriptor.MinLod() > base_lod) {
 		view.min_lod = descriptor.MinLod() - base_lod;
 	}
@@ -929,7 +971,7 @@ TextureDescKey MakeTextureDescKey(const ShaderRecompiler::IR::ImageResource&   r
 
 bool TextureDescCacheEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_TEXTURE_DESC_CACHE");
+		const char* value = KYTY_ENV("KYTY_TEXTURE_DESC_CACHE");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -981,37 +1023,10 @@ TextureBinding RenderExecutor::ResolveStageTexture(const ShaderRecompiler::IR::I
 	return binding;
 }
 
-TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
-                                              const ShaderRecompiler::IR::DescriptorValue& value) {
-	const CpuCost::Phase cpu_phase_("ResolveTexture");
-	if (resource.atomic64 && !m_context.GetGraphics().shader_image_int64_atomics_enabled) {
-		EXIT("64-bit image atomics require shaderImageInt64Atomics\n");
-	}
-	auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
+// R2: ResolveTexture's description build (no cache lookup, no members), so a worker can make it too.
+static void BuildTextureDesc(const ShaderRecompiler::IR::ImageResource& resource,
+                             const ShaderTextureResource& descriptor, TextureDescEntry& out) {
 	const bool storage = resource.written;
-	if (storage) {
-		ValidateStorageImageResource(resource);
-	}
-
-	auto& texture_cache = m_context.GetTextureCache();
-	if (descriptor.IsNull()) {
-		auto       desc = NullTextureDesc(resource, storage ? TextureCache::BindingType::Storage
-		                                                    : TextureCache::BindingType::Texture);
-		const auto id   = texture_cache.FindImage(desc);
-		return {id, nullptr, std::move(desc)};
-	}
-
-	thread_local std::unordered_map<TextureDescKey, TextureDescEntry, TextureDescKeyHash> cache;
-	const bool use_cache = TextureDescCacheEnabled();
-	const auto key       = use_cache ? MakeTextureDescKey(resource, value) : TextureDescKey {};
-	if (use_cache) {
-		if (const auto it = cache.find(key); it != cache.end()) {
-			return FindResolvedTexture(resource, descriptor, it->second.desc,
-			                           it->second.shader_conversion, it->second.pixel_format,
-			                           it->second.view_format, it->second.size);
-		}
-	}
-
 	const auto address         = descriptor.Base40();
 	const auto width           = static_cast<uint32_t>(descriptor.Width5()) + 1u;
 	const auto height          = static_cast<uint32_t>(descriptor.Height5()) + 1u;
@@ -1082,6 +1097,35 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 			     static_cast<uint32_t>(tile));
 		}
 	}
+	// w127, KYTY_MIPVIEW_LOG=<hex guest address>[,...]: every distinct view of that image prints its
+	// mip fields ([mipview]), to see how a pass that writes single mip levels addresses them.
+	{
+		static const std::vector<uint64_t> watch = [] {
+			std::vector<uint64_t> r;
+			const char*           v = KYTY_ENV("KYTY_MIPVIEW_LOG");
+			while (v != nullptr && *v != '\0') {
+				char* e = nullptr;
+				r.push_back(std::strtoull(v, &e, 16));
+				v = e != nullptr && *e == ',' ? e + 1 : nullptr;
+			}
+			return r;
+		}();
+		if (!watch.empty() && std::any_of(watch.begin(), watch.end(), [&](uint64_t w) { return address >= w && address < w + 0x1000000ull; })) { // w129: anywhere in the 16 MB from that address
+			static std::mutex               m;
+			static std::set<std::string>    seen;
+			const auto line = fmt::format("[mipview] addr={:x} {}x{} storage={} mip_mode={} base={} last={} max_mip={} "
+			                              "physical={} view_levels={} levels={} view_base={} fmt={} tile={} words={:08x},{:08x},{:08x},{:08x}",
+			                              address, width, height, storage ? 1 : 0, static_cast<uint32_t>(resource.mip_mode),
+			                              static_cast<uint32_t>(base_level), static_cast<uint32_t>(last_level),
+			                              static_cast<uint32_t>(max_mip), physical_levels, view_levels, levels, view_base,
+			                              static_cast<uint32_t>(format), static_cast<uint32_t>(tile), descriptor.fields[1],
+			                              descriptor.fields[2], descriptor.fields[3], descriptor.fields[4]);
+			std::lock_guard lock(m);
+			if (seen.size() < 200 && seen.insert(line).second) {
+				std::fprintf(stderr, "%s\n", line.c_str());
+			}
+		}
+	}
 	uint32_t      pitch = 0;
 	TileSizeAlign size {};
 	if (multisampled) {
@@ -1138,9 +1182,28 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		(void)TileGetDccSize(width, height, volume ? depth : image_layers,
 		                     desc.info.bytes_per_block, physical_levels, tile, metadata_size,
 		                     std::countr_zero(samples));
-		desc.info.metadata.kind          = ImageMetadataKind::Dcc;
-		desc.info.metadata.range         = {descriptor.MetaAddr() << 8u, metadata_size.size};
-		desc.info.metadata.dcc_alpha_msb = descriptor.DccAlphaPos();
+		// w141: a T# whose metadata address is no guest address (a slot being written, or never used) is
+		// read as uncompressed; it ended the emulator ("invalid color metadata").
+		const GuestRange metadata_range {descriptor.MetaAddr() << 8u, metadata_size.size};
+		// w180: colour metadata is 4 KB aligned; a T# whose second half is something else (seen before the blocks and the
+		// noise, 12-24 and 12-25) is read as uncompressed, and shown whole.
+		if (metadata_range.address % 0x1000u != 0) {
+			static std::atomic<uint32_t> odd {0};
+			if (odd.fetch_add(1, std::memory_order_relaxed) < 40u) {
+				std::fprintf(stderr, "[odd-dcc] %s %08x %08x %08x %08x | %08x %08x %08x %08x (0x%llx %ux%u fmt%u)\n", storage ? "storage" : "texture",
+				             descriptor.fields[0], descriptor.fields[1], descriptor.fields[2], descriptor.fields[3], descriptor.fields[4],
+				             descriptor.fields[5], descriptor.fields[6], descriptor.fields[7], static_cast<unsigned long long>(address), width, height,
+				             static_cast<uint32_t>(format));
+			}
+		} else if (GuestRange {metadata_range.address, std::max<uint64_t>(metadata_range.size, 1)}.Valid()) {
+			desc.info.metadata.kind          = ImageMetadataKind::Dcc;
+			desc.info.metadata.range         = metadata_range;
+			desc.info.metadata.dcc_alpha_msb = descriptor.DccAlphaPos();
+		} else if (static std::atomic<uint32_t> reports {0}; reports.fetch_add(1, std::memory_order_relaxed) < 20u) {
+			std::fprintf(stderr, "[bad-dcc] texture 0x%llx (%ux%u, format %u): metadata address 0x%llx ignored\n",
+			             static_cast<unsigned long long>(address), width, height, static_cast<uint32_t>(format),
+			             static_cast<unsigned long long>(metadata_range.address));
+		}
 	}
 	if (samples > 1) {
 		desc.info.mip_layout[0] = {0, size.size, pitch, height};
@@ -1151,16 +1214,102 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	                                 view_levels, desc.info.resources.layers);
 	desc.view_info.base_level = view_base;
 	desc.type = storage ? TextureCache::BindingType::Storage : TextureCache::BindingType::Texture;
+	out.desc              = std::move(desc);
+	out.pixel_format      = pixel_format;
+	out.view_format       = view_format;
+	out.size              = size.size;
+	out.shader_conversion = shader_conversion;
+}
 
+static void PlanOneTexture(const ShaderRecompiler::IR::ImageResource&   resource,
+                           const ShaderRecompiler::IR::DescriptorValue& value, TextureCache::ImageDesc& desc,
+                           bool& exact_format) {
+	const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
+	if (descriptor.IsNull()) { // as ResolveTexture's null branch
+		desc         = NullTextureDesc(resource, resource.written ? TextureCache::BindingType::Storage
+		                                                          : TextureCache::BindingType::Texture);
+		exact_format = false;
+		return;
+	}
+	TextureDescEntry entry;
+	::Libs::Graphics::BuildTextureDesc(resource, descriptor, entry);
+	desc             = std::move(entry.desc);
+	desc.whole_chain = resource.unfiltered || resource.written; // as FindResolvedTexture
+	exact_format     = entry.shader_conversion;
+}
+
+int ItemPlan::BuildTextureDescs(const ShaderRecompiler::IR::ImageResource&   resource,
+                                const ShaderRecompiler::IR::DescriptorValue& value, TextureCache::ImageDesc desc[2],
+                                bool exact_format[2]) {
+	// As ResolveStageTexture.
+	if (resource.dynamic_3d || resource.dynamic_class) {
+		const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
+		auto       real       = resource;
+		auto       other      = resource;
+		if (resource.dynamic_3d) {
+			const bool real_2d = !descriptor.IsNull() && descriptor.Type() == Prospero::ImageType::kColor2D;
+			real.dimension     = real_2d ? ShaderRecompiler::Decoder::ImageDimension::Dim2D
+			                             : ShaderRecompiler::Decoder::ImageDimension::Dim3D;
+			other.dimension    = real_2d ? ShaderRecompiler::Decoder::ImageDimension::Dim3D
+			                             : ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		} else {
+			const bool real_uint = !descriptor.IsNull() && Prospero::SampledTextureNumericClass(descriptor.Format()) ==
+			                                                   Prospero::TextureNumericClass::Uint;
+			real.numeric_class  = real_uint ? Prospero::TextureNumericClass::Uint : Prospero::TextureNumericClass::Float;
+			other.numeric_class = real_uint ? Prospero::TextureNumericClass::Float : Prospero::TextureNumericClass::Uint;
+		}
+		ShaderRecompiler::IR::DescriptorValue null_value;
+		null_value.dword_count = value.dword_count;
+		PlanOneTexture(real, value, desc[0], exact_format[0]);
+		PlanOneTexture(other, null_value, desc[1], exact_format[1]);
+		return 2;
+	}
+	PlanOneTexture(resource, value, desc[0], exact_format[0]);
+	return 1;
+}
+
+TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
+                                              const ShaderRecompiler::IR::DescriptorValue& value) {
+	const CpuCost::Phase cpu_phase_("ResolveTexture");
+	if (resource.atomic64 && !m_context.GetGraphics().shader_image_int64_atomics_enabled) {
+		EXIT("64-bit image atomics require shaderImageInt64Atomics\n");
+	}
+	auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
+	const bool storage = resource.written;
+	if (storage) {
+		ValidateStorageImageResource(resource);
+	}
+
+	auto& texture_cache = m_context.GetTextureCache();
+	if (descriptor.IsNull()) {
+		auto       desc = NullTextureDesc(resource, storage ? TextureCache::BindingType::Storage
+		                                                    : TextureCache::BindingType::Texture);
+		const auto id   = texture_cache.FindImage(desc);
+		if (ItemPlan::Build()) ItemPlan::NoteFind(id); // R2
+		return {id, nullptr, std::move(desc)};
+	}
+
+	thread_local std::unordered_map<TextureDescKey, TextureDescEntry, TextureDescKeyHash> cache;
+	const bool use_cache = TextureDescCacheEnabled();
+	const auto key       = use_cache ? MakeTextureDescKey(resource, value) : TextureDescKey {};
+	if (use_cache) {
+		if (const auto it = cache.find(key); it != cache.end()) {
+			return FindResolvedTexture(resource, descriptor, it->second.desc,
+			                           it->second.shader_conversion, it->second.pixel_format,
+			                           it->second.view_format, it->second.size);
+		}
+	}
+
+	TextureDescEntry built;
+	BuildTextureDesc(resource, descriptor, built);
 	if (use_cache) {
 		if (cache.size() >= 65536) {
 			cache.clear();
 		}
-		cache.emplace(key, TextureDescEntry {desc, pixel_format, view_format, size.size,
-		                                     shader_conversion});
+		cache.emplace(key, built);
 	}
-	return FindResolvedTexture(resource, descriptor, std::move(desc), shader_conversion,
-	                           pixel_format, view_format, size.size);
+	return FindResolvedTexture(resource, descriptor, std::move(built.desc), built.shader_conversion,
+	                           built.pixel_format, built.view_format, built.size);
 }
 
 // ResolveTexture's texture cache lookup for a description (FindImage may adjust it).
@@ -1173,7 +1322,11 @@ TextureBinding RenderExecutor::FindResolvedTexture(const ShaderRecompiler::IR::I
 	const bool storage             = resource.written;
 	// v438zr (KYTY_TEX_SPARSE): a texture read without filtering, or written, keeps every level.
 	desc.whole_chain               = resource.unfiltered || resource.written;
-	auto       id                  = texture_cache.FindImage(desc, shader_conversion);
+	const ImagePeek::Token* plan_token = nullptr;
+	ImageId                 plan_id {};
+	if (ItemPlan::Consume()) (void)ItemPlan::NextFind(plan_token, plan_id); // v517
+	auto       id                  = texture_cache.FindImage(desc, shader_conversion, plan_token, plan_id);
+	if (ItemPlan::Build()) ItemPlan::NoteFind(id); // R2
 	auto*      image               = &texture_cache.GetImage(id);
 	const bool stencil_association = static_cast<bool>(image->depth_id);
 	if (stencil_association) {
@@ -1183,10 +1336,19 @@ TextureBinding RenderExecutor::FindResolvedTexture(const ShaderRecompiler::IR::I
 		if (storage) {
 			EXIT("depth target cannot be bound as a storage image\n");
 		}
+		if (t_bindless_soft &&
+		    !(IsSupportedSampledDepthResource(resource) && IsSupportedDepthTextureEncoding(descriptor, resource.r128) &&
+		      IsSupportedSampledDepthView(image->info.pixel_format, pixel_format, descriptor.DstSelXYZW()))) {
+			return {};
+		}
 		ValidateSampledDepthBinding(resource, descriptor, *image, pixel_format, size);
 	} else if (storage) {
 		ValidateStorageColorView(image->info.pixel_format, view_format, descriptor.DstSelXYZW());
 	} else {
+		if (t_bindless_soft &&
+		    !IsSupportedSampledColorView(image->info.pixel_format, pixel_format, descriptor.DstSelXYZW())) {
+			return {};
+		}
 		(void)SelectSampledColorView(image->info.pixel_format, pixel_format,
 		                             descriptor.DstSelXYZW());
 	}
@@ -1262,6 +1424,18 @@ static vk::DescriptorBufferInfo NativeUploadShaderData(RenderContext&           
 static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
                                              std::span<const uint32_t> data) {
 	EXIT_IF(data.empty());
+	if (auto* p3d = P3d::Current(); p3d != nullptr) { // w05: the slab the GPU thread reserved
+		const uint64_t bytes  = data.size_bytes();
+		uint64_t       offset = (p3d->slab_used + 255u) & ~uint64_t {255};
+		if (offset + bytes > p3d->slab_size) {
+			p3d->Fail("slab full");
+			offset = 0;
+		} else {
+			std::memcpy(p3d->slab + offset, data.data(), bytes);
+			p3d->slab_used = offset + bytes;
+		}
+		return {vk::Buffer(reinterpret_cast<VkBuffer>(p3d->slab_handle)), p3d->slab_base + offset, bytes};
+	}
 	auto& command_buffer = context.GetCommandScheduler().Current();
 	EXIT_IF(command_buffer.IsInvalid());
 	auto&      buffer = context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
@@ -1369,7 +1543,7 @@ void RenderExecutor::BindImage(ImageId id, bool storage) {
 	}
 	image.binding.is_bound = true;
 	image.binding.shader_write |= storage;
-	m_bound_images.push_back(id);
+	Rec().bound_images.push_back(id);
 }
 
 void RenderExecutor::BindRenderTarget(ImageId id) {
@@ -1378,11 +1552,12 @@ void RenderExecutor::BindRenderTarget(ImageId id) {
 		NoteBindlessStateChange(image);
 	}
 	image.binding.is_target = true;
-	m_bound_images.push_back(id);
+	Rec().bound_images.push_back(id);
+	SegStats::TouchImage(id.index, id.generation, true); // KYTY_SEG_STATS: render target
 }
 
 void RenderExecutor::ResetBindings() {
-	for (const auto id: m_bound_images) {
+	for (const auto id: Rec().bound_images) {
 		if (auto* image = m_context.GetTextureCache().m_slot_images.try_get(id); image != nullptr) {
 			if (image->binding.is_target) {
 				NoteBindlessStateChange(*image);
@@ -1390,7 +1565,7 @@ void RenderExecutor::ResetBindings() {
 			image->binding = {};
 		}
 	}
-	m_bound_images.clear();
+	Rec().bound_images.clear();
 }
 
 // Diagnostics: the first time a draw uses a bindless heap,
@@ -1483,7 +1658,7 @@ static bool BindlessCompatible(const ShaderTextureResource& descriptor, uint32_t
 			return binding == ShaderRecompiler::IR::BindlessImagesCube ||
 			       (binding == ShaderRecompiler::IR::BindlessImages2DArray && [] {
 				       static const bool enabled = [] {
-					       const char* value = std::getenv("KYTY_BINDLESS_CUBE_AS_ARRAY");
+					       const char* value = KYTY_ENV("KYTY_BINDLESS_CUBE_AS_ARRAY");
 					       return value == nullptr || value[0] != '0';
 				       }();
 				       return enabled;
@@ -1495,7 +1670,7 @@ static bool BindlessCompatible(const ShaderTextureResource& descriptor, uint32_t
 		// KYTY_BINDLESS_1D=0 keeps 1D textures the placeholder (as before 2026-10-30).
 		case Prospero::ImageType::kColor1D: {
 			static const bool enabled = [] {
-				const char* value = std::getenv("KYTY_BINDLESS_1D");
+				const char* value = KYTY_ENV("KYTY_BINDLESS_1D");
 				return value == nullptr || value[0] != '0';
 			}();
 			return enabled && binding == ShaderRecompiler::IR::BindlessImages2D &&
@@ -1528,7 +1703,7 @@ static std::atomic<uint64_t> g_bindless_levels_stats[16] {};
 static std::atomic<uint64_t> g_bindless_minlod_stats[16] {};
 static std::atomic<uint64_t> g_bindless_type_stats[64] {};
 static bool BindlessStatsEnabled() {
-	static const bool enabled = std::getenv("KYTY_BINDLESS_STATS") != nullptr;
+	static const bool enabled = KYTY_ENV("KYTY_BINDLESS_STATS") != nullptr;
 	return enabled;
 }
 static void BindlessStat(BindlessStat stat, uint64_t n = 1) {
@@ -1594,7 +1769,7 @@ struct BindlessKeyLogSetting {
 static const BindlessKeyLogSetting& BindlessKeyLog() {
 	static const BindlessKeyLogSetting setting = [] {
 		BindlessKeyLogSetting result;
-		if (const char* value = std::getenv("KYTY_BINDLESS_LOG_KEYS"); value != nullptr) {
+		if (const char* value = KYTY_ENV("KYTY_BINDLESS_LOG_KEYS"); value != nullptr) {
 			char* end      = nullptr;
 			result.binding = static_cast<uint32_t>(std::strtoul(value, &end, 10));
 			if (end != nullptr && *end == ':') {
@@ -1608,6 +1783,26 @@ static const BindlessKeyLogSetting& BindlessKeyLog() {
 
 static void LogBindlessKey(const BindlessTable::Heap& heap, uint32_t key, const char* outcome,
                            const ShaderTextureResource* descriptor) {
+	// w111, KYTY_BINDLESS_LOG_RT=1: every outcome of the keys the ray shaders use (by T# words or address).
+	static const bool log_rt = [] {
+		const char* value = KYTY_ENV("KYTY_BINDLESS_LOG_RT");
+		return value != nullptr && value[0] == '1';
+	}();
+	if (log_rt && (heap.value || heap.address)) {
+		static std::atomic<uint32_t> rt_lines {0};
+		if (rt_lines.fetch_add(1, std::memory_order_relaxed) < 600u) {
+			const auto& w = heap.descriptors[key];
+			std::fprintf(stderr,
+			             "[rt-key] %s binding %u key %u at 0x%llx: %s | type %d format %d %dx%d | %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			             heap.value ? "words" : "address", heap.binding, key,
+			             static_cast<unsigned long long>(heap.value ? 0u : heap.base + heap.table_offset + uint64_t {key} * 32u),
+			             outcome, descriptor != nullptr ? static_cast<int>(descriptor->Type()) : -1,
+			             descriptor != nullptr ? static_cast<int>(descriptor->Format()) : -1,
+			             descriptor != nullptr ? static_cast<int>(descriptor->Width5()) + 1 : 0,
+			             descriptor != nullptr ? static_cast<int>(descriptor->Height5()) + 1 : 0, w[0], w[1], w[2], w[3],
+			             w[4], w[5], w[6], w[7]);
+		}
+	}
 	const auto& setting = BindlessKeyLog();
 	if (setting.binding != heap.binding || (setting.key != UINT32_MAX && setting.key != key)) {
 		return;
@@ -1636,6 +1831,98 @@ static void LogBindlessKey(const BindlessTable::Heap& heap, uint32_t key, const 
 	std::fflush(stderr);
 }
 
+// w113: a T# found by its words or its guest address (the ray shaders' materials, which nothing on the
+// host checked before) is made safe for BuildTextureDesc, which stops the emulator on a layout it does
+// not know: its mips are cut to the ones the resource has, as the hardware clamps them, and a T# with
+// no valid layout or no memory behind it is refused (nullptr: fine; otherwise why not).
+static const char* SanitizeBindlessTexture(const ShaderRecompiler::IR::ImageResource& resource,
+                                           ShaderRecompiler::IR::DescriptorValue&     value) {
+	auto       descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
+	const auto type       = TextureType(descriptor);
+	if (IsMultisampledTexture(type)) {
+		return "multisampled";
+	}
+	const auto width  = static_cast<uint32_t>(descriptor.Width5()) + 1u;
+	const auto height = static_cast<uint32_t>(descriptor.Height5()) + 1u;
+	const auto depth  = static_cast<uint32_t>(descriptor.Depth()) + 1u;
+	const auto tile   = descriptor.TileMode();
+	const auto format = descriptor.Format();
+	const bool volume = type == Prospero::ImageType::kColor3D;
+	const bool layered = type == Prospero::ImageType::kColor1DArray || type == Prospero::ImageType::kColor2DArray;
+	const auto layers = layered ? depth : 1u;
+	if (width > 16384u || height > 16384u || (volume && depth > 2048u) || layers > 8192u) {
+		return "too large";
+	}
+	uint32_t       base     = descriptor.BaseLevel();
+	uint32_t       last     = descriptor.LastLevel();
+	const uint32_t max_mip  = descriptor.MaxMip();
+	const uint32_t physical = max_mip + 1u;
+	if (base > last) {
+		return "base level above the last";
+	}
+	if (last > max_mip) {
+		const TileSurfaceDescription surface {
+		    format, tile, volume ? TileSurfaceDimension::Dim3D : TileSurfaceDimension::Dim2D,
+		    width, height, volume ? depth : 1u, physical, layers};
+		uint32_t view_base  = base;
+		uint32_t view_count = last + 1u;
+		if (!ResolveTextureMipView(surface, !resource.r128 && descriptor.MetaCompress(), last - base + 1u, view_count,
+		                           view_base)) {
+			last = max_mip;
+			base = std::min(base, last);
+			value.dwords[3] = (value.dwords[3] & ~0x000ff000u) | (base << 12u) | (last << 16u);
+			descriptor      = DecodeNativeDescriptor<ShaderTextureResource>(value);
+			if (descriptor.BaseLevel() != base || descriptor.LastLevel() != last) {
+				return "mip range";
+			}
+		}
+	}
+	if (!volume && descriptor.BaseArray5() >= layers) {
+		return "base layer";
+	}
+	for (uint32_t c = 0; c < 4u; c++) {
+		const auto selector = GetDstSel(descriptor.DstSelXYZW(), c);
+		if (selector == 2u || selector == 3u) {
+			return "swizzle";
+		}
+	}
+	if (descriptor.MinLod() > last * 256u) { // MIN_LOD: word 1, bits 8-19
+		value.dwords[1] = (value.dwords[1] & ~0x000fff00u) | ((last * 256u) << 8u);
+		descriptor      = DecodeNativeDescriptor<ShaderTextureResource>(value);
+		if (descriptor.MinLod() > last * 256u) {
+			return "minimum LOD";
+		}
+	}
+	// w134: TileGetTextureTotalSize stops the emulator on a format or layout it does not know (a T# of
+	// format 160, 513x1, tile 23 did, twice): such a T# is refused here.
+	if (tile == Prospero::TileMode::kLinear && !volume) {
+		TileTextureElementLayout element {};
+		if (!TileGetTextureElementLayout(format, element)) {
+			return "unknown format";
+		}
+	} else if (tile != Prospero::TileMode::kLinear) {
+		TileSurfaceLayout            layout {};
+		const TileSurfaceDescription description {
+		    format, tile, volume ? TileSurfaceDimension::Dim3D : TileSurfaceDimension::Dim2D,
+		    width, height, volume ? depth : 1u, physical, 1};
+		if (!TileGetTiledTextureLayout(description, layout)) {
+			return "unknown tiled layout";
+		}
+	}
+	TileSizeAlign size {};
+	TileGetTextureTotalSize(format, width, height, volume ? depth : layers, physical, tile, volume, size);
+	const auto address = descriptor.Base40();
+	if (size.size == 0 || size.align == 0 || (address & (static_cast<uint64_t>(size.align) - 1u)) != 0) {
+		return "no valid layout";
+	}
+	uint32_t word = 0;
+	if (!Libs::LibKernel::Memory::TryReadBacking(address, &word, 4u) && // (a streamed one has a part of it)
+	    !Libs::LibKernel::Memory::TryReadBacking(address + ((size.size - 4u) & ~3u), &word, 4u)) {
+		return "no memory";
+	}
+	return nullptr;
+}
+
 bool RenderExecutor::ResolveBindlessKey(BindlessTable::Heap& heap, uint32_t key) {
 	auto&                                 table = m_context.GetBindlessTable();
 	ShaderRecompiler::IR::DescriptorValue value {};
@@ -1657,7 +1944,45 @@ bool RenderExecutor::ResolveBindlessKey(BindlessTable::Heap& heap, uint32_t key)
 		return false;
 	}
 	std::copy_n(value.dwords.data(), 8, heap.descriptors[key].begin());
+	if (heap.address) { // w111 (KYTY_BINDLESS_LOG_RT=1): the GPU's copy of the T#, beside the CPU's
+		static const bool log_rt = [] {
+			const char* v = KYTY_ENV("KYTY_BINDLESS_LOG_RT");
+			return v != nullptr && v[0] == '1';
+		}();
+		static std::atomic<uint32_t> peeked {0};
+		if (log_rt && peeked.load() < 48u) {
+			peeked++;
+			auto&                 buffers = m_context.GetBufferCache();
+			const bool            dirty   = buffers.HasGpuDirtyBytes(address, 32u);
+			std::vector<uint32_t> gpu;
+			std::string           text;
+			if (buffers.PeekGpuCopy(address, 32u, gpu)) {
+				for (const auto word: gpu) {
+					text += fmt::format(" {:08x}", word);
+				}
+			} else {
+				text = " none";
+			}
+			std::fprintf(stderr, "[rt-key-gpu] address 0x%llx key %u gpu_dirty %d: cpu %08x %08x %08x %08x, gpu%s\n",
+			             static_cast<unsigned long long>(address), key, dirty ? 1 : 0, value.dwords[0], value.dwords[1],
+			             value.dwords[2], value.dwords[3], text.c_str());
+		}
+	}
 	auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
+	// w116: the light grid of the ray shaders is a 32_UINT 3D texture read with image_load, and the 3D array
+	// holds float textures: as 32_FLOAT the same bits arrive. KYTY_BINDLESS_UINT3D=0: refused, as before.
+	if ((heap.value || heap.address) && heap.binding == ShaderRecompiler::IR::BindlessImages3D && !descriptor.IsNull() &&
+	    descriptor.Type() == Prospero::ImageType::kColor3D && descriptor.Format() == Prospero::BufferFormat::k32UInt) {
+		static const bool on = [] {
+			const char* v = KYTY_ENV("KYTY_BINDLESS_UINT3D");
+			return v == nullptr || v[0] != '0';
+		}();
+		if (on) {
+			value.dwords[1] = (value.dwords[1] & ~0x1ff00000u) |
+			                  (static_cast<uint32_t>(Prospero::BufferFormat::k32Float) << 20u);
+			descriptor      = DecodeNativeDescriptor<ShaderTextureResource>(value);
+		}
+	}
 	if (!BindlessCompatible(descriptor, heap.binding)) {
 		LogBindlessKey(heap, key, "incompatible", &descriptor);
 		if (BindlessStatsEnabled()) {
@@ -1685,6 +2010,14 @@ bool RenderExecutor::ResolveBindlessKey(BindlessTable::Heap& heap, uint32_t key)
 		table.SetTranslation(heap, key, 0u);
 		return false;
 	}
+	if ((heap.value || heap.address) && heap.binding != ShaderRecompiler::IR::BindlessStorage2D) { // w113
+		if (const char* why = SanitizeBindlessTexture(heap.resource, value); why != nullptr) {
+			LogBindlessKey(heap, key, why, &descriptor);
+			table.SetTranslation(heap, key, 0u);
+			return false;
+		}
+		descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
+	}
 	// The GPU addresses by the T# type: a 3D instruction's 2D or 2D-array texture is a 2D array
 	// at layer round(z). It lives in the 2D-array binding; the flag tells the shader.
 	const bool as_array = heap.binding == ShaderRecompiler::IR::BindlessImages3D &&
@@ -1693,6 +2026,9 @@ bool RenderExecutor::ResolveBindlessKey(BindlessTable::Heap& heap, uint32_t key)
 	const uint32_t slot_binding =
 	    as_array ? ShaderRecompiler::IR::BindlessImages2DArray : heap.binding;
 	auto resource = heap.resource;
+	if ((heap.value || heap.address) && resource.resource_class == ShaderRecompiler::IR::ImageResourceClass::Sampled) {
+		resource.read = true; // w114: the value heaps' resource named no use; a shadow map's check asks for it
+	}
 	if (as_array) {
 		resource.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2DArray;
 	}
@@ -1716,7 +2052,9 @@ bool RenderExecutor::ResolveBindlessKey(BindlessTable::Heap& heap, uint32_t key)
 		table.SetTranslation(heap, key, 0u);
 		return false;
 	}
-	auto binding = ResolveTexture(resource, value);
+	t_bindless_soft = heap.value || heap.address; // w114
+	auto binding    = ResolveTexture(resource, value);
+	t_bindless_soft = false;
 	auto& texture_cache = m_context.GetTextureCache();
 	auto* image = texture_cache.m_slot_images.try_get(binding.image_id);
 	if (image == nullptr || image->info.data.Empty()) {
@@ -1741,6 +2079,33 @@ bool RenderExecutor::ResolveBindlessKey(BindlessTable::Heap& heap, uint32_t key)
 		LogBindlessKey(heap, key, "unregistered", &descriptor);
 		table.SetTranslation(heap, key, ShaderRecompiler::IR::BindlessPending);
 		return false;
+	}
+	// w89: a 2D or 2D-array view of a 3D image (the cache found a 3D image at the T#'s address) may
+	// not be sampled (VK_EXT_image_2d_view_of_3d's sampler2DViewOf3D is not enabled): the driver's
+	// texture header for it is undefined. Such a key samples the placeholder.
+	// KYTY_BINDLESS_SLICE_VIEWS=1: allowed, as before.
+	if (image != nullptr && view != nullptr && image->backing.image_type == vk::ImageType::e3D &&
+	    slot_binding != ShaderRecompiler::IR::BindlessImages3D && !storage) {
+		static const bool allow = [] {
+			const char* value = KYTY_ENV("KYTY_BINDLESS_SLICE_VIEWS");
+			return value != nullptr && value[0] == '1';
+		}();
+		static std::atomic<uint32_t> told {0};
+		if (told.fetch_add(1, std::memory_order_relaxed) < 32u) {
+			std::fprintf(stderr,
+			             "[bindless-slice] key %u of heap 0x%llx (binding %u): T# type %u %ux%u resolves to a 3D image "
+			             "0x%llx %ux%ux%u: %s\n",
+			             key, static_cast<unsigned long long>(heap.base), slot_binding,
+			             static_cast<uint32_t>(descriptor.Type()), static_cast<uint32_t>(descriptor.Width5()) + 1u,
+			             static_cast<uint32_t>(descriptor.Height5()) + 1u,
+			             static_cast<unsigned long long>(image->info.data.address), image->info.extent.width,
+			             image->info.extent.height, image->info.extent.depth,
+			             allow ? "sampled anyway (KYTY_BINDLESS_SLICE_VIEWS=1)" : "the placeholder instead");
+		}
+		if (!allow) {
+			table.SetTranslation(heap, key, 0u);
+			return false;
+		}
 	}
 	const auto slot = table.AllocateSlot(slot_binding);
 	if (image == nullptr || view == nullptr || slot == 0) {
@@ -1790,7 +2155,7 @@ bool RenderExecutor::ResolveBindlessKey(BindlessTable::Heap& heap, uint32_t key)
 	// up read the wrong layers (Marvel's Wolverine's light cookies: white blotches on metal).
 	// KYTY_BINDLESS_CUBE_FACES=0 leaves the flag off (raw coordinates, as before v448).
 	static const bool cube_faces = [] {
-		const char* value = std::getenv("KYTY_BINDLESS_CUBE_FACES");
+		const char* value = KYTY_ENV("KYTY_BINDLESS_CUBE_FACES");
 		return value == nullptr || value[0] != '0';
 	}();
 	const bool     cube_in_array = cube_faces && !as_array &&
@@ -1840,7 +2205,7 @@ static BindlessEngineStats g_bindless_engine_stats;
 // already settled are still followed (E2). KYTY_BINDLESS_ENGINE_EAGER=1 turns it on.
 static bool BindlessEngineEager() {
 	static const bool eager = [] {
-		const char* value = std::getenv("KYTY_BINDLESS_ENGINE_EAGER");
+		const char* value = KYTY_ENV("KYTY_BINDLESS_ENGINE_EAGER");
 		return value != nullptr && std::strcmp(value, "1") == 0;
 	}();
 	return eager;
@@ -1851,7 +2216,7 @@ static bool BindlessEngineEager() {
 // ones uploaded and detiled together, and the frames stalled; engines stream with a bandwidth.
 static uint64_t BindlessEngineBudgetBytes() {
 	static const uint64_t bytes = [] {
-		const char* value  = std::getenv("KYTY_BINDLESS_ENGINE_BUDGET_MB");
+		const char* value  = KYTY_ENV("KYTY_BINDLESS_ENGINE_BUDGET_MB");
 		const auto  parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
 		return (parsed != 0 ? parsed : 32ull) << 20u;
 	}();
@@ -1860,7 +2225,7 @@ static uint64_t BindlessEngineBudgetBytes() {
 
 static uint32_t BindlessEngineBudget() {
 	static const uint32_t budget = [] {
-		const char* value = std::getenv("KYTY_BINDLESS_ENGINE_BUDGET");
+		const char* value = KYTY_ENV("KYTY_BINDLESS_ENGINE_BUDGET");
 		const auto  parsed = value != nullptr ? std::strtoul(value, nullptr, 10) : 0ul;
 		return parsed != 0 ? static_cast<uint32_t>(parsed) : 256u;
 	}();
@@ -1871,7 +2236,7 @@ static uint32_t BindlessEngineBudget() {
 // logs every rewritten entry the write watch did not report.
 static bool BindlessEngineVerify() {
 	static const bool verify = [] {
-		const char* value = std::getenv("KYTY_BINDLESS_ENGINE_VERIFY");
+		const char* value = KYTY_ENV("KYTY_BINDLESS_ENGINE_VERIFY");
 		return value != nullptr && std::strcmp(value, "1") == 0;
 	}();
 	return verify;
@@ -1894,8 +2259,36 @@ void RenderExecutor::ReleaseBindlessKey(BindlessTable::Heap& heap, uint32_t key)
 }
 
 bool RenderExecutor::ResettleBindlessKey(BindlessTable::Heap& heap, uint32_t key) {
-	ReleaseBindlessKey(heap, key);
-	return ResolveBindlessKey(heap, key);
+	// w133: the guest rewrote the key's T# (streaming: finer mips of the same texture, mostly). The
+	// old texture stays visible until the new one is; a pending entry in between made a frame or two
+	// of reflections sample placeholders. KYTY_BINDLESS_KEEP_OLD=0: pending in between, as before.
+	static const bool keep_old = [] {
+		const char* value = KYTY_ENV("KYTY_BINDLESS_KEEP_OLD");
+		return value == nullptr || value[0] != '0';
+	}();
+	auto&      table     = m_context.GetBindlessTable();
+	const auto old_entry = heap.slots[key];
+	if (!keep_old || old_entry == 0) {
+		ReleaseBindlessKey(heap, key);
+		return ResolveBindlessKey(heap, key);
+	}
+	auto&      texture_cache = m_context.GetTextureCache();
+	const auto old_image     = heap.images[key];
+	const auto old_binding   = BindlessTable::SlotBinding(heap, old_entry);
+	const auto old_slot      = BindlessTable::SlotIndex(old_entry);
+	if (table.ReleaseKey(heap, key, true)) {
+		if (auto* image = texture_cache.m_slot_images.try_get(old_image);
+		    image != nullptr && image->bindless_pinned) {
+			NoteBindlessStateChange(*image);
+			image->bindless_pinned = false;
+			if (BindlessEngineEnabled()) {
+				texture_cache.ReleaseDroppedByGuest(old_image);
+			}
+		}
+	}
+	const bool resolved = ResolveBindlessKey(heap, key);
+	table.HoldUntilPublished(heap, key, old_binding, old_slot);
+	return resolved;
 }
 
 void RenderExecutor::SyncBindlessHeaps() {
@@ -2095,6 +2488,19 @@ void RenderExecutor::SyncWrittenBindlessEntries() {
 					released++;
 					continue;
 				}
+				// w184 ([table-churn], 12-25: 1,572 failed and 7 good ones in 10 s, 300-600 blocks): a block of guest
+				// memory where a ray shader once found a T# is rewritten all the time with other data, and every
+				// key that had failed there was resolved again at each write. It is pending now, and resolved when
+				// a shader asks for it. KYTY_BINDLESS_RETRY_ON_WRITE=1: as before.
+				static const bool retry_on_write = [] {
+					const char* value = KYTY_ENV("KYTY_BINDLESS_RETRY_ON_WRITE");
+					return value != nullptr && value[0] == '1';
+				}();
+				if (heap.address && heap.slots[key] == 0 && !retry_on_write) {
+					ReleaseBindlessKey(heap, key);
+					released++;
+					continue;
+				}
 				resettled += ResettleBindlessKey(heap, key) ? 1u : 0u;
 			}
 		}
@@ -2192,7 +2598,7 @@ static uint64_t MipChainBytes(const ShaderTextureResource& descriptor, uint32_t 
 // - mip_stats: entries enabling the PS5's mip statistics;
 // then the write watch's totals since the last line.
 static void LogBindlessHeapStats(BindlessTable& table, uint64_t frame) {
-	static const bool enabled = std::getenv("KYTY_BINDLESS_HEAP_STATS") != nullptr;
+	static const bool enabled = KYTY_ENV("KYTY_BINDLESS_HEAP_STATS") != nullptr;
 	static uint64_t   next    = 0;
 	if (!enabled || frame < next) {
 		return;
@@ -2292,7 +2698,7 @@ void RenderExecutor::ResolveBindlessRequests() {
 	// resolved, so every bindless sample reads its binding's placeholder (blue) and no texture is
 	// reachable through the table. If Crash B persists, the stale read is not a bindless sample.
 	if (static const bool none = [] {
-		    const char* value = std::getenv("KYTY_BINDLESS_NONE");
+		    const char* value = KYTY_ENV("KYTY_BINDLESS_NONE");
 		    return value != nullptr && value[0] == '1';
 	    }();
 	    none) {
@@ -2305,7 +2711,7 @@ void RenderExecutor::ResolveBindlessRequests() {
 	// rounds run within the frame as soon as the previous snapshot has executed.
 	// KYTY_BINDLESS_ROUNDS=<n> caps the rounds a frame (default 4; 1 restores one a frame).
 	static const uint32_t max_rounds = [] {
-		const char* value = std::getenv("KYTY_BINDLESS_ROUNDS");
+		const char* value = KYTY_ENV("KYTY_BINDLESS_ROUNDS");
 		const auto  n     = value != nullptr ? std::strtoul(value, nullptr, 10) : 4ul;
 		return static_cast<uint32_t>(n < 1 ? 1 : n);
 	}();
@@ -2347,7 +2753,7 @@ void RenderExecutor::ResolveBindlessRequests() {
 			LOGF("Bindless out-of-range key: frame=%" PRIu64 " key=%u (0x%08x)\n", frame,
 			     word0 & 0x7fffffffu, word0);
 			// KYTY_BINDLESS_OOB_INFO=1: the shader and the count it compared the key with.
-			if (static const bool info = std::getenv("KYTY_BINDLESS_OOB_INFO") != nullptr; info) {
+			if (static const bool info = KYTY_ENV("KYTY_BINDLESS_OOB_INFO") != nullptr; info) {
 				std::vector<uint32_t> words;
 				m_context.GetBindlessTable().ReadSnapshot(ShaderRecompiler::IR::BindlessOobInfoWord, 3,
 				                                          words);
@@ -2369,7 +2775,7 @@ void RenderExecutor::ResolveBindlessRequests() {
 		}
 	}
 	// KYTY_NAN_MAGENTA=1: the last pixel shader that exported a NaN or Inf colour.
-	if (static const bool nan_magenta = std::getenv("KYTY_NAN_MAGENTA") != nullptr; nan_magenta) {
+	if (static const bool nan_magenta = KYTY_ENV("KYTY_NAN_MAGENTA") != nullptr; nan_magenta) {
 		std::vector<uint32_t> words;
 		m_context.GetBindlessTable().ReadSnapshot(ShaderRecompiler::IR::BindlessNanExportWord, 1, words);
 		static uint32_t last = 0;
@@ -2406,7 +2812,7 @@ void RenderExecutor::ResolveBindlessRequests() {
 	}
 	// Diagnostics: KYTY_PROBE_RECT_FILE=<path> (with KYTY_PROBE_RECT): the probed pixels' values
 	// (BindlessCaptureProbe), rewritten every 30th snapshot.
-	if (static const char* probe_file = std::getenv("KYTY_PROBE_RECT_FILE"); probe_file != nullptr) {
+	if (static const char* probe_file = KYTY_ENV("KYTY_PROBE_RECT_FILE"); probe_file != nullptr) {
 		static uint32_t probe_rounds = 0;
 		if (++probe_rounds % 30u == 0u) {
 			std::vector<uint32_t> words;
@@ -2421,7 +2827,7 @@ void RenderExecutor::ResolveBindlessRequests() {
 	}
 	// Diagnostics: KYTY_KEY_CAPTURE=<hash>: the image and sampler keys that shader sampled since the
 	// last print, every 60th snapshot, up to 12 prints.
-	if (static const bool capture = std::getenv("KYTY_KEY_CAPTURE") != nullptr; capture) {
+	if (static const bool capture = KYTY_ENV("KYTY_KEY_CAPTURE") != nullptr; capture) {
 		static uint32_t rounds  = 0;
 		static uint32_t printed = 0;
 		if (++rounds % 60u == 0u && printed < 12u) {
@@ -2460,7 +2866,7 @@ void RenderExecutor::ResolveBindlessRequests() {
 			}
 			// KYTY_KEY_SCAN_EXTRA=<hex address>:<hex size>: one more range to search (a source the
 			// shader does not bind).
-			if (const char* extra = std::getenv("KYTY_KEY_SCAN_EXTRA"); extra != nullptr) {
+			if (const char* extra = KYTY_ENV("KYTY_KEY_SCAN_EXTRA"); extra != nullptr) {
 				char*          end  = nullptr;
 				const uint64_t base = std::strtoull(extra, &end, 16);
 				const uint64_t size = end != nullptr && *end == ':' ? std::strtoull(end + 1, nullptr, 16) : 0u;
@@ -2516,7 +2922,7 @@ void RenderExecutor::ResolveBindlessRequests() {
 							             key, w * 4u, words[w], plus64, from * 4u, around.c_str());
 							// KYTY_KEY_PEEK=<hex source>:<hex destination>: for a hit in the copy source,
 							// the GPU copies of its record (rows 0..4) in the source and in the destination.
-							if (const char* peek = std::getenv("KYTY_KEY_PEEK"); peek != nullptr && base != 0) {
+							if (const char* peek = KYTY_ENV("KYTY_KEY_PEEK"); peek != nullptr && base != 0) {
 								char*          end = nullptr;
 								const uint64_t src = std::strtoull(peek, &end, 16);
 								const uint64_t dst = end != nullptr && *end == ':' ? std::strtoull(end + 1, nullptr, 16) : 0u;
@@ -2619,7 +3025,7 @@ void RenderExecutor::ResolveBindlessRequests() {
 void RenderExecutor::UpdateBindlessUsageProbe(uint64_t frame, uint64_t snapshot_frame) {
 	// KYTY_DUMP_TEXTURES_TRIGGER (TextureCache::DumpTextureNote): the probe's marks also tell
 	// which bindless textures the frames after the trigger sample.
-	if (static const char* dump_trigger = std::getenv("KYTY_DUMP_TEXTURES_TRIGGER");
+	if (static const char* dump_trigger = KYTY_ENV("KYTY_DUMP_TEXTURES_TRIGGER");
 	    dump_trigger != nullptr) {
 		static uint64_t dump_armed = 0;
 		auto&           dump_table = m_context.GetBindlessTable();
@@ -2645,7 +3051,7 @@ void RenderExecutor::UpdateBindlessUsageProbe(uint64_t frame, uint64_t snapshot_
 	// v389: with sparse feedback (Frank's default KYTY_BINDLESS_EVICT=0) the probe still runs, the
 	// shaders storing every lookup's word only while it does (BindlessProbeActiveWord).
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_BINDLESS_EVICT");
+		const char* value = KYTY_ENV("KYTY_BINDLESS_EVICT");
 		return value == nullptr || value[0] != '0' || ShaderRecompiler::IR::BindlessRuntimeProbeEnabled();
 	}();
 	if (!enabled) {
@@ -2655,7 +3061,7 @@ void RenderExecutor::UpdateBindlessUsageProbe(uint64_t frame, uint64_t snapshot_
 	// Frames between the end of one probe and the next. v389: 300 (~10 s) when the probe runs on
 	// sparse feedback, since every lookup stores its word while it runs.
 	const uint64_t     ProbeInterval = [] {
-		const char* value = std::getenv("KYTY_BINDLESS_EVICT");
+		const char* value = KYTY_ENV("KYTY_BINDLESS_EVICT");
 		return value != nullptr && value[0] == '0' ? uint64_t {300} : uint64_t {32};
 	}();
 	auto&              table         = m_context.GetBindlessTable();
@@ -2706,7 +3112,7 @@ void RenderExecutor::UpdateBindlessUsageProbe(uint64_t frame, uint64_t snapshot_
 	// v387: from 80 % of the budget on (KYTY_BINDLESS_PROBE_PERCENT), so the collector has a list of
 	// unsampled heap textures before it trims at KYTY_VRAM_TRIM_PERCENT (85).
 	static const uint32_t probe_percent = [] {
-		const char* value = std::getenv("KYTY_BINDLESS_PROBE_PERCENT");
+		const char* value = KYTY_ENV("KYTY_BINDLESS_PROBE_PERCENT");
 		const auto  set   = value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 80u;
 		return set == 0 || set > 100 ? 90u : set;
 	}();
@@ -2768,7 +3174,7 @@ void RenderExecutor::PrepareBindlessSamplers(const ShaderStageRuntime& runtime,
 			// Diagnostics: KYTY_KEY_CAPTURE=<hash>: the sampler heaps that shader indexes and the
 			// S# its key 0 selects, a few times.
 			static const uint64_t capture_hash = [] {
-				const char* value = std::getenv("KYTY_KEY_CAPTURE");
+				const char* value = KYTY_ENV("KYTY_KEY_CAPTURE");
 				return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
 			}();
 			static std::atomic<uint32_t> capture_printed {0};
@@ -2873,7 +3279,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	// bound with (first few uses; KYTY_WATCH_SHADER_EVERY=<n> adds every n-th use, up to 8 more).
 	const uint64_t        watch_shader = WatchedShaderHash();
 	static const uint32_t watch_every = [] {
-		const char* value = std::getenv("KYTY_WATCH_SHADER_EVERY");
+		const char* value = KYTY_ENV("KYTY_WATCH_SHADER_EVERY");
 		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
 	}();
 	static std::atomic<uint32_t> watched_uses {0};
@@ -2888,7 +3294,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	                         frame_uses);
 	// KYTY_WATCH_SHADER_TRIGGER=<file>: while that file exists, every use of the watched shader
 	// is listed (up to 240 uses), on stderr, with the presented frame, to compare frames.
-	static const char*           watch_trigger = std::getenv("KYTY_WATCH_SHADER_TRIGGER");
+	static const char*           watch_trigger = KYTY_ENV("KYTY_WATCH_SHADER_TRIGGER");
 	static std::atomic<uint32_t> triggered_uses {0};
 	static std::atomic<uint64_t> trigger_checked_frame {UINT64_MAX};
 	static std::atomic_bool      trigger_on {false};
@@ -2901,7 +3307,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	}
 	// KYTY_WATCH_COMPACT=1: one short line per use instead (bases, small-buffer hashes, image
 	// bases), up to 4000 uses, so the capture barely slows the game.
-	static const bool watch_compact = std::getenv("KYTY_WATCH_COMPACT") != nullptr;
+	static const bool watch_compact = KYTY_ENV("KYTY_WATCH_COMPACT") != nullptr;
 	if (watch_compact && watch_trigger != nullptr && watched_use != UINT32_MAX && trigger_on &&
 	    triggered_uses.fetch_add(1) < 4000u) {
 		const auto frame = m_context.GetGraphics().presented_frames.load(std::memory_order_relaxed);
@@ -3092,7 +3498,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	{
 		static const std::pair<uint64_t, uint64_t> target = [] {
 			std::pair<uint64_t, uint64_t> range {0, 0};
-			if (const char* value = std::getenv("KYTY_TRACE_WRITERS"); value != nullptr) {
+			if (const char* value = KYTY_ENV("KYTY_TRACE_WRITERS"); value != nullptr) {
 				char* end    = nullptr;
 				range.first  = std::strtoull(value, &end, 16);
 				range.second = (end != nullptr && *end == ':') ? std::strtoull(end + 1, nullptr, 16) : 4u;
@@ -3103,17 +3509,17 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		// sequence number, and so is every use of KYTY_TRACE_ORDER_HASH=<hash> (the consumer), to see
 		// the order the GPU runs them in.
 		static const uint64_t order_frame = [] {
-			const char* value = std::getenv("KYTY_TRACE_ORDER_FRAME");
+			const char* value = KYTY_ENV("KYTY_TRACE_ORDER_FRAME");
 			return value != nullptr ? std::strtoull(value, nullptr, 10) : UINT64_MAX;
 		}();
 		static const uint64_t order_hash = [] {
-			const char* value = std::getenv("KYTY_TRACE_ORDER_HASH");
+			const char* value = KYTY_ENV("KYTY_TRACE_ORDER_HASH");
 			return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
 		}();
 		static std::atomic<uint64_t> order_seq {0};
 		const uint64_t frame_now = m_context.GetGraphics().presented_frames.load(std::memory_order_relaxed);
 		static const uint64_t order_frames = [] {
-			const char* value = std::getenv("KYTY_TRACE_ORDER_FRAMES");
+			const char* value = KYTY_ENV("KYTY_TRACE_ORDER_FRAMES");
 			return value != nullptr ? std::strtoull(value, nullptr, 10) : 2ull;
 		}();
 		const bool in_order_window = order_frame != UINT64_MAX && frame_now >= order_frame &&
@@ -3123,15 +3529,15 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		// up to KYTY_TRACE_COPY_MAX, default 400).
 		{
 			static const uint64_t copy_hash = [] {
-				const char* value = std::getenv("KYTY_TRACE_COPY");
+				const char* value = KYTY_ENV("KYTY_TRACE_COPY");
 				return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
 			}();
 			static const uint32_t copy_max = [] {
-				const char* value = std::getenv("KYTY_TRACE_COPY_MAX");
+				const char* value = KYTY_ENV("KYTY_TRACE_COPY_MAX");
 				return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 400u;
 			}();
 			static const uint64_t copy_from = [] {
-				const char* value = std::getenv("KYTY_TRACE_COPY_FROM");
+				const char* value = KYTY_ENV("KYTY_TRACE_COPY_FROM");
 				return value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
 			}();
 			static std::atomic<uint32_t> copy_logs {0};
@@ -3162,7 +3568,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		// the [key-capture] print searches for the material records of the keys it captured.
 		{
 			static const uint64_t capture_hash = [] {
-				const char* value = std::getenv("KYTY_KEY_CAPTURE");
+				const char* value = KYTY_ENV("KYTY_KEY_CAPTURE");
 				return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
 			}();
 			if (capture_hash != 0 && program.shader_hash == capture_hash && frame_now >= 2100u) {
@@ -3171,7 +3577,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 					// KYTY_KEY_CAPTURE_SRT=<user reg>:<off1>:<off2>: follow user[reg..reg+1] -> V# at
 					// +off1 -> V# at its base +off2, and print both (the terrain's material block is
 					// 28:80:1376).
-					if (const char* chain = std::getenv("KYTY_KEY_CAPTURE_SRT"); chain != nullptr) {
+					if (const char* chain = KYTY_ENV("KYTY_KEY_CAPTURE_SRT"); chain != nullptr) {
 						char*          end  = nullptr;
 						const auto     reg  = std::strtoul(chain, &end, 10);
 						const uint32_t off1 = end != nullptr && *end == ':' ? std::strtoul(end + 1, &end, 10) : 0u;
@@ -3257,7 +3663,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	{
 		static const std::vector<uint64_t> sources = [] {
 			std::vector<uint64_t> result;
-			if (const char* value = std::getenv("KYTY_TRACE_READERS"); value != nullptr) {
+			if (const char* value = KYTY_ENV("KYTY_TRACE_READERS"); value != nullptr) {
 				std::string_view list(value);
 				size_t           start = 0;
 				while (start < list.size()) {
@@ -3283,7 +3689,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			// levels, default 2), so a chain (settings -> simulation -> rendering) shows up.
 			static std::unordered_map<uint64_t, int>      levels;
 			static const int max_level = [] {
-				const char* value = std::getenv("KYTY_TRACE_READERS_DEPTH");
+				const char* value = KYTY_ENV("KYTY_TRACE_READERS_DEPTH");
 				return value != nullptr ? std::atoi(value) : 2;
 			}();
 			std::lock_guard lock(trace_mutex);
@@ -3297,7 +3703,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			const int  level     = is_source ? level_it->second : -1;
 			// With KYTY_TRACE_WRITERS set, only the dispatches that write into that range are logged.
 			bool writes_target = true;
-			if (const char* value = std::getenv("KYTY_TRACE_WRITERS"); value != nullptr && level == 0) {
+			if (const char* value = KYTY_ENV("KYTY_TRACE_WRITERS"); value != nullptr && level == 0) {
 				char*          end   = nullptr;
 				const uint64_t first = std::strtoull(value, &end, 16);
 				const uint64_t size  = (end != nullptr && *end == ':') ? std::strtoull(end + 1, nullptr, 16) : 4u;
@@ -3336,7 +3742,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 						                 : 0);
 						// KYTY_TRACE_READERS_DATA=<dwords>: the start of each read-only buffer's CPU copy.
 						static const uint32_t data_dwords = [] {
-							const char* value = std::getenv("KYTY_TRACE_READERS_DATA");
+							const char* value = KYTY_ENV("KYTY_TRACE_READERS_DATA");
 							return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
 						}();
 						if (data_dwords != 0u && !program.info.buffers[i].written && r.Base48() != 0) {
@@ -3410,8 +3816,19 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	prepared.images.resize(program.info.images.size());
 	prepared.samplers.clear();
 	prepared.shader_data.clear();
+	const ItemPlan::StagePlan* item_plan =
+	    ItemPlan::Build() ? ItemPlan::Current(runtime.resources, &program) : nullptr;
+	ItemPlan::NoteStage(); // v519
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
+		if (item_plan != nullptr) {
+			ItemPlan::ResetFinds();
+			if (ItemPlan::Consume() && i < item_plan->images.size()) ItemPlan::Arm(&item_plan->images[i]); // v517
+		}
 		auto binding = ResolveStageTexture(program.info.images[i], snapshot.images[i]);
+		if (item_plan != nullptr && i < item_plan->images.size() && ItemPlan::CheckEnabled()) { // R2 check
+			ItemPlan::CompareFinds(item_plan->images[i]);
+		}
+		if (item_plan != nullptr) ItemPlan::Arm(nullptr);
 		BindImage(binding.image_id, binding.desc.type == TextureCache::BindingType::Storage);
 		if (binding.dynamic_class) {
 			BindImage(binding.alt_image_id, false);
@@ -3443,7 +3860,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	// Diagnostics: KYTY_LOG_SHADER_DATA=<hash>: that shader's user-data registers and the values
 	// its shader data carries for them, for the first 8 preparations.
 	if (static const std::string log_hashes = [] {
-		    const char* value = std::getenv("KYTY_LOG_SHADER_DATA");
+		    const char* value = KYTY_ENV("KYTY_LOG_SHADER_DATA");
 		    return value != nullptr ? std::string(value) : std::string();
 	    }();
 	    !log_hashes.empty() &&
@@ -3504,6 +3921,31 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 	}
 	const auto& resources = layout.descriptors.front().resources;
 	prepared.buffer_sources.reserve(resources.size());
+	if (ItemPlan::Consume() && P3d::Current() == nullptr) { // v514: the scanner's plan, while no buffer was registered or unregistered since
+		const auto* plan = ItemPlan::Peek(prepared.runtime->resources, &program);
+		const bool  usable = plan != nullptr && plan->buffers.size() == resources.size() &&
+		                    plan->buffer_epoch == BufferPeek::Epoch() &&
+		                    std::ranges::none_of(plan->buffers, [](const auto& b) { return b.kind == -2; });
+		ItemPlan::NoteConsumed(plan == nullptr ? -1 : usable ? 1 : 0);
+		if (usable) {
+			for (size_t i = 0; i < resources.size(); i++) {
+				const auto& b = plan->buffers[i];
+				if (b.kind == -1) {
+					prepared.buffer_sources.push_back({});
+				} else if (cache.CrossesHostZone(b.address, b.size)) {
+					const auto& info = program.info.buffers[resources[i]];
+					prepared.buffer_sources.push_back(
+					    {b.address, b.size,
+					     !info.written && (!info.formatted || BufferCache::ZoneSnapshotFormatted()) && !info.table_read ? BufferId {}
+					                                                          : cache.FindBuffer(b.address, b.size)});
+				} else {
+					prepared.buffer_sources.push_back(
+					    {b.address, b.size, b.kind == 3 ? BufferId {b.id} : cache.FindBuffer(b.address, b.size)});
+				}
+			}
+			return;
+		}
+	}
 	for (const auto resource: resources) {
 		auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[resource]);
 		const auto address = descriptor.Base48();
@@ -3556,12 +3998,31 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 				             ShaderStageResourceName(program.stage), resource, info.written ? 1 : 0,
 				             info.formatted ? 1 : 0, info.table_read ? 1 : 0);
 			}
-			if (!info.written && !info.formatted && !info.table_read) {
+			if (!info.written && (!info.formatted || BufferCache::ZoneSnapshotFormatted()) && !info.table_read) {
 				prepared.buffer_sources.push_back({address, size, BufferId {}});
 				continue;
 			}
 		}
+		if (auto* p3d = P3d::Current(); p3d != nullptr) { // w05
+			const auto* rec = BufferPeek::Peek(address, size);
+			if (rec == nullptr) {
+				p3d->Fail("peek");
+				prepared.buffer_sources.push_back({address, size, BufferId {}});
+			} else {
+				prepared.buffer_sources.push_back({address, size, BufferId {rec->slot_index, rec->slot_generation}});
+			}
+			continue;
+		}
 		prepared.buffer_sources.push_back({address, size, cache.FindBuffer(address, size)});
+	}
+	if (ItemPlan::CheckEnabled()) { // R2 check: the plan's buffer sources
+		if (const auto* plan = ItemPlan::Peek(prepared.runtime->resources, &program);
+		    plan != nullptr && plan->buffers.size() == prepared.buffer_sources.size()) {
+			for (size_t i = 0; i < plan->buffers.size(); i++) {
+				const auto& src = prepared.buffer_sources[i];
+				ItemPlan::CompareBuffer(plan->buffers[i], src.address, src.size, static_cast<bool>(src.id), src.id);
+			}
+		}
 	}
 }
 
@@ -3571,7 +4032,7 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
 static void NoteRepeat(uint64_t shader_hash, uint32_t stage,
                        const std::vector<PreparedBindings::BufferSource>& sources,
                        std::span<const uint32_t> flat) {
-	static const bool enabled = std::getenv("KYTY_REPEAT_STATS") != nullptr;
+	static const bool enabled = KYTY_ENV("KYTY_REPEAT_STATS") != nullptr;
 	if (!enabled) {
 		return;
 	}
@@ -3663,6 +4124,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	const auto& layout    = program.bindings;
 	EXIT_IF(prepared.buffer_sources.size() != layout.memory_offset_count);
 	const DiagShaderScope diag_shader_scope(program.shader_hash, program.stage);
+	if (program.has_address_writes) HazardDiag::NoteUnbounded(); // v491
 
 	prepared.buffers.clear();
 	prepared.buffers.reserve(layout.memory_offset_count);
@@ -3708,16 +4170,17 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			prepared.shader_data[layout.BufferLengthDword() + i] = 0;
 			continue;
 		}
-		if (m_delta_reuse != nullptr &&
+		if (Rec().delta_reuse != nullptr &&
 		    DeltaSlotReusable(i, prepared.buffer_sources[i], program.info.buffers[resource].written,
 		                      program.info.buffers[resource].table_read, program.info.buffers[resource].formatted,
 		                      layout.memory_offset_dword)) {
 			// v445b (KYTY_DISPATCH_DELTA): the previous dispatch's binding of the same read-only,
 			// CPU-clean range; tracked_base stays 0 (only written bindings are write-tracked).
-			prepared.buffers.push_back(m_delta_reuse->buffers[i]);
+			prepared.buffers.push_back(Rec().delta_reuse->buffers[i]);
 			buffer_offset =
-			    (m_delta_reuse->shader_data[layout.memory_offset_dword + i / 4u] >> ((i % 4u) * 8u)) & 0xffu;
-			m_delta_reused++;
+			    (Rec().delta_reuse->shader_data[layout.memory_offset_dword + i / 4u] >> ((i % 4u) * 8u)) & 0xffu;
+			Rec().delta_reused++;
+			ApplyStats::Note(ApplyStats::DeltaSlot);
 		} else {
 		prepared.buffers.push_back(NativeStorageBuffer(
 		    m_context, prepared.buffer_sources[i], program.info.buffers[resource],
@@ -3756,7 +4219,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	// base + descriptor offset + the offset byte the shader adds), against the guest range of its V#.
 	// "MISMATCH" when they differ. A slot bound to a ring (stream/upload) prints "ring".
 	if (static const bool watch_bindings = [] {
-		    const char* value = std::getenv("KYTY_WATCH_BINDINGS");
+		    const char* value = KYTY_ENV("KYTY_WATCH_BINDINGS");
 		    return value != nullptr && value[0] == '1';
 	    }();
 	    watch_bindings && Common::FrameSkips::Enabled() && Common::FrameSkips::Watched(program.shader_hash)) {
@@ -3920,12 +4383,12 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		if (verify.empty()) {
 			return flat;
 		}
-		m_verify_srt.assign(flat.begin(), flat.end());
+		Rec().verify_srt.assign(flat.begin(), flat.end());
 		for (const auto& entry: verify) {
-			m_verify_srt.push_back(entry.expected);
-			m_verify_srt.push_back(~entry.expected); // replaced on the GPU
+			Rec().verify_srt.push_back(entry.expected);
+			Rec().verify_srt.push_back(~entry.expected); // replaced on the GPU
 		}
-		return m_verify_srt;
+		return Rec().verify_srt;
 	};
 	if (ShaderRecompiler::IR::FindBinding(
 	        layout, ShaderRecompiler::IR::DescriptorBindingKind::FlattenedSrt) != nullptr) {
@@ -3943,11 +4406,11 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			FillFlatSlotsOnGpu(m_context, prepared.flattened_srt, snapshot.gpu_fills, verify,
 			                   static_cast<uint32_t>(snapshot.flattened_srt.size()));
 		} else {
-			m_bindless_srt.assign(snapshot.flattened_srt.begin(), snapshot.flattened_srt.end());
+			Rec().bindless_srt.assign(snapshot.flattened_srt.begin(), snapshot.flattened_srt.end());
 			for (const auto& [offset, region, entries]: prepared.bindless_patches) {
-				if (static_cast<size_t>(offset) + 1u < m_bindless_srt.size()) {
-					m_bindless_srt[offset]      = region;
-					m_bindless_srt[offset + 1u] = entries;
+				if (static_cast<size_t>(offset) + 1u < Rec().bindless_srt.size()) {
+					Rec().bindless_srt[offset]      = region;
+					Rec().bindless_srt[offset + 1u] = entries;
 				}
 				// The first 256 distinct patches are logged; after that no draw takes the lock.
 				static std::atomic<bool>            logging_done = false;
@@ -3963,11 +4426,11 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 					LOGF("Bindless patch: stage=%u hash=0x%016" PRIx64
 					     " offset=%u region=%u entries=%u srt_words=%zu\n",
 					     static_cast<uint32_t>(program.stage), program.shader_hash, offset, region,
-					     entries, m_bindless_srt.size());
+					     entries, Rec().bindless_srt.size());
 				}
 			}
-			const auto base = static_cast<uint32_t>(m_bindless_srt.size());
-			const auto flat = with_verify(m_bindless_srt);
+			const auto base = static_cast<uint32_t>(Rec().bindless_srt.size());
+			const auto flat = with_verify(Rec().bindless_srt);
 			prepared.flattened_srt = NativeUpload(m_context, flat);
 			FillFlatSlotsOnGpu(m_context, prepared.flattened_srt, snapshot.gpu_fills, verify, base);
 		}
@@ -4011,12 +4474,12 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		// per-light inner count at record byte 108) and how many records exceed 4096. Printed when it
 		// differs from the previous line for the shader, at most KYTY_WATCH_COUNTS_MAX (3000) lines.
 		static const bool watch_counts = [] {
-			const char* value = std::getenv("KYTY_WATCH_COUNTS");
+			const char* value = KYTY_ENV("KYTY_WATCH_COUNTS");
 			return value != nullptr && value[0] == '1';
 		}();
 		if (watch_counts) {
 			static const uint64_t max_lines = [] {
-				const char* value = std::getenv("KYTY_WATCH_COUNTS_MAX");
+				const char* value = KYTY_ENV("KYTY_WATCH_COUNTS_MAX");
 				return value != nullptr ? std::strtoull(value, nullptr, 10) : 3000ull;
 			}();
 			static std::mutex                             counts_mutex;
@@ -4073,11 +4536,11 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		// downloaded into) after the emulator read it: on the console the GPU reads those bytes at
 		// execution, later than the emulator does here.
 		static const bool     check     = [] {
-			const char* value = std::getenv("KYTY_DECAL_CHK");
+			const char* value = KYTY_ENV("KYTY_DECAL_CHK");
 			return value != nullptr && value[0] == '1';
 		}();
 		static const uint64_t check_max = [] {
-			const char* value = std::getenv("KYTY_DECAL_CHK_MAX_KB");
+			const char* value = KYTY_ENV("KYTY_DECAL_CHK_MAX_KB");
 			return (value != nullptr ? std::strtoull(value, nullptr, 10) : 16384ull) * 1024ull;
 		}();
 		if (check) {
@@ -4145,7 +4608,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		prepared.shader_data_buffer = NativeUploadShaderData(m_context, prepared.shader_data);
 		// KYTY_LOG_SHADER_DATA: what is uploaded, for each new first dword.
 		if (static const std::string log_hashes = [] {
-			    const char* value = std::getenv("KYTY_LOG_SHADER_DATA");
+			    const char* value = KYTY_ENV("KYTY_LOG_SHADER_DATA");
 			    return value != nullptr ? std::string(value) : std::string();
 		    }();
 		    !log_hashes.empty() &&
@@ -4183,7 +4646,7 @@ static void WatchImageBind(TextureCache& cache, ImageId id, const TextureCache::
 	// host image each).
 	static const std::vector<uint64_t> addresses = [] {
 		std::vector<uint64_t> result;
-		const char*           value = std::getenv("KYTY_WATCH_IMAGE_ADDR");
+		const char*           value = KYTY_ENV("KYTY_WATCH_IMAGE_ADDR");
 		// "all": every image the watched shader (KYTY_WATCH_SHADER) binds; each is dumped once.
 		if (value != nullptr && std::string_view(value) == "all") {
 			result.push_back(0);
@@ -4196,14 +4659,14 @@ static void WatchImageBind(TextureCache& cache, ImageId id, const TextureCache::
 		}
 		return result;
 	}();
-	static const char* trigger = std::getenv("KYTY_WATCH_SHADER_TRIGGER");
+	static const char* trigger = KYTY_ENV("KYTY_WATCH_SHADER_TRIGGER");
 	if (addresses.empty() || trigger == nullptr) {
 		return;
 	}
 	cache.PollWatchImageDumps();
 	// With KYTY_WATCH_SHADER set, only that shader's binds count (not for KYTY_GBUF_PATCHES).
 	static const uint64_t only_shader = [] {
-		const char* value = std::getenv("KYTY_WATCH_SHADER");
+		const char* value = KYTY_ENV("KYTY_WATCH_SHADER");
 		return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
 	}();
 	if (only_shader != 0 && shader_hash != only_shader) {
@@ -4292,7 +4755,7 @@ static void WatchImageBind(TextureCache& cache, ImageId id, const TextureCache::
 	             static_cast<int>(desc.view_info.format), layer_stats.c_str());
 	// KYTY_WATCH_IMAGE_DUMPS=<n>: n consecutive frames from the trigger instead of every 8th (4).
 	static const uint32_t consecutive = [] {
-		const char* value = std::getenv("KYTY_WATCH_IMAGE_DUMPS");
+		const char* value = KYTY_ENV("KYTY_WATCH_IMAGE_DUMPS");
 		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
 	}();
 	const bool dump_now = consecutive != 0 ? dumps < consecutive
@@ -4322,10 +4785,10 @@ static void WatchImageBind(TextureCache& cache, ImageId id, const TextureCache::
 static void GbufPatchBind(TextureCache& cache, ImageId id, uint32_t slot, uint64_t shader_hash,
                           uint64_t frame) {
 	static const uint64_t source = [] {
-		const char* value = std::getenv("KYTY_GBUF_PATCHES");
+		const char* value = KYTY_ENV("KYTY_GBUF_PATCHES");
 		return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
 	}();
-	static const char* trigger = std::getenv("KYTY_WATCH_SHADER_TRIGGER");
+	static const char* trigger = KYTY_ENV("KYTY_WATCH_SHADER_TRIGGER");
 	if (source == 0 || trigger == nullptr) {
 		return;
 	}
@@ -4419,6 +4882,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 		              m_context.GetGraphics().presented_frames.load(std::memory_order_relaxed));
 		auto&      image   = texture_cache.GetImage(binding.image_id);
 		const bool storage = binding.desc.type == TextureCache::BindingType::Storage;
+		HazardDiag::NoteImage(binding.image_id.index, storage); // v491
 		image.usage.storage |= storage;
 		image.usage.texture |= !storage;
 	}
@@ -4483,10 +4947,10 @@ static void PollBufCaptures(CommandScheduler& scheduler) {
 void RenderExecutor::CaptureBuffers(const PreparedBindings& prepared) {
 	const CpuCost::Phase cpu_phase_("CaptureBuffers");
 	static const uint64_t source = [] {
-		const char* value = std::getenv("KYTY_BUF_PATCHES");
+		const char* value = KYTY_ENV("KYTY_BUF_PATCHES");
 		return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
 	}();
-	static const char* trigger = std::getenv("KYTY_WATCH_SHADER_TRIGGER");
+	static const char* trigger = KYTY_ENV("KYTY_WATCH_SHADER_TRIGGER");
 	if (source == 0 || trigger == nullptr) {
 		return;
 	}
@@ -4637,7 +5101,7 @@ void RenderExecutor::NoteDrawDeltaBefore(uint32_t stage, const PreparedBindings&
 	g.same_slots.fetch_add(count, std::memory_order_relaxed);
 	const auto stream   = cache.GetUtilityBuffer(MemoryUsage::Stream).Handle();
 	const auto upload   = cache.GetUtilityBuffer(MemoryUsage::Upload).Handle();
-	const auto* reuse   = std::exchange(m_delta_reuse, &base);
+	const auto* reuse   = std::exchange(Rec().delta_reuse, &base);
 	uint32_t   resolved = 0;
 	for (uint32_t i = 0; i < count; i++) {
 		const auto  resource  = layout.descriptors.front().resources[i];
@@ -4665,7 +5129,7 @@ void RenderExecutor::NoteDrawDeltaBefore(uint32_t stage, const PreparedBindings&
 			}
 		}
 	}
-	m_delta_reuse = reuse;
+	Rec().delta_reuse = reuse;
 	g.histogram[std::min(resolved, 5u)].fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -4721,7 +5185,7 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 	}
 	// Discovery can read back PS5 metadata and submit the scheduler. Reserve draw buffers only
 	// after image identities are final; attachment layout transitions follow buffer alias copies.
-	m_rebind_epoch = m_context.GetBufferCache().UnregisterEpoch();
+	Rec().rebind_epoch = m_context.GetBufferCache().UnregisterEpoch();
 	if (RenderStats::Enabled()) {
 		// [draw-delta]: the census asks before each stage's rebind (a rebind uploads and cleans
 		// the range) and keeps what the rebind resolved for the next draw.
@@ -4743,7 +5207,7 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 
 static bool RebindAfterJoinEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_REBIND_AFTER_JOIN");
+		const char* value = KYTY_ENV("KYTY_REBIND_AFTER_JOIN");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -4751,6 +5215,7 @@ static bool RebindAfterJoinEnabled() {
 
 bool RenderExecutor::RebindAfterJoin(std::span<PreparedBindings* const> stages, uint64_t& epoch,
                                      const char* kind) {
+	if (P3d::Current() != nullptr) return false; // w05: checked at the join on the GPU thread
 	auto& cache = m_context.GetBufferCache();
 	if (cache.UnregisterEpoch() == epoch) {
 		return false;
@@ -4793,7 +5258,7 @@ struct DescStats {
 
 bool DescStatsEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_DESC_STATS");
+		const char* value = KYTY_ENV("KYTY_DESC_STATS");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -4870,13 +5335,13 @@ void NoteTickWorkViews(const uint64_t* views, size_t count, const uint32_t* regi
 void NoteTickWorkBuffers(const uint64_t* triples, size_t count); // diagnosticCheckpoints.cpp
 
 void RenderExecutor::NoteFaultMapBindings(bool with_views) const {
-	static const bool fault_map = [] { const char* v = std::getenv("KYTY_FAULT_MAP"); return v != nullptr && v[0] == '1'; }();
+	static const bool fault_map = [] { const char* v = KYTY_ENV("KYTY_FAULT_MAP"); return v != nullptr && v[0] == '1'; }();
 	if (!fault_map) {
 		return;
 	}
 	std::array<uint64_t, 48> triples {};
 	size_t                   count = 0;
-	for (const auto& info: m_descriptor_buffers) {
+	for (const auto& info: Rec().descriptor_buffers) {
 		if (count == 16) break;
 		triples[count * 3]     = reinterpret_cast<uint64_t>(static_cast<VkBuffer>(info.buffer));
 		triples[count * 3 + 1] = info.offset;
@@ -4886,13 +5351,13 @@ void RenderExecutor::NoteFaultMapBindings(bool with_views) const {
 	if (with_views) {
 		std::array<uint64_t, 24> views {};
 		size_t                   num_views = 0;
-		for (const auto& info: m_descriptor_images) {
+		for (const auto& info: Rec().descriptor_images) {
 			if (num_views == views.size()) break;
 			views[num_views++] = reinterpret_cast<uint64_t>(static_cast<VkImageView>(info.imageView));
 		}
 		std::array<uint32_t, 6> regions {};
 		size_t                  num_regions = 0;
-		for (const auto region: m_draw_bindless_regions) {
+		for (const auto region: Rec().draw_bindless_regions) {
 			if (num_regions == regions.size()) break;
 			regions[num_regions++] = region;
 		}
@@ -4907,14 +5372,50 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     std::span<PreparedBindings* const> prepared_bindings) {
 	const CpuCost::Phase cpu_phase_("CommitBindings");
 	KYTY_PROFILER_FUNCTION();
-	m_last_commit.generation++;
-	m_last_commit.stage0_data_slot  = -1;
-	m_last_commit.stage0_push_start = -1;
-	m_draw_bindless_regions.clear();
+	Rec().last_commit.generation++;
+	Rec().last_commit.stage0_data_slot  = -1;
+	Rec().last_commit.stage0_push_start = -1;
+	Rec().draw_bindless_regions.clear();
 	for (const auto* prepared: prepared_bindings) {
 		if (prepared == nullptr) continue;
 		for (const auto& patch: prepared->bindless_patches) {
-			m_draw_bindless_regions.push_back(patch[1]);
+			Rec().draw_bindless_regions.push_back(patch[1]);
+		}
+	}
+	if (ConstCensus::Enabled()) {
+		// v461 (KYTY_CONST_CENSUS): which inputs of the listed shaders stay the same.
+		const auto frame = m_context.GetGraphics().presented_frames.load(std::memory_order_relaxed);
+		for (const auto* prepared: prepared_bindings) {
+			if (prepared != nullptr && prepared->runtime != nullptr && *prepared->runtime) {
+				ConstCensus::Note(*prepared, frame);
+			}
+		}
+	}
+	if (SegStats::Enabled()) {
+		// v459 (KYTY_SEG_STATS): this item's bound buffers and images.
+		SegStats::NoteCommit(m_context.GetCommandScheduler().CommandSerial(),
+		                     pipeline_bind_point == vk::PipelineBindPoint::eGraphics && buffer.IsRendering());
+		for (const auto* prepared: prepared_bindings) {
+			if (prepared == nullptr || prepared->runtime == nullptr || !*prepared->runtime) continue;
+			const auto& program = *prepared->runtime->program;
+			if (!program.bindings.descriptors.empty()) {
+				const auto& bound = program.bindings.descriptors.front().resources;
+				for (size_t i = 0; i < prepared->buffer_sources.size() && i < bound.size(); i++) {
+					const auto& source = prepared->buffer_sources[i];
+					if (source.size == 0 || bound[i] >= program.info.buffers.size()) continue;
+					const auto& info  = program.info.buffers[bound[i]];
+					const auto  flags = static_cast<uint8_t>((info.read ? SegStats::Read : 0u) |
+					                                         (info.written ? SegStats::Written : 0u) |
+					                                         (info.atomic ? SegStats::Atomic : 0u));
+					SegStats::Touch(source.address, source.size, flags != 0 ? flags : SegStats::Read);
+				}
+			}
+			for (size_t i = 0; i < prepared->images.size() && i < program.info.images.size(); i++) {
+				const auto id = prepared->images[i].image_id;
+				if (!id) continue;
+				SegStats::TouchImage(id.index, id.generation,
+				                     program.info.images[i].written || program.info.images[i].atomic);
+			}
 		}
 	}
 	const auto vk_buffer    = buffer.Recorder();
@@ -4959,9 +5460,14 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		uint64_t                                descriptor_size    = 0;
 		bool                                    bounded  = false;
 	};
+	// v493: sub-phases of CommitBindings (KYTY_CPU_COST), to see what its ~83 ms/s self time is.
+	std::optional<CpuCost::Phase> commit_sub_;
+	commit_sub_.emplace("Commit::Overlap");
 	std::vector<WrittenRange> written_ranges;
 	bool                      written_gathered = false;
+	const bool skip_overlap = SyncToggle::NoOverlapCheck(); // v493 "nooverlap"
 	for (const auto* reader: prepared_bindings) {
+		if (skip_overlap) break;
 		const auto& reads = reader->runtime->resources->specialization_reads;
 		if (reads.empty()) continue;
 		if (!written_gathered) {
@@ -4971,7 +5477,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 					EXIT("scalar resource reads cannot be proven disjoint from shader address writes\n");
 				}
 			}
-			for (const auto id: m_bound_images) {
+			for (const auto id: Rec().bound_images) {
 				const auto* image = m_context.GetTextureCache().m_slot_images.try_get(id);
 				if (image == nullptr ||
 				    (!image->binding.shader_write && !image->binding.is_target)) continue;
@@ -5051,16 +5557,17 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			}
 		}
 	}
-	m_descriptor_buffers.clear();
+	commit_sub_.reset();
+	Rec().descriptor_buffers.clear();
 	// KYTY_MULTI_DRAW_PROBE: the per-draw stream uploads (shader data, flattened SRT) are left
 	// out of the binding hash; the flattened SRT's contents are hashed where it is uploaded.
 	thread_local std::vector<size_t> probe_stream_slots;
 	probe_stream_slots.clear();
-	m_descriptor_images.clear();
-	m_descriptor_writes.clear();
-	m_descriptor_buffers.reserve(descriptor_count);
-	m_descriptor_images.reserve(descriptor_count);
-	m_descriptor_writes.reserve(write_count);
+	Rec().descriptor_images.clear();
+	Rec().descriptor_writes.clear();
+	Rec().descriptor_buffers.reserve(descriptor_count);
+	Rec().descriptor_images.reserve(descriptor_count);
+	Rec().descriptor_writes.reserve(write_count);
 
 	for (auto* prepared: prepared_bindings) {
 		const bool  stage0        = prepared == prepared_bindings.front();
@@ -5078,11 +5585,12 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			    shader_stages, vk::DependencyFlags {}, 0, nullptr, 1, &barrier, 0, nullptr);
 		}
 
+		commit_sub_.emplace("Commit::Bindless");
 		// Bindless textures are sampled through set 1 with a read-only layout. A heap holds
 		// thousands of resolved images; one whose images' states did not change since it was
 		// last checked (g_bindless_state_generation) needs a look only at the images resolved
 		// since. KYTY_BINDLESS_VERIFY=1 checks every image and stops if a skipped one needed it.
-		static const bool verify = std::getenv("KYTY_BINDLESS_VERIFY") != nullptr;
+		static const bool verify = KYTY_ENV("KYTY_BINDLESS_VERIFY") != nullptr;
 		if (BindlessEngineEnabled() && !verify && !descriptors.bindless_heaps.empty()) {
 			// Engine method, E5: only images settled since the last bindless draw, and pinned
 			// images whose state changed (NoteBindlessStateChange), are made readable again; a
@@ -5131,6 +5639,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			if (verify) {
 				begin = 0;
 			}
+			if (begin != 0) ApplyStats::Note(ApplyStats::BindlessChecked);
 			const auto skipped =
 			    heap->checked_generation ==
 			            g_bindless_state_generation.load(std::memory_order_relaxed) &&
@@ -5187,6 +5696,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				               vk_buffer);
 			}
 		}
+		commit_sub_.emplace("Commit::Transit");
 		const Image::GuestTransitScope guest_transits;
 		for (uint32_t i = 0; i < program.info.images.size(); i++) {
 			auto& image   = m_context.GetTextureCache().GetImage(descriptors.images[i].image_id);
@@ -5251,19 +5761,20 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			}
 		}
 
-		m_image_occurrences.assign(descriptors.images.size(), 0);
+		commit_sub_.emplace("Commit::Arrays");
+		Rec().image_occurrences.assign(descriptors.images.size(), 0);
 		for (const auto& binding: program.bindings.descriptors) {
 			vk::WriteDescriptorSet write {};
 			write.dstBinding     = ShaderRecompiler::IR::NativeBinding(program.stage, binding.kind);
 			write.descriptorType = NativeDescriptorType(binding.kind);
 			write.descriptorCount   = NativeDescriptorCount(binding);
-			const auto buffer_start = m_descriptor_buffers.size();
-			const auto image_start  = m_descriptor_images.size();
+			const auto buffer_start = Rec().descriptor_buffers.size();
+			const auto image_start  = Rec().descriptor_images.size();
 			if (ShaderRecompiler::IR::ImageBindingResourceClass(binding.kind) !=
 			    ShaderRecompiler::IR::ImageResourceClass::None) {
 				for (const auto resource: binding.resources) {
-					m_descriptor_images.push_back(MakeImageInfo(
-					    descriptors.images.at(resource), m_image_occurrences.at(resource)++));
+					Rec().descriptor_images.push_back(MakeImageInfo(
+					    descriptors.images.at(resource), Rec().image_occurrences.at(resource)++));
 				}
 			} else {
 				switch (binding.kind) {
@@ -5273,7 +5784,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 							// A null descriptor only with device bounds checks (NativeStorageBuffer).
 							EXIT_IF(view.buffer == nullptr &&
 							        !ShaderRecompiler::Spirv::GetRobustBufferAccess());
-							m_descriptor_buffers.push_back(view);
+							Rec().descriptor_buffers.push_back(view);
 						}
 						break;
 					case BindingKind::BdaPagetable:
@@ -5282,7 +5793,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 						const auto* bda_buffer = binding.kind == BindingKind::BdaPagetable
 						                             ? cache.GetBdaPageTableBuffer()
 						                             : cache.GetFaultBuffer();
-						m_descriptor_buffers.emplace_back(bda_buffer->Handle(), 0,
+						Rec().descriptor_buffers.emplace_back(bda_buffer->Handle(), 0,
 						                                  bda_buffer->Size());
 						break;
 					}
@@ -5299,14 +5810,14 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 							view = &descriptors.shared_memory;
 						}
 						EXIT_IF(view->buffer == nullptr);
-						m_descriptor_buffers.push_back(*view);
+						Rec().descriptor_buffers.push_back(*view);
 						if (stage0 && binding.kind == BindingKind::ShaderData) {
-							m_last_commit.stage0_data_slot =
-							    static_cast<int32_t>(m_descriptor_buffers.size() - 1u);
+							Rec().last_commit.stage0_data_slot =
+							    static_cast<int32_t>(Rec().descriptor_buffers.size() - 1u);
 						}
 						if (binding.kind == BindingKind::FlattenedSrt ||
 						    binding.kind == BindingKind::ShaderData) {
-							probe_stream_slots.push_back(m_descriptor_buffers.size() - 1u);
+							probe_stream_slots.push_back(Rec().descriptor_buffers.size() - 1u);
 						}
 						break;
 					}
@@ -5314,20 +5825,20 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 						for (const auto resource: binding.resources) {
 							const auto sampler = descriptors.samplers.at(resource);
 							EXIT_IF(sampler == nullptr);
-							m_descriptor_images.emplace_back(sampler, nullptr,
+							Rec().descriptor_images.emplace_back(sampler, nullptr,
 							                                 vk::ImageLayout::eUndefined);
 						}
 						break;
 					case BindingKind::Count: EXIT("invalid descriptor binding kind");
 				}
 			}
-			if (m_descriptor_buffers.size() != buffer_start) {
-				write.pBufferInfo = m_descriptor_buffers.data() + buffer_start;
+			if (Rec().descriptor_buffers.size() != buffer_start) {
+				write.pBufferInfo = Rec().descriptor_buffers.data() + buffer_start;
 			}
-			if (m_descriptor_images.size() != image_start) {
-				write.pImageInfo = m_descriptor_images.data() + image_start;
+			if (Rec().descriptor_images.size() != image_start) {
+				write.pImageInfo = Rec().descriptor_images.data() + image_start;
 			}
-			m_descriptor_writes.push_back(write);
+			Rec().descriptor_writes.push_back(write);
 		}
 		for (uint32_t i = 0; i < descriptors.images.size(); i++) {
 			const auto expected =
@@ -5335,7 +5846,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			    : descriptors.images[i].mip_views.empty()
 			        ? 1u
 			        : static_cast<uint32_t>(descriptors.images[i].mip_views.size());
-			EXIT_IF(m_image_occurrences[i] != expected);
+			EXIT_IF(Rec().image_occurrences[i] != expected);
 		}
 
 		// v443i: the slots of a callable split's fixed set layout that the program does not fill
@@ -5346,7 +5857,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		// read inside a destroyed image none of the dispatch's own views named.
 		// KYTY_RT_NULL_SLOTS=0: left unwritten, as before.
 		static const bool null_slots = [] {
-			const char* value = std::getenv("KYTY_RT_NULL_SLOTS");
+			const char* value = KYTY_ENV("KYTY_RT_NULL_SLOTS");
 			return value == nullptr || value[0] != '0';
 		}();
 		if (null_slots && pipeline.ray_tracing && program.bindings.rt_fixed &&
@@ -5360,6 +5871,32 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				most = std::max(most, slot.count);
 			}
 			const vk::Sampler spare = descriptors.samplers.empty() ? vk::Sampler {} : descriptors.samplers.front();
+			{
+				// w94 ([rt-set]): what a callable split's set holds (samplers written, capacities).
+				static std::atomic<uint32_t> logged {0};
+				static std::atomic<uint64_t> last_sig {0};
+				uint64_t sig = descriptors.samplers.size();
+				for (const auto s: descriptors.samplers) {
+					sig = sig * 0x100000001b3ull ^ reinterpret_cast<uint64_t>(static_cast<VkSampler>(s));
+				}
+				if (last_sig.exchange(sig) != sig && logged.fetch_add(1) < 60u) {
+					std::string text;
+					for (const auto s: descriptors.samplers) {
+						char one[24];
+						std::snprintf(one, sizeof(one), " %p", static_cast<void*>(static_cast<VkSampler>(s)));
+						text += one;
+					}
+					std::string caps;
+					for (const auto& slot: ShaderRecompiler::IR::RtFixedSetLayout(program.bindings)) {
+						const auto* b = ShaderRecompiler::IR::FindBinding(program.bindings, slot.kind);
+						caps += " " + std::to_string(static_cast<uint32_t>(slot.kind)) + ":" +
+						        std::to_string(b != nullptr ? NativeDescriptorCount(*b) : 0u) + "/" + std::to_string(slot.count);
+					}
+					std::fprintf(stderr, "[rt-set] %016llx: %zu samplers:%s | written/capacity:%s\n",
+					             static_cast<unsigned long long>(program.shader_hash), descriptors.samplers.size(),
+					             text.c_str(), caps.c_str());
+				}
+			}
 			null_images.assign(most, vk::DescriptorImageInfo {nullptr, nullptr, vk::ImageLayout::eGeneral});
 			spare_samplers.assign(most, vk::DescriptorImageInfo {spare, nullptr, vk::ImageLayout::eUndefined});
 			null_buffers.assign(most, vk::DescriptorBufferInfo {nullptr, 0, VK_WHOLE_SIZE});
@@ -5393,10 +5930,11 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				} else {
 					write.pBufferInfo = null_buffers.data();
 				}
-				m_descriptor_writes.push_back(write);
+				Rec().descriptor_writes.push_back(write);
 			}
 		}
 
+		commit_sub_.emplace("Commit::PushData");
 		const auto shader_data_dwords = program.bindings.ShaderDataDwords();
 		EXIT_IF(prepared->shader_data.size() != shader_data_dwords);
 		if (program.bindings.UsesPushData()) {
@@ -5412,12 +5950,13 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			                  push_data.dwords.begin() + program.bindings.push_data_start_dword);
 			has_push_data = true;
 			if (stage0) {
-				m_last_commit.stage0_push_start =
+				Rec().last_commit.stage0_push_start =
 				    static_cast<int32_t>(program.bindings.push_data_start_dword);
 			}
 		}
 	}
 
+	commit_sub_.emplace("Commit::Push");
 	if ((pipeline_bind_point == vk::PipelineBindPoint::eGraphics ||
 	     pipeline_bind_point == vk::PipelineBindPoint::eRayTracingKHR) &&
 	    pipeline.push_stages) {
@@ -5426,38 +5965,40 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		push_stages = pipeline.push_stages;
 	}
 	if (has_push_data) {
+		commit_sub_.emplace("Push::Constants");
 		vk_buffer.pushConstants(pipeline.pipeline_layout, push_stages, 0, sizeof(push_data),
 		                        push_data.dwords.data());
+		commit_sub_.emplace("Commit::Push");
 	}
-	static_assert(sizeof(m_last_commit.push_dwords) == sizeof(push_data.dwords));
-	m_last_commit.bind_point            = pipeline_bind_point;
-	m_last_commit.layout                = pipeline.pipeline_layout;
-	m_last_commit.set_layout            = pipeline.descriptor_set_layout;
-	m_last_commit.uses_push_descriptors = pipeline.uses_push_descriptors;
-	m_last_commit.ps_set_layout         = pipeline.ps_set_layout;
-	m_last_commit.ps_uses_push          = pipeline.ps_uses_push;
-	m_last_commit.pre_writes            = m_descriptor_writes.size();
-	m_last_commit.has_push_data         = has_push_data;
-	m_last_commit.push_stages           = push_stages;
+	static_assert(sizeof(Rec().last_commit.push_dwords) == sizeof(push_data.dwords));
+	Rec().last_commit.bind_point            = pipeline_bind_point;
+	Rec().last_commit.layout                = pipeline.pipeline_layout;
+	Rec().last_commit.set_layout            = pipeline.descriptor_set_layout;
+	Rec().last_commit.uses_push_descriptors = pipeline.uses_push_descriptors;
+	Rec().last_commit.ps_set_layout         = pipeline.ps_set_layout;
+	Rec().last_commit.ps_uses_push          = pipeline.ps_uses_push;
+	Rec().last_commit.pre_writes            = Rec().descriptor_writes.size();
+	Rec().last_commit.has_push_data         = has_push_data;
+	Rec().last_commit.push_stages           = push_stages;
 	if (has_push_data && RenderStats::MultiDrawReplayConfigured()) {
-		m_last_commit.push_dwords = push_data.dwords;
+		Rec().last_commit.push_dwords = push_data.dwords;
 	}
 
-	if (!m_descriptor_writes.empty()) {
+	if (!Rec().descriptor_writes.empty()) {
 		EXIT_IF(pipeline.descriptor_set_layout == nullptr);
 		if (RenderStats::MultiDrawProbeEnabled()) {
 			uint64_t hash = DescHashMix(0, reinterpret_cast<uint64_t>(
 			                                   static_cast<VkPipeline>(pipeline.pipeline)));
-			for (size_t slot = 0; slot < m_descriptor_buffers.size(); slot++) {
+			for (size_t slot = 0; slot < Rec().descriptor_buffers.size(); slot++) {
 				if (std::ranges::find(probe_stream_slots, slot) != probe_stream_slots.end()) {
 					continue;
 				}
-				const auto& info = m_descriptor_buffers[slot];
+				const auto& info = Rec().descriptor_buffers[slot];
 				hash = DescHashMix(hash, reinterpret_cast<uint64_t>(static_cast<VkBuffer>(info.buffer)));
 				hash = DescHashMix(hash, info.offset);
 				hash = DescHashMix(hash, info.range);
 			}
-			for (const auto& info: m_descriptor_images) {
+			for (const auto& info: Rec().descriptor_images) {
 				hash = DescHashMix(hash, reinterpret_cast<uint64_t>(static_cast<VkImageView>(info.imageView)));
 				hash = DescHashMix(hash, reinterpret_cast<uint64_t>(static_cast<VkSampler>(info.sampler)));
 			}
@@ -5465,45 +6006,58 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		}
 		if (DescStatsEnabled()) {
 			NoteDescCommit(static_cast<const void*>(static_cast<VkPipelineLayout>(pipeline.pipeline_layout)),
-			               m_descriptor_writes, m_descriptor_buffers, m_descriptor_images,
+			               Rec().descriptor_writes, Rec().descriptor_buffers, Rec().descriptor_images,
 			               pipeline.uses_push_descriptors);
 		}
 		if (pipeline.ps_set_layout != nullptr) {
+			commit_sub_.emplace("Push::StageSets");
 			// KYTY_STAGE_SETS: the pixel shader's writes (its NativeBinding group) to set 2.
 			const auto group = static_cast<uint32_t>(BindingKind::Count);
 			const auto split = std::stable_partition(
-			    m_descriptor_writes.begin(), m_descriptor_writes.end(),
+			    Rec().descriptor_writes.begin(), Rec().descriptor_writes.end(),
 			    [&](const vk::WriteDescriptorSet& write) {
 				    return write.dstBinding < group || write.dstBinding >= 2u * group;
 			    });
-			m_last_commit.pre_writes = static_cast<size_t>(split - m_descriptor_writes.begin());
+			Rec().last_commit.pre_writes = static_cast<size_t>(split - Rec().descriptor_writes.begin());
 			CommitSetWrites(m_context, vk_buffer, pipeline_bind_point, pipeline.pipeline_layout, 0,
 			                pipeline.descriptor_set_layout, pipeline.uses_push_descriptors,
-			                std::span(m_descriptor_writes.data(), m_last_commit.pre_writes));
+			                std::span(Rec().descriptor_writes.data(), Rec().last_commit.pre_writes));
 			CommitSetWrites(m_context, vk_buffer, pipeline_bind_point, pipeline.pipeline_layout,
 			                ShaderRecompiler::IR::PixelDescriptorSet, pipeline.ps_set_layout,
 			                pipeline.ps_uses_push,
-			                std::span(m_descriptor_writes.data() + m_last_commit.pre_writes,
-			                          m_descriptor_writes.size() - m_last_commit.pre_writes));
+			                std::span(Rec().descriptor_writes.data() + Rec().last_commit.pre_writes,
+			                          Rec().descriptor_writes.size() - Rec().last_commit.pre_writes));
 		} else if (pipeline.uses_push_descriptors) {
+			commit_sub_.emplace(pipeline_bind_point == vk::PipelineBindPoint::eCompute ? "Push::DescCompute"
+			                                                                          : "Push::DescGraphics");
 			PushDescriptorsDelta(vk_buffer, pipeline_bind_point, pipeline.pipeline_layout);
+			commit_sub_.emplace("Commit::Push");
 		} else {
+			commit_sub_.emplace("Push::HeapSet");
 			if (pipeline_bind_point != vk::PipelineBindPoint::eGraphics) {
-				m_dispatch_delta.writes_valid = false; // a bound set, not pushed descriptors
+				Rec().dispatch_delta.writes_valid = false; // a bound set, not pushed descriptors
 			}
 			// v442: a callable split's fixed set layout holds hundreds of descriptors (capacities,
 			// IR/RtCallable.h) and is used a few times a frame: few sets are allocated ahead.
-			const auto set = m_context.GetDescriptorHeap().Commit(
-			    pipeline.descriptor_set_layout, pipeline.ray_tracing ? 4u : DescriptorHeap::DescriptorSetBatch);
-			for (auto& write: m_descriptor_writes) {
+			static const bool rt_set_keep = [] {
+				const char* value = KYTY_ENV("KYTY_RT_SET_KEEP");
+				return value != nullptr && value[0] == '1';
+			}();
+			const auto set = pipeline.ray_tracing && rt_set_keep
+			                     ? m_context.GetDescriptorHeap().CommitKept(pipeline.descriptor_set_layout)
+			                     : m_context.GetDescriptorHeap().Commit(
+			                           pipeline.descriptor_set_layout,
+			                           pipeline.ray_tracing ? 4u : DescriptorHeap::DescriptorSetBatch);
+			for (auto& write: Rec().descriptor_writes) {
 				write.dstSet = set;
 			}
 			// The update moves to the recording thread with the bind: the set is fresh.
 			vk_buffer.updateAndBindDescriptorSet(
 			    m_context.GetGraphics().device, pipeline_bind_point, pipeline.pipeline_layout, set,
-			    static_cast<uint32_t>(m_descriptor_writes.size()), m_descriptor_writes.data());
+			    static_cast<uint32_t>(Rec().descriptor_writes.size()), Rec().descriptor_writes.data());
 		}
 	}
+	commit_sub_.emplace("Push::Tail");
 	if (pipeline.uses_bindless) {
 		const auto set = m_context.GetGraphics().bindless_set;
 		EXIT_IF(set == nullptr);
@@ -5513,9 +6067,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	if (pipeline.independent_sets) {
 		// KYTY_GPL: a set the stages leave empty is still bound (an empty set; its layout is
 		// EmptySetLayout's twin), so no set of a linked pipeline is ever undefined.
-		const bool pre_bound = !m_descriptor_writes.empty() && m_last_commit.pre_writes != 0;
-		const bool ps_bound  = !m_descriptor_writes.empty() &&
-		                      m_last_commit.pre_writes != m_descriptor_writes.size();
+		const bool pre_bound = !Rec().descriptor_writes.empty() && Rec().last_commit.pre_writes != 0;
+		const bool ps_bound  = !Rec().descriptor_writes.empty() &&
+		                      Rec().last_commit.pre_writes != Rec().descriptor_writes.size();
 		const auto empty     = EmptyDescriptorSet(m_context.GetGraphics());
 		if (!pre_bound) {
 			vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, 0, 1, &empty,
@@ -5545,7 +6099,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 // GPU writes to the range land in the same cache buffer, so they need no new binding.
 bool RenderExecutor::DeltaSlotReusable(uint32_t slot, const PreparedBindings::BufferSource& source, bool written,
                                        bool table_read, bool formatted, uint32_t offset_dword) const {
-	const auto& base  = *m_delta_reuse;
+	const auto& base  = *Rec().delta_reuse;
 	auto&       cache = m_context.GetBufferCache();
 	if (written || table_read || formatted || slot >= base.sources.size() || slot >= base.buffers.size() ||
 	    static_cast<size_t>(offset_dword) + slot / 4u >= base.shader_data.size() ||
@@ -5565,29 +6119,30 @@ bool RenderExecutor::DeltaSlotReusable(uint32_t slot, const PreparedBindings::Bu
 	return !cache.IsRegionCpuModified(source.address, source.size);
 }
 
-// v445b (KYTY_DISPATCH_DELTA). Pushes m_descriptor_writes to set 0. At the compute bind point the
+// v445b (KYTY_DISPATCH_DELTA). Pushes Rec().descriptor_writes to set 0. At the compute bind point the
 // writes are also kept, flattened to values; when the dispatch says the bind point still holds
-// what the previous push left (m_delta_push: same pipeline, same command buffer, nothing bound or
+// what the previous push left (Rec().delta_push: same pipeline, same command buffer, nothing bound or
 // recorded raw since), only the writes whose values differ are pushed: a push descriptor stays as
 // it is until it is pushed again or the bind point is disturbed with another layout.
 void RenderExecutor::PushDescriptorsDelta(const CommandRecorder& recorder, vk::PipelineBindPoint bind_point,
                                           vk::PipelineLayout layout) {
-	const bool delta = std::exchange(m_delta_push, false);
-	const auto count = static_cast<uint32_t>(m_descriptor_writes.size());
-	m_delta_writes   = count;
-	m_delta_pushed   = count;
+	const bool delta = std::exchange(Rec().delta_push, false);
+	if (delta) ApplyStats::Note(ApplyStats::DeltaPush);
+	const auto count = static_cast<uint32_t>(Rec().descriptor_writes.size());
+	Rec().delta_writes   = count;
+	Rec().delta_pushed   = count;
 	if (bind_point != vk::PipelineBindPoint::eCompute || !DispatchDeltaEnabled()) {
 		if (bind_point != vk::PipelineBindPoint::eGraphics) {
-			m_dispatch_delta.writes_valid = false;
+			Rec().dispatch_delta.writes_valid = false;
 		}
-		recorder.pushDescriptorSetKHR(bind_point, layout, 0, count, m_descriptor_writes.data());
+		recorder.pushDescriptorSetKHR(bind_point, layout, 0, count, Rec().descriptor_writes.data());
 		return;
 	}
 	// binding << 32 | element, count << 32 | type, then three words per descriptor.
-	auto& flat = m_delta_flat;
+	auto& flat = Rec().delta_flat;
 	flat.clear();
 	bool comparable = true;
-	for (const auto& write: m_descriptor_writes) {
+	for (const auto& write: Rec().descriptor_writes) {
 		flat.push_back((uint64_t {write.dstBinding} << 32u) | write.dstArrayElement);
 		flat.push_back((uint64_t {write.descriptorCount} << 32u) | static_cast<uint32_t>(write.descriptorType));
 		comparable = comparable && write.pNext == nullptr;
@@ -5624,34 +6179,34 @@ void RenderExecutor::PushDescriptorsDelta(const CommandRecorder& recorder, vk::P
 			}
 		}
 	}
-	auto& base   = m_dispatch_delta;
+	auto& base   = Rec().dispatch_delta;
 	bool  pushed = false;
 	if (delta && comparable && base.writes_valid && base.layout == layout && base.write_count == count &&
 	    base.writes.size() == flat.size()) {
-		m_delta_changed.clear();
+		Rec().delta_changed.clear();
 		size_t at     = 0;
 		bool   shaped = true; // the same bindings, elements, counts and types in the same order
 		for (uint32_t i = 0; i < count && shaped; i++) {
-			const size_t words = 2u + 3u * static_cast<size_t>(m_descriptor_writes[i].descriptorCount);
+			const size_t words = 2u + 3u * static_cast<size_t>(Rec().descriptor_writes[i].descriptorCount);
 			shaped = at + words <= flat.size() && flat[at] == base.writes[at] && flat[at + 1u] == base.writes[at + 1u];
 			if (shaped && !std::equal(flat.begin() + static_cast<std::ptrdiff_t>(at + 2u),
 			                          flat.begin() + static_cast<std::ptrdiff_t>(at + words),
 			                          base.writes.begin() + static_cast<std::ptrdiff_t>(at + 2u))) {
-				m_delta_changed.push_back(m_descriptor_writes[i]);
+				Rec().delta_changed.push_back(Rec().descriptor_writes[i]);
 			}
 			at += words;
 		}
 		if (shaped) {
-			if (!m_delta_changed.empty()) {
-				recorder.pushDescriptorSetKHR(bind_point, layout, 0, static_cast<uint32_t>(m_delta_changed.size()),
-				                              m_delta_changed.data());
+			if (!Rec().delta_changed.empty()) {
+				recorder.pushDescriptorSetKHR(bind_point, layout, 0, static_cast<uint32_t>(Rec().delta_changed.size()),
+				                              Rec().delta_changed.data());
 			}
-			m_delta_pushed = static_cast<uint32_t>(m_delta_changed.size());
+			Rec().delta_pushed = static_cast<uint32_t>(Rec().delta_changed.size());
 			pushed         = true;
 		}
 	}
 	if (!pushed) {
-		recorder.pushDescriptorSetKHR(bind_point, layout, 0, count, m_descriptor_writes.data());
+		recorder.pushDescriptorSetKHR(bind_point, layout, 0, count, Rec().descriptor_writes.data());
 	}
 	base.writes.swap(flat);
 	base.layout       = layout;
@@ -5660,7 +6215,7 @@ void RenderExecutor::PushDescriptorsDelta(const CommandRecorder& recorder, vk::P
 }
 
 bool RenderExecutor::RecommitShaderData(CommandBuffer& buffer, std::span<const uint32_t> data) {
-	const auto& commit = m_last_commit;
+	const auto& commit = Rec().last_commit;
 	if (commit.stage0_data_slot < 0 && commit.stage0_push_start < 0) {
 		return true; // the stage has no shader data (nothing to change)
 	}
@@ -5676,17 +6231,17 @@ bool RenderExecutor::RecommitShaderData(CommandBuffer& buffer, std::span<const u
 	const auto vk_buffer = buffer.Recorder();
 	if (commit.stage0_push_start >= 0) {
 		const auto start = static_cast<size_t>(commit.stage0_push_start);
-		EXIT_IF(start + data.size() > m_last_commit.push_dwords.size());
-		std::ranges::copy(data, m_last_commit.push_dwords.begin() + static_cast<std::ptrdiff_t>(start));
+		EXIT_IF(start + data.size() > Rec().last_commit.push_dwords.size());
+		std::ranges::copy(data, Rec().last_commit.push_dwords.begin() + static_cast<std::ptrdiff_t>(start));
 		vk_buffer.pushConstants(commit.layout, commit.push_stages, 0,
-		                        static_cast<uint32_t>(sizeof(m_last_commit.push_dwords)),
-		                        m_last_commit.push_dwords.data());
+		                        static_cast<uint32_t>(sizeof(Rec().last_commit.push_dwords)),
+		                        Rec().last_commit.push_dwords.data());
 	}
 	if (commit.stage0_data_slot >= 0) {
-		EXIT_IF(static_cast<size_t>(commit.stage0_data_slot) >= m_descriptor_buffers.size() ||
-		        m_descriptor_writes.empty());
-		// The writes point into m_descriptor_buffers; the recorder copies them when it records.
-		m_descriptor_buffers[static_cast<size_t>(commit.stage0_data_slot)] = uploaded;
+		EXIT_IF(static_cast<size_t>(commit.stage0_data_slot) >= Rec().descriptor_buffers.size() ||
+		        Rec().descriptor_writes.empty());
+		// The writes point into Rec().descriptor_buffers; the recorder copies them when it records.
+		Rec().descriptor_buffers[static_cast<size_t>(commit.stage0_data_slot)] = uploaded;
 		if (commit.ps_set_layout != nullptr) {
 			// v438z: only the set that holds the changed slot. The first stage's shader data is in
 			// set 0; the pixel shader's set (set 2) was committed with this layout and nothing of it
@@ -5695,13 +6250,13 @@ bool RenderExecutor::RecommitShaderData(CommandBuffer& buffer, std::span<const u
 			// buffer allocated, wrote and bound the pixel shader's set again as well.
 			// KYTY_RECOMMIT_PS_SET=1 restores that.
 			static const bool both_sets = [] {
-				const char* value = std::getenv("KYTY_RECOMMIT_PS_SET");
+				const char* value = KYTY_ENV("KYTY_RECOMMIT_PS_SET");
 				return value != nullptr && value[0] == '1';
 			}();
-			const auto* changed = &m_descriptor_buffers[static_cast<size_t>(commit.stage0_data_slot)];
+			const auto* changed = &Rec().descriptor_buffers[static_cast<size_t>(commit.stage0_data_slot)];
 			bool        in_pre  = false;
-			for (size_t i = 0; i < commit.pre_writes && i < m_descriptor_writes.size(); i++) {
-				const auto& write = m_descriptor_writes[i];
+			for (size_t i = 0; i < commit.pre_writes && i < Rec().descriptor_writes.size(); i++) {
+				const auto& write = Rec().descriptor_writes[i];
 				if (write.pBufferInfo != nullptr && write.pBufferInfo <= changed &&
 				    changed < write.pBufferInfo + write.descriptorCount) {
 					in_pre = true;
@@ -5710,27 +6265,27 @@ bool RenderExecutor::RecommitShaderData(CommandBuffer& buffer, std::span<const u
 			}
 			CommitSetWrites(m_context, vk_buffer, commit.bind_point, commit.layout, 0, commit.set_layout,
 			                commit.uses_push_descriptors,
-			                std::span(m_descriptor_writes.data(), commit.pre_writes));
+			                std::span(Rec().descriptor_writes.data(), commit.pre_writes));
 			if (both_sets || !in_pre) {
 				CommitSetWrites(m_context, vk_buffer, commit.bind_point, commit.layout,
 				                ShaderRecompiler::IR::PixelDescriptorSet, commit.ps_set_layout,
 				                commit.ps_uses_push,
-				                std::span(m_descriptor_writes.data() + commit.pre_writes,
-				                          m_descriptor_writes.size() - commit.pre_writes));
+				                std::span(Rec().descriptor_writes.data() + commit.pre_writes,
+				                          Rec().descriptor_writes.size() - commit.pre_writes));
 			}
 		} else if (commit.uses_push_descriptors) {
 			vk_buffer.pushDescriptorSetKHR(commit.bind_point, commit.layout, 0,
-			                               static_cast<uint32_t>(m_descriptor_writes.size()),
-			                               m_descriptor_writes.data());
+			                               static_cast<uint32_t>(Rec().descriptor_writes.size()),
+			                               Rec().descriptor_writes.data());
 		} else {
 			const auto set = m_context.GetDescriptorHeap().Commit(commit.set_layout);
-			for (auto& write: m_descriptor_writes) {
+			for (auto& write: Rec().descriptor_writes) {
 				write.dstSet = set;
 			}
 			vk_buffer.updateAndBindDescriptorSet(m_context.GetGraphics().device, commit.bind_point,
 			                                     commit.layout, set,
-			                                     static_cast<uint32_t>(m_descriptor_writes.size()),
-			                                     m_descriptor_writes.data());
+			                                     static_cast<uint32_t>(Rec().descriptor_writes.size()),
+			                                     Rec().descriptor_writes.data());
 		}
 	}
 	return true;

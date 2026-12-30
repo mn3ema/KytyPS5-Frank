@@ -1,11 +1,13 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_COMMANDSCHEDULER_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_COMMANDSCHEDULER_H_
 
+#include "graphics/host_gpu/renderer/gapDump.h"
 #include "common/common.h"
 #include "common/uniqueFunction.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
 
+#include <typeinfo>
 #include <source_location>
 #include <chrono>
 #include <condition_variable>
@@ -49,8 +51,8 @@ public:
 	void           EndRendering(std::source_location site = std::source_location::current());
 	void           Flush();
 	void           Flush(SubmitInfo& submit);
-	void           FlushAndWait();
-	void           Finish();
+	void           FlushAndWait(std::source_location site = std::source_location::current());
+	void           Finish(std::source_location site = std::source_location::current());
 	// Bounds how many no-interrupt RELEASE_MEM fence writes accumulate in one command buffer
 	// before it is submitted, so consecutive fence updates that nothing is blocked waiting on
 	// don't each pay a host vkQueueSubmit. Only safe for a RELEASE_MEM whose guest-visible write
@@ -78,7 +80,7 @@ public:
 	// Deferred callbacks can observe an externally owned drain, but cannot initiate shutdown:
 	// the priority runner cannot join itself.
 	void                      Shutdown();
-	void                      Wait(uint64_t tick);
+	void                      Wait(uint64_t tick, std::source_location site = std::source_location::current());
 	void                      PopPendingOperations();
 	void                      DrainPriorityOperations();
 	void                      WaitPriorityOperations(uint64_t tick);
@@ -88,6 +90,9 @@ public:
 	// keep using what the operation releases.
 	void                      DeferRelease(Common::UniqueFunction<void>&& operation);
 	void                      DeferPriorityOperation(Common::UniqueFunction<void>&& operation);
+	// w262: as DeferPriorityOperation, on a queue and thread of its own, once the GPU has finished the given
+	// tick (at most the current one; ticks must not go down from call to call).
+	void                      DeferLabelOperation(Common::UniqueFunction<void>&& operation, uint64_t tick);
 	// KYTY_QUEUE_STATS, [op-latency] (v445m, counters only). Inside a deferred operation: the
 	// steady-clock time (ns since its epoch) at which a thread waiting on the timeline alone saw
 	// the operation's tick finished on the GPU; 0 with the stats off or outside an operation.
@@ -117,20 +122,51 @@ public:
 	template <typename F>
 	void Record(F&& fn) {
 		using Command = TypedCommand<std::decay_t<F>>;
+		if (GapDump::Enabled()) GapDump::Note(typeid(std::decay_t<F>).name()); // v497
 		void* memory  = Allocate(sizeof(Command), alignof(Command));
 		auto* command = new (memory) Command(std::forward<F>(fn));
-		if (m_chunk->last != nullptr) {
-			m_chunk->last->next = command;
+		auto* sink    = ActiveSink(); // v481: a worker's own segment first
+		auto& chunk   = sink != nullptr ? sink->chunk : m_chunk;
+		auto& big     = sink != nullptr ? sink->pending_big : m_pending_big;
+		if (chunk->last != nullptr) {
+			chunk->last->next = command;
 		} else {
-			m_chunk->first = command;
+			chunk->first = command;
 		}
-		m_chunk->last = command;
+		chunk->last = command;
 		// v441d: oversized stashes made since the last command belong to this command's chunk.
-		for (auto& block: m_pending_big) {
-			m_chunk->big.push_back(std::move(block));
+		for (auto& block: big) {
+			chunk->big.push_back(std::move(block));
 		}
-		m_pending_big.clear();
+		big.clear();
 	}
+	// v457 (parallel apply P2): a segment sink. While one is installed, Record/Stash fill a private
+	// chunk list instead of m_chunk; DispatchChunk (and so Submit, DrainRecording, a full chunk)
+	// splices that list into the recording queue behind what was recorded before it, in order.
+	// Producer thread only for now: the later steps give each worker its own.
+	void               BeginSegmentSink();
+	void               EndSegmentSink();
+	[[nodiscard]] bool SegmentSinkActive() const noexcept { return m_sink != nullptr; }
+	// v481 (P3b, KYTY_P3B): a worker thread's own segment. BeginWorkerSegment / EndWorkerSegment run
+	// on the worker (Record and Stash on that thread fill the segment); SpliceWorkerSegment runs on
+	// the producer after the worker is done and puts the segment's commands behind everything the
+	// producer recorded so far, in order.
+	struct WorkerSegment;
+	[[nodiscard]] std::unique_ptr<WorkerSegment> NewWorkerSegment();
+	void BeginWorkerSegment(WorkerSegment& segment);
+	void EndWorkerSegment();
+	void SpliceWorkerSegment(WorkerSegment& segment);
+	// w12 KYTY_ASYNC_STREAM (asyncStream.h), all under the renderer mutex. The async thread: AsyncStreamBegin
+	// opens its segment (Record/Stash on it fill the segment), AsyncStreamPublish closes it and hands it over,
+	// AsyncPublishSegment hands over one recorded elsewhere. A handed-over segment joins the stream at once when
+	// no render pass is open, else at the next EndRendering, Submit or main-queue readback (SplicePendingAsync,
+	// AsyncFlushForRead).
+	void AsyncStreamBegin();
+	void AsyncStreamPublish();
+	void AsyncPublishSegment(std::unique_ptr<WorkerSegment> segment);
+	void SplicePendingAsync();
+	void AsyncFlushForRead();
+	[[nodiscard]] bool HasAsyncPending() const noexcept { return !m_async_pending.empty(); }
 	// Copies count elements into memory that stays valid until the recording thread has run the
 	// next command recorded after this call (threaded only).
 	template <typename T>
@@ -168,7 +204,8 @@ public:
 	}
 	[[nodiscard]] bool             IsFree(uint64_t tick);
 	// Waits at most timeout_ns for the GPU to reach a submitted tick; true when it has.
-	bool                           WaitFor(uint64_t tick, uint64_t timeout_ns);
+	bool                           WaitFor(uint64_t tick, uint64_t timeout_ns,
+	                                       std::source_location site = std::source_location::current());
 	[[nodiscard]] MasterSemaphore& GetMasterSemaphore() noexcept { return m_master; }
 	[[nodiscard]] RenderContext&   Context() const noexcept { return m_context; }
 	[[nodiscard]] GraphicContext&  Graphics() const noexcept { return m_graphics; }
@@ -249,8 +286,36 @@ private:
 		// v441d: stashes larger than a chunk (a big barrier or region list), freed with the chunk.
 		std::vector<std::unique_ptr<std::byte[]>> big;
 	};
+	struct RecordSink {
+		std::vector<std::unique_ptr<Chunk>>       full;
+		std::unique_ptr<Chunk>                    chunk;
+		std::vector<std::unique_ptr<std::byte[]>> pending_big;
+	};
+	static RecordSink*& WorkerSinkSlot() noexcept {
+		static thread_local RecordSink* sink = nullptr;
+		return sink;
+	}
+	[[nodiscard]] RecordSink* ActiveSink() const noexcept {
+		auto* worker = WorkerSinkSlot();
+		return worker != nullptr ? worker : m_sink;
+	}
+	void SpliceFrom(RecordSink& sink);
+
+public:
+	// w10b: this thread records into a worker segment (P3d worker or the async-self path).
+	[[nodiscard]] static bool InWorkerSegment() noexcept { return WorkerSinkSlot() != nullptr; }
+	// w18: RELEASE_MEM interrupts recorded since the last submission (renderer mutex).
+	[[nodiscard]] uint32_t UnsubmittedInterrupts() const noexcept { return m_recorded_release_mem_interrupts; }
+	struct WorkerSegment { // v481: complete here so std::unique_ptr can delete it anywhere
+		RecordSink sink;
+	};
+	std::vector<std::unique_ptr<WorkerSegment>> m_async_pending; // w12, renderer mutex
+	static std::unique_ptr<WorkerSegment>&     AsyncCur();       // w12: the async thread's open segment
+
+private:
 	void* Allocate(size_t size, size_t alignment);
 	void  DispatchChunk();
+	void  SpliceSink(); // m_sink's chunks with commands go to the recording queue, in order
 	void  RecordingThread(std::stop_token stop);
 	void  StopRecordingThread();
 	void  ReportRecording();
@@ -261,6 +326,7 @@ private:
 	void StopSubmitThread();
 	void PriorityOperationsThread(std::stop_token stop);
 	void RunOperation(Common::UniqueFunction<void>&& operation);
+	void LabelOperationsThread(std::stop_token stop); // w262
 
 	// KYTY_GPU_TIME (see commandScheduler.cpp).
 	struct GpuTimer;
@@ -279,7 +345,11 @@ private:
 	std::queue<PendingOperation> m_priority_operations;
 	std::mutex                   m_operation_mutex;
 	std::condition_variable      m_operation_available;
+	std::queue<PendingOperation> m_label_operations; // w262
+	bool                         m_label_active = false;
+	std::condition_variable      m_label_available; // w263: its own; DeferPriorityOperation wakes one waiter of the other
 	std::jthread                 m_priority_thread;
+	std::jthread                 m_label_thread; // w262, started by the first DeferLabelOperation
 	bool                         m_priority_active      = false;
 	uint64_t                     m_priority_active_tick = 0;
 	OperationState               m_operation_state      = OperationState::Open;
@@ -294,6 +364,10 @@ private:
 	bool                                m_threaded = false;
 	std::vector<std::unique_ptr<std::byte[]>> m_pending_big; // v441d: see Allocate
 	std::unique_ptr<Chunk>              m_chunk;
+	std::unique_ptr<RecordSink>         m_sink_storage; // v457
+	RecordSink*                         m_sink           = nullptr;
+	uint64_t                            m_sink_chunks    = 0;
+	uint64_t                            m_sink_splices   = 0;
 	std::mutex                          m_record_mutex;
 	std::condition_variable_any         m_record_available;
 	std::condition_variable             m_record_executed;

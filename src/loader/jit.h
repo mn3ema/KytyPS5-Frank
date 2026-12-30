@@ -51,7 +51,11 @@ struct TlsRegStub {
 		*reinterpret_cast<uint32_t*>(&code[9]) = offset32;
 	}
 
-	void SetOutputReg(uint8_t reg) { code[15] = 0xc0u | (reg & 7u); }
+	// mov <reg>,rax: REX.W, plus REX.B for r8-r15 (GTA VI reads fs:[0] into r13).
+	void SetOutputReg(uint8_t reg) {
+		code[13] = static_cast<uint8_t>(0x48u | ((reg >> 3u) & 1u));
+		code[15] = static_cast<uint8_t>(0xc0u | (reg & 7u));
+	}
 
 	static uint64_t GetOffset(uint8_t reg) {
 		return 0x100 + static_cast<uint64_t>(reg) * GetSize();

@@ -7,22 +7,60 @@ I'm testing it only on Marvel's Wolverine for now, the tests are all done on my 
 I'm sharing this for anyone who wants to try it and add to it, if you can help us with the issues we're facing that would be awesome.
 This is where it stands right now:
 
-## Where it stands (November 2026, v0.5.1)
+> **v0.6 is probably the last build made specifically for Wolverine.** The source is here for anyone who wants to carry on.
+
+## Where it stands (December 30, 2026, v0.6)
 
 **Game:** Marvel's Wolverine (PPSA03671, version 01.001.005).
 
-| Scene (RTX 5090 Laptop, Performance mode) | Typical FPS | Lowest 1-second average |
+| Scene (RTX 5090 Laptop, Performance mode) | With reflections | Without reflections |
 |---|---|---|
-| Title screen (with a save) | 21–25 | 21 |
-| Opening cinematic, first shot | 49–53 | 49 |
-| Opening cinematic, the rest | 28–38 | 9 (at scene cuts) |
-| First gameplay, Trask Outpost (jungle at night, rain) | 18–21 | 10 |
+| Boss fight in the hangar (Omega Red), start | 34–35 FPS | about 40 FPS |
+| Same fight, main part | 28–30 FPS | 34–36 FPS |
+| Same fight, second arena (outside) | mid-20s | 30–33 FPS |
+| New game, first fights (jungle at night) | 26–31 FPS | about 38 FPS |
 
-Measured with v0.4 on the test laptop (new game, first start with the shipped shader list); v0.5 was not re-measured. The jungle gameplay is the limit right now: the emulator's GPU thread is at its limit there, and that is what the next versions go after.
-
-v0.3 measured other spots (see "New in v0.3" below); the closest match, grass / jungle standing, was 19 FPS.
+Averages over whole stretches, frame generation off. For comparison: v0.4 ran the jungle gameplay at 18–21 FPS.
 
 Target: 60 FPS in Performance mode, 30 in Fidelity.
+
+### New in v0.6 (December 30)
+
+**Ray-traced reflections**
+- Floors and glass now show real reflections. They used to come out black: the shader looked up every material at an empty slot.
+- Square blocks of wrong pixels in the floor reflections: fixed.
+- Bursts of random colours on floors and glass: fixed. The game was reusing memory the graphics card was still reading.
+- Reflections come back within seconds after a load. They could stay hidden for minutes, or for the rest of a long session.
+- F9 turns them off and on while playing. In some cinematics it may make no visible difference.
+
+**Speed**
+- Two ways to start: `Play without reflections.bat` is the fastest and smoothest; `Play.bat` has reflections.
+- Boss fight with Omega Red on the test laptop, frame generation off:
+
+| | With reflections | Without |
+|---|---|---|
+| Hangar | 28–30 FPS | 34–36 FPS |
+| Second arena, outside | mid-20s | 30–33 FPS |
+
+- The game waits only for the last ray trace before it goes on, not for the whole frame: about 4 ms a frame. Without reflections it doesn't wait at all.
+- Big slowdowns near fires: fixed. One draw took a random position from unused data and covered the screen hundreds of times (32–100 ms, now under 1 ms).
+- Hundreds of small compute jobs a frame are sent to the graphics card in groups instead of one by one, and work is handed over less often.
+- Fewer and shorter stops when reflection shaders are rebuilt (up to 0.3 s before).
+
+**Picture**
+- White blocks on people and clothes after 10–15 minutes of play: fixed. Two different textures at the same address were treated as one.
+- Some tessellated objects were never drawn: fixed.
+
+**Stability and memory**
+- The game closing itself from its sound thread: fixed. A sound that has lost its data now plays a moment of silence.
+- Memory that kept growing with reflections on, about 0.6 GB on every reload: fixed. It stayed flat in 30-minute runs.
+- Fixed a crash when quitting to the title screen, a graphics card hang with reflections on, and endless loops in some compute shaders.
+- Tested with three 30-minute runs of the boss fight: no crash.
+
+**Easier to set up**
+- Game folder, full screen and frame generation are all in `settings.bat`.
+
+Same shader list as v0.5.1. Coming from an older version: use a new folder. The first start prepares pipelines again (about 11 minutes on the test laptop).
 
 ### v0.5.1 (November 26)
 
@@ -54,6 +92,12 @@ Coming from v0.4 or v0.4.1: use a new folder, or delete the old `_ShaderCache` a
 - **Faster:** multi-draw replay working again, readbacks on the copy engine (+15%), merged barriers and other GPU-thread savings.
 
 The full list is in the [v0.4 release notes](../../releases/tag/v0.4).
+
+### Gameplay video (v0.6)
+
+[![Marvel's Wolverine on PC - PS5 Emulator (KytyPS5-Frank v0.6) with Ray Tracing](https://img.youtube.com/vi/fEC7K4CIRoY/maxresdefault.jpg)](https://youtu.be/fEC7K4CIRoY)
+
+Gameplay with v0.6 on the RTX 5090 Laptop, with ray tracing turned on and off while playing (F9).
 
 ### Gameplay video (v0.5)
 
@@ -118,8 +162,10 @@ Stability:
 
 ## Known issues and caveats
 
-- **Tested only on Marvel's Wolverine, and only on an NVIDIA RTX 5090 Laptop.** Nothing new for AMD in v0.4. Intel GPUs and other games are untested.
-- **Short hitches (100–250 ms) when a new area or a lot of new content appears**, also on a restart. They come from the emulator's GPU thread being at its limit, not from shader compiles.
+- **Tested only on Marvel's Wolverine, and only on an NVIDIA RTX 5090 Laptop.** Nothing new for AMD since v0.4. Intel GPUs and other games are untested.
+- **Seen now and then, not solved:** a hard straight edge on puddles, bright green leaves, black textures at camera cuts, an orange streak, missing hair.
+- **About 25 GB of memory in use** while playing; 32 GB or more recommended.
+- **Short hitches (100–300 ms) when a new area or a lot of new content appears**, also on a restart. They come from the emulator's GPU thread being at its limit, not from shader compiles.
 - **First launch is long** and writes a large cache next to the emulator (about 5 GB); caches are per GPU and driver, so a driver update means a new warm-up. Set the NVIDIA shader cache size to Unlimited.
 - **A rare GPU hang** in a chain of compute shaders is still open (seen once in a 16-minute session).
 - **Cards with 16 GB or less** will run with texture trimming much of the time (the jungle gameplay uses 15–17 GB here).
@@ -128,18 +174,11 @@ Stability:
 - **Red squares and streaks instead of some particles** are worked around since v0.2 (particle shader `4efbcf79c36d8adf`, GS user-data slot 28); the root cause is still open.
 - **The download includes a shader list made from the game** (`_ShaderList`, shader code taken from Wolverine). You still need your own legally dumped copy of the game; no game files are otherwise provided or linked.
 
-## Where we're struggling, and what's next
+## Where we're struggling
 
-Measured in the jungle gameplay on the test laptop:
-- **The GPU now takes about 34–36 ms per frame**, and the emulator's GPU thread (which walks the game's command stream in order) is right behind it at 25–32 ms. Both have to drop for 60 FPS.
-- Of the GPU frame, about 11 ms is gaps between the game's work (barriers, copies, sync), about 18 ms is draws and about 5 ms compute. One pixel shader alone takes about 7 ms: the emulator holds the GPU's draw-order lock for the whole shader, where the game needs it only for its last few percent.
-- When a new area appears, the GPU thread is already near its limit, so the extra work for the new content shows up as 100–250 ms frames.
-
-**Next:**
-1. Hold the draw-order lock only where the game asks for it (the 7 ms shader).
-2. Drop barriers between compute passes that don't depend on each other.
-3. Name and fix the work behind the 100 ms+ frames (v0.4 already logs it with `KYTY_HITCH_COST_MS=100`).
-4. Prepared shaders for parts of the game nobody has recorded yet.
+- **The emulator's GPU thread** (which walks the game's command stream in order) is busy nearly all the time in fights, and the GPU itself needs about 30 ms a frame there. Both have to drop for 60 FPS.
+- When a new area appears, the thread is already near its limit, so the extra work shows up as 100–300 ms frames.
+- The picture faults listed above could not be reproduced on purpose. A save close to one of them would help.
 
 ## How to run
 
@@ -147,11 +186,11 @@ Needs 64-bit Windows 10/11, a CPU with AVX2 (Intel Haswell from 2013 or AMD Zen,
 
 1. Download the latest `KytyPS5-Frank-...-win64.zip` from the [Releases](../../releases) page and unzip it to a folder on a drive with plenty of free space (the first start writes a large cache next to the emulator).
 2. You need your own legally dumped copy of the game, version 01.001.005. No games or system files are provided or linked.
-3. Open `Play.bat` in a text editor (right-click > Edit) and set `GAME` to your game folder, the one that contains `eboot.bin`, for example `set GAME=D:\Games\Wolverine`. If you used an older version, delete its `_ShaderCache` and `_PipelineCache` folders.
-4. Double-click `Play.bat`. The first start shows "Preparing pipelines" for a while (about 20 minutes on the test laptop); leave it running and the game starts by itself when it's done. To play at once instead, press Esc or Cross and confirm with Y / Circle (the game may stutter until the rest is prepared in the background).
-5. Later starts take under a minute. The log goes to `kyty_log.txt` next to `Play.bat`; please attach it when you report a problem.
+3. Open `settings.bat` in a text editor (right-click > Edit) and set `GAME` to your game folder, the one that contains `eboot.bin`, for example `set GAME=D:\Games\Wolverine`. If you used an older version, delete its `_ShaderCache` and `_PipelineCache` folders.
+4. Double-click `Play without reflections.bat` (fastest) or `Play.bat` (with ray-traced reflections). The first start shows "Preparing pipelines" for a while (about 11 minutes on the test laptop); leave it running and the game starts by itself when it's done. To play at once instead, press Esc or Cross and confirm with Y / Circle (the game may stutter until the rest is prepared in the background).
+5. Later starts take under a minute. The log goes to `kyty_log.txt` next to the Play files; please attach it when you report a problem.
 
-Settings are environment variables: to change one, add a line such as `set KYTY_KEEP_ASPECT=0` to `Play.bat` before the line that starts `kyty_emulator.exe`. `launcher.exe`, the KytyPS5 launcher, works too, but it doesn't restart a first start that a driver crash cut off.
+Settings are environment variables: to change one, add a line such as `set KYTY_KEEP_ASPECT=0` to `settings.bat`. Use the Play files rather than `launcher.exe`: the game needs the settings in `run.bat`.
 
 ### Controls
 
@@ -166,7 +205,7 @@ A game controller should work too (only the keyboard was tested for this release
 | D-pad | Arrow keys | | Touchpad (left / right) | Backspace / Tab |
 | Left stick | W A S D | | Right stick | T F G H |
 
-F7 uses the mouse as the right stick (F7 again releases it). F8 turns frame generation on or off. F11 or Alt+Enter: full screen.
+F7 uses the mouse as the right stick (F7 again releases it). F8 turns frame generation on or off. F9 turns reflections on or off (not in `Play without reflections.bat`). F6 hides the options panel. F11 or Alt+Enter: full screen.
 
 The settings tuned for Wolverine are built in. To start with plain KytyPS5 settings, set the environment variable `KYTY_FRANK_DEFAULTS=0`.
 

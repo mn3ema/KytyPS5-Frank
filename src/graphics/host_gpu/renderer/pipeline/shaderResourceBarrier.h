@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_SHADERRESOURCEBARRIER_H_
 
 #include "graphics/host_gpu/graphicContext.h"
+#include "common/cachedGetenv.h"
 
 #include <source_location>
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -30,7 +31,7 @@ void ShaderWriteBarrier(const CommandRecorder& vk_buffer, vk::PipelineStageFlags
 // barrier, and ACQUIRE_MEM then emits one too).
 inline bool DispatchSyncEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_DISPATCH_SYNC");
+		const char* value = KYTY_ENV("KYTY_DISPATCH_SYNC");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;

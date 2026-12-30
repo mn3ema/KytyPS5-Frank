@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/cachedGetenv.h"
 #include "common/config.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
@@ -231,7 +232,7 @@ bool IrValidationEnabled() {
 	return true;
 #else
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_VALIDATE_IR");
+		const char* value = KYTY_ENV("KYTY_VALIDATE_IR");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -491,11 +492,16 @@ void ValidateProgram(const Program& program, bool require_ssa) {
 				}
 				if (memory.kind == ResourceKind::IndirectBuffer &&
 				    !memory.SupportsIndirectBufferLoad(inst.GetOpcode()) &&
-				    !memory.SupportsIndirectSubwordLoad(inst.GetOpcode())) {
+				    !memory.SupportsIndirectSubwordLoad(inst.GetOpcode()) &&
+				    !memory.SupportsIndirectTypedLoad(inst.GetOpcode()) &&
+				    !memory.SupportsIndirectBufferStore(inst.GetOpcode())) {
 					return Fail("indirect buffer requires a scalar, raw DWORD x1/x2/x3/x4, or formatted X load");
 				}
+				const bool packed_formatted =
+				    memory.formatted && memory.data_bits == 16u &&
+				    (memory.component_count + 1u) / 2u == buffer_components;
 				if (buffer_components > 1u &&
-				    (!vector_buffer || memory.data_bits != 32u ||
+				    (!vector_buffer || (memory.data_bits != 32u && !packed_formatted) ||
 				     memory.data_dwords != buffer_components || memory.component_index != 0u)) {
 					return Fail(fmt::format("{} has inconsistent native-wide metadata",
 					                        ValueOpcodeName(inst.GetOpcode())));

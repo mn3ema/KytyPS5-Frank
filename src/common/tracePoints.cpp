@@ -1,4 +1,5 @@
 #include "common/tracePoints.h"
+#include "common/cachedGetenv.h"
 #include "common/sampler.h"
 
 #include <atomic>
@@ -388,11 +389,11 @@ void StartWatchThread() {
 }
 
 void ReadWatchFilter() {
-	if (const char* rw = std::getenv("KYTY_WATCH_RW"); rw != nullptr && rw[0] == '1') {
+	if (const char* rw = KYTY_ENV("KYTY_WATCH_RW"); rw != nullptr && rw[0] == '1') {
 		g_watch_rw_bits = 3;
 		std::fprintf(stderr, "[watch] reads trigger too\n");
 	}
-	if (const char* value = std::getenv("KYTY_WATCH_VAL"); value != nullptr && *value != '\0') {
+	if (const char* value = KYTY_ENV("KYTY_WATCH_VAL"); value != nullptr && *value != '\0') {
 		g_watch_filter = true;
 		g_watch_value  = static_cast<uint32_t>(std::stoul(value, nullptr, 16));
 		std::fprintf(stderr, "[watch] only writes leaving %08x count\n", g_watch_value);
@@ -400,7 +401,7 @@ void ReadWatchFilter() {
 }
 
 void InstallWatch() {
-	const char* spec = std::getenv("KYTY_WATCH_WRITE");
+	const char* spec = KYTY_ENV("KYTY_WATCH_WRITE");
 	if (spec == nullptr || *spec == '\0') {
 		return;
 	}
@@ -442,14 +443,14 @@ void Install(uint64_t module_base, uint64_t module_size, const char* module_name
 	static bool handler_installed = false;
 	g_module_base = module_base;
 	g_module_size = module_size;
-	if ((std::getenv("KYTY_WATCH_WRITE") != nullptr || std::getenv("KYTY_WATCH_DRAW") != nullptr) &&
+	if ((KYTY_ENV("KYTY_WATCH_WRITE") != nullptr || KYTY_ENV("KYTY_WATCH_DRAW") != nullptr) &&
 	    !handler_installed) {
 		if (AddVectoredExceptionHandler(1, Filter) != nullptr) {
 			handler_installed = true;
 			InstallWatch();
 		}
 	}
-	const char* spec = std::getenv("KYTY_TRACE_PC");
+	const char* spec = KYTY_ENV("KYTY_TRACE_PC");
 	if (spec == nullptr || *spec == '\0' || !g_points.empty()) {
 		return;
 	}
@@ -536,10 +537,10 @@ void Install(uint64_t module_base, uint64_t module_size, const char* module_name
 		return;
 	}
 	if (any_arm) {
-		if (const char* len = std::getenv("KYTY_WATCH_LEN"); len != nullptr && *len != '\0') {
+		if (const char* len = KYTY_ENV("KYTY_WATCH_LEN"); len != nullptr && *len != '\0') {
 			g_watch_length = static_cast<uint32_t>(std::strtoul(len, nullptr, 16));
 		}
-		if (const char* max = std::getenv("KYTY_WATCH_MAX"); max != nullptr && *max != '\0') {
+		if (const char* max = KYTY_ENV("KYTY_WATCH_MAX"); max != nullptr && *max != '\0') {
 			g_watch_max = static_cast<uint32_t>(std::strtoul(max, nullptr, 16));
 		}
 		ReadWatchFilter();
@@ -547,7 +548,7 @@ void Install(uint64_t module_base, uint64_t module_size, const char* module_name
 	}
 	// KYTY_TRACE_DELAY=<seconds>: arm the points later (skips boot and the title screen, where heavy
 	// points would slow the game enough to break scripted input).
-	if (const char* delay = std::getenv("KYTY_TRACE_DELAY"); delay != nullptr && *delay != '\0') {
+	if (const char* delay = KYTY_ENV("KYTY_TRACE_DELAY"); delay != nullptr && *delay != '\0') {
 		g_trace_delay_ms = static_cast<uint32_t>(std::strtoul(delay, nullptr, 10)) * 1000u;
 		CreateThread(nullptr, 0, ArmLater, nullptr, 0, nullptr);
 		std::fprintf(stderr, "[trace] %zu points will be armed after %u s\n", g_points.size(), g_trace_delay_ms / 1000u);

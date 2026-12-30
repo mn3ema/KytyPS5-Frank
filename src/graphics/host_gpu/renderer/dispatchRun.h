@@ -2,11 +2,13 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHRUN_H_
 
 #include <array>
+#include "common/cachedGetenv.h"
 #include <cstdint>
 #include <cstdlib>
 #include <unordered_map>
 #include <vector>
 
+#include <algorithm>
 #include <vulkan/vulkan.hpp>
 
 namespace Libs::Graphics {
@@ -21,6 +23,21 @@ namespace Libs::Graphics {
 // packets: inside it the barriers between the dispatches are left out, the thread counts of its
 // indirect dispatches are converted together, and the barrier after the run's last dispatch
 // orders the whole run for what follows.
+// v476 (KYTY_DISPATCH_RUNS_GROUPS=1, default off; the fight, Mac 11-28): indirect dispatches whose
+// arguments are group counts (not thread counts) go through the same GPU clamp conversion
+// (KYTY_INDIRECT_CLAMP_GROUPS, default on) one at a time, with a barrier before and after each and
+// one more before the indirect read: ~670 a frame in the fight. With this switch their conversions
+// are batched with the run's, as thread-count ones already are (one barrier before, one after).
+// Same conversion, same results; only the barriers between conversions inside a run go.
+inline bool DispatchRunsGroups() {
+	static const bool enabled = [] {
+		const char* value = KYTY_ENV("KYTY_DISPATCH_RUNS_GROUPS");
+		const char* clamp = KYTY_ENV("KYTY_INDIRECT_CLAMP_GROUPS");
+		return value != nullptr && value[0] == '1' && (clamp == nullptr || clamp[0] != '0');
+	}();
+	return enabled;
+}
+
 struct DispatchRunIndirect {
 	const uint32_t*         packet = nullptr;
 	uint64_t                args   = 0;
@@ -43,6 +60,12 @@ struct DispatchRunState {
 	// The run's upcoming thread-dimension indirect dispatches (from this one), collected by the
 	// command processor when this one has no converted counts yet.
 	std::vector<DispatchRunIndirect>                                  upcoming;
+	size_t upcoming_at = 0; // w215: the entry of the dispatch being recorded; those before it are done
+	uint64_t upcoming_run = 0; // w215: the run (its number) the list was collected for
+	void   TrimUpcoming() {
+		upcoming.erase(upcoming.begin(), upcoming.begin() + static_cast<std::ptrdiff_t>(std::min(upcoming_at, upcoming.size())));
+		upcoming_at = 0;
+	}
 	std::unordered_map<const uint32_t*, DispatchRunConverted>         converted;
 	bool pending_post = false; // a dispatch of the run left out its barrier after it
 	uint64_t runs = 0, members = 0, batched = 0, skipped_barriers = 0; // stats
@@ -51,7 +74,7 @@ struct DispatchRunState {
 
 inline bool DispatchRunsEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_DISPATCH_RUNS");
+		const char* value = KYTY_ENV("KYTY_DISPATCH_RUNS");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -125,7 +148,7 @@ struct MeshArgsRunState {
 
 inline bool MeshArgsRunsEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_MESH_ARGS_RUNS");
+		const char* value = KYTY_ENV("KYTY_MESH_ARGS_RUNS");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;

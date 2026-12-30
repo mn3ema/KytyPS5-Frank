@@ -3,7 +3,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -54,6 +58,50 @@ constexpr uint32_t RtTargetWords  = 4;
 // writes into the shader data are behind the same trap, EmitRtAddressUsable; a binding table whose
 // own address is none finds no call target and records nothing).
 constexpr uint32_t RtCounterWords = 32;
+// w104 (KYTY_RT_COUNT=1): after the counters and the per-callable words, at fixed offsets: RtMatWords words
+// "calls back" and RtMatWords words "back with a colour (v17) of 0", by callable index.
+constexpr uint32_t RtMatWords  = 2048;
+constexpr uint32_t RtMatCalls  = RtCounterWords + RtMatWords;
+constexpr uint32_t RtMatEmpty  = RtCounterWords + 2u * RtMatWords;
+// w108, KYTY_RT_PROBE=<hash>:<pc>/<vgpr>,<pc>/<vgpr>,... (pc hex, vgpr decimal; with KYTY_RT_COUNT=1): before the
+// ray generation's instruction at pc, three counters per probe: active lanes, value 0 (or -0), value NaN.
+constexpr uint32_t RtProbeMax   = 64;
+constexpr uint32_t RtProbeBase  = RtCounterWords + 3u * RtMatWords;
+constexpr uint32_t RtProbeWords = 4u * RtProbeMax;
+// w110, KYTY_RT_TEX_TALLY=1 (with KYTY_RT_COUNT=1): how the texture lookups of a split end, in the last probe slots:
+// slot RtTexTally + role (0 ray generation, 1 callable) * 3 + kind (0 by T# words, 1 by T# address, 2 heap key), four
+// words: lookups, not in the table, pending, slot 0 (no texture).
+constexpr uint32_t RtTexTally = RtProbeMax - 6u;
+// w117 (KYTY_RT_COUNT=1): per callable, the calls back with a guest page its loads did not find (they read 0 there).
+constexpr uint32_t RtMatNoted = RtProbeBase + RtProbeWords;
+// w122, KYTY_RT_VISIT=<hash>:<pc hex>/<vgpr> (with KYTY_RT_COUNT=1): before the ray generation's
+// instruction at pc, the vgpr is read as a packed pixel (x | y << 16) and the word of that pixel in a
+// RtVisitWidth x RtVisitHeight grid is counted up; the last word counts pixels outside the grid.
+constexpr uint32_t RtVisitWidth      = 1024;
+constexpr uint32_t RtVisitHeight     = 576;
+constexpr uint32_t RtVisitBase       = RtMatNoted + RtMatWords;
+constexpr uint32_t RtVisitWords      = RtVisitWidth * RtVisitHeight + 1u;
+constexpr uint32_t RtVisitProbeIndex = 0xffffu;
+struct RtProbes {
+	uint64_t                                   hash = 0;
+	std::vector<std::pair<uint32_t, uint32_t>> points;
+};
+[[nodiscard]] inline RtProbes ParseRtProbes(const char* text) {
+	RtProbes result;
+	if (text == nullptr) {
+		return result;
+	}
+	char* at    = nullptr;
+	result.hash = std::strtoull(text, &at, 16);
+	while ((*at == ':' || *at == ',') && result.points.size() < RtProbeMax) {
+		const auto pc = static_cast<uint32_t>(std::strtoul(at + 1, &at, 16));
+		if (*at != '/') {
+			break;
+		}
+		result.points.emplace_back(pc, static_cast<uint32_t>(std::strtoul(at + 1, &at, 10)));
+	}
+	return result;
+}
 constexpr uint32_t RtTrapPageBytes = 0x4000;
 // What names a callable in its own module: its guest code, not its address or its place.
 [[nodiscard]] constexpr uint32_t RtCodeHash(std::span<const uint32_t> code) {
@@ -63,6 +111,30 @@ constexpr uint32_t RtTrapPageBytes = 0x4000;
 	}
 	return hash;
 }
+// w216: a call target's code, shared by the splits, the unions and the generations that have it; never changed once made.
+class RtCode {
+public:
+	RtCode() = default;
+	RtCode(std::vector<uint32_t> words)
+	    : m_hash(RtCodeHash(words)), m_words(std::make_shared<const std::vector<uint32_t>>(std::move(words))) {}
+	[[nodiscard]] size_t          size() const { return m_words == nullptr ? 0u : m_words->size(); }
+	[[nodiscard]] bool            empty() const { return size() == 0; }
+	[[nodiscard]] const uint32_t* data() const { return m_words == nullptr ? nullptr : m_words->data(); }
+	[[nodiscard]] const uint32_t* begin() const { return data(); }
+	[[nodiscard]] const uint32_t* end() const { return data() + size(); }
+	const uint32_t&               operator[](size_t index) const { return data()[index]; }
+	[[nodiscard]] uint32_t        Hash() const { return m_words == nullptr ? RtCodeHash({}) : m_hash; }
+	[[nodiscard]] bool Same(std::span<const uint32_t> words) const {
+		return words.size() == size() && (words.empty() || std::memcmp(words.data(), data(), words.size_bytes()) == 0);
+	}
+	bool operator==(const RtCode& other) const {
+		return m_words == other.m_words || (Hash() == other.Hash() && Same(std::span<const uint32_t>(other.data(), other.size())));
+	}
+
+private:
+	uint32_t                                     m_hash = 0;
+	std::shared_ptr<const std::vector<uint32_t>> m_words;
+};
 constexpr uint32_t RtShaderDataDwords = 5; // thread extents (3) + table address (2)
 [[nodiscard]] constexpr uint32_t RtTargetHash(uint32_t low, uint32_t high) {
 	uint32_t h = (low >> 2u) ^ (high * 0x9e3779b1u);

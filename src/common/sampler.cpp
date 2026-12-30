@@ -1,4 +1,5 @@
 #include "common/sampler.h"
+#include "common/cachedGetenv.h"
 
 #include "common/assert.h"
 
@@ -58,7 +59,7 @@ struct Config {
 const Config& GetConfig() {
 	static const Config config = [] {
 		Config c;
-		const char* value = std::getenv("KYTY_SAMPLE");
+		const char* value = KYTY_ENV("KYTY_SAMPLE");
 		if (value == nullptr) {
 			return c;
 		}
@@ -68,7 +69,7 @@ const Config& GetConfig() {
 		if (end != nullptr && *end == ':') {
 			c.seconds = std::strtoull(end + 1, nullptr, 10);
 		}
-		if (const char* trigger = std::getenv("KYTY_SAMPLE_TRIGGER"); trigger != nullptr && *trigger != 0) {
+		if (const char* trigger = KYTY_ENV("KYTY_SAMPLE_TRIGGER"); trigger != nullptr && *trigger != 0) {
 			c.trigger = trigger;
 		}
 		return c;
@@ -937,7 +938,7 @@ void FreezeWatch() {
 	// KYTY_HITCH_MS=<ms>: also report, once per stall, every stall without a guest flip longer
 	// than this (the first 40): which threads were busy and where (plan 4.14, the 3 s stalls).
 	static const int64_t hitch_ms = [] {
-		const char* value = std::getenv("KYTY_HITCH_MS");
+		const char* value = KYTY_ENV("KYTY_HITCH_MS");
 		return value != nullptr ? static_cast<int64_t>(std::strtoll(value, nullptr, 10)) : int64_t {0};
 	}();
 	int     reports       = 0;
@@ -978,7 +979,7 @@ void NoteGuestFrame() {
 	g_last_frame_ms.store(NowMs(), std::memory_order_relaxed);
 	if (!g_freeze_watch_started.load(std::memory_order_relaxed) &&
 	    !g_freeze_watch_started.exchange(true)) {
-		const char* value = std::getenv("KYTY_FREEZE_DUMP");
+		const char* value = KYTY_ENV("KYTY_FREEZE_DUMP");
 		if (value == nullptr || value[0] != '0') {
 			std::thread(FreezeWatch).detach();
 		}

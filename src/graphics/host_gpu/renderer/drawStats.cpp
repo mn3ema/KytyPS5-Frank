@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/drawStats.h"
+#include "common/cachedGetenv.h"
 
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -45,7 +46,7 @@ struct Window {
 const Window& GetWindow() {
 	static const Window window = [] {
 		Window      result;
-		const char* value = std::getenv("KYTY_DRAW_STATS");
+		const char* value = KYTY_ENV("KYTY_DRAW_STATS");
 		if (value == nullptr) {
 			return result;
 		}

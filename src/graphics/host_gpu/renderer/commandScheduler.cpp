@@ -1,9 +1,14 @@
 #include "common/sampler.h"
+#include "graphics/host_gpu/renderer/sync.h"
+#include "common/cachedGetenv.h"
 #include "common/floorStats.h"
 #include "common/fpsLog.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/asyncStream.h"
+#include "graphics/host_gpu/renderer/frameAb.h"
 #include "graphics/host_gpu/renderer/syncToggle.h"
 #include "graphics/host_gpu/renderer/barrierMerge.h"
+#include "graphics/host_gpu/renderer/emptySkip.h"
 #include "graphics/host_gpu/pageManager.h"
 
 #include "common/assert.h"
@@ -12,6 +17,7 @@
 #include "common/profiler.h"
 #include "common/timer.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/waitStats.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/timeline.h"
 
@@ -29,6 +35,7 @@ namespace Libs::Graphics {
 
 // bufferCache.cpp (KYTY_UPLOAD_WORKER).
 uint64_t UploadWorkerPushed();
+void     WaitTouchReads(); // w237, touchReads.h
 void     WaitUploadWorker(uint64_t upto);
 
 static thread_local CommandScheduler* g_deferred_callback_scheduler = nullptr;
@@ -65,7 +72,7 @@ struct OpLatency {
 };
 
 bool OpLatencyEnabled() {
-	static const bool enabled = std::getenv("KYTY_QUEUE_STATS") != nullptr;
+	static const bool enabled = KYTY_ENV("KYTY_QUEUE_STATS") != nullptr;
 	return enabled;
 }
 
@@ -243,7 +250,7 @@ void ReportVulkanFatal(const char* what, vk::Result result, uint64_t tick, uint3
 // 0 disables the flush entirely, same as before this had a default.
 uint32_t DrawFlushInterval() {
 	static const uint32_t interval = [] {
-		const char* v = std::getenv("KYTY_DRAW_FLUSH_INTERVAL");
+		const char* v = KYTY_ENV("KYTY_DRAW_FLUSH_INTERVAL");
 		if (v == nullptr) {
 			return 16u;
 		}
@@ -259,7 +266,7 @@ uint32_t DrawFlushInterval() {
 // "draw interval" in s03, 11-15: 4,400 of 7,200 a second).
 uint32_t ToggleFlushInterval() {
 	static const uint32_t interval = [] {
-		const char* v = std::getenv("KYTY_TOGGLE_FLUSH_INTERVAL");
+		const char* v = KYTY_ENV("KYTY_TOGGLE_FLUSH_INTERVAL");
 		return v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 4u;
 	}();
 	return interval;
@@ -269,7 +276,7 @@ uint32_t ToggleFlushInterval() {
 // key and the timing): KYTY_SUBMIT_STATS=1.
 bool SubmitStats() {
 	static const bool enabled = [] {
-		const char* v = std::getenv("KYTY_SUBMIT_STATS");
+		const char* v = KYTY_ENV("KYTY_SUBMIT_STATS");
 		return Common::FpsLogDiagnostics() || (v != nullptr && v[0] == '1');
 	}();
 	return enabled;
@@ -365,8 +372,8 @@ struct CommandScheduler::GpuTimer {
 
 	static bool Enabled() {
 		static const bool enabled = [] {
-			const char* value = std::getenv("KYTY_GPU_TIME");
-			return value != nullptr && value[0] != '0';
+			const char* value = KYTY_ENV("KYTY_GPU_TIME");
+			return (value != nullptr && value[0] != '0') || Sync::RealGpuTimestamps(); // w147
 		}();
 		return enabled;
 	}
@@ -380,6 +387,7 @@ struct CommandScheduler::GpuTimer {
 			open++;
 		}
 		const auto slot = next_slot++ % Slots;
+		slot_on[slot]   = FrameAb::CurrentOn(); // v521: the frame's A/B mode
 		command.resetQueryPool(pool, slot * 2, 2);
 		command.writeTimestamp2(vk::PipelineStageFlagBits2::eTopOfPipe, pool, slot * 2);
 		return slot;
@@ -414,6 +422,11 @@ struct CommandScheduler::GpuTimer {
 				if (stamps[1] > begin) {
 					const double span = static_cast<double>(stamps[1] - begin) * period_ns;
 					busy_ns += span;
+					Sync::NoteGpuBusy(static_cast<uint64_t>(span)); // w147
+					if (FrameAb::Blocks() != 0) {
+						FrameAb::g_gpu_ns[slot_on[slot] ? 1 : 0].fetch_add(static_cast<uint64_t>(span),
+						                                                     std::memory_order_relaxed);
+					}
 					if (Common::FloorStats::Enabled()) {
 						Common::FloorStats::Add(Common::FloorStats::Get().gpu_busy_ns, static_cast<uint64_t>(span));
 					}
@@ -448,6 +461,7 @@ struct CommandScheduler::GpuTimer {
 	vk::QueryPool                         pool      = nullptr;
 	float                                 period_ns = 1.0f;
 	uint32_t                              next_slot = 0; // recording thread only
+	std::array<bool, Slots>               slot_on {};    // v521
 	uint32_t                              open      = 0;
 	std::mutex                            mutex;
 	std::deque<Pending>                   pending;
@@ -506,6 +520,18 @@ void CommandScheduler::Shutdown() {
 	m_master.Wait(CurrentTick() - 1);
 	PopPendingOperations();
 	DrainPriorityOperations();
+	if (m_label_thread.joinable()) { // w262
+		{
+			std::unique_lock lock(m_operation_mutex);
+			m_label_available.wait(lock, [this] { return m_label_operations.empty() && !m_label_active; });
+		}
+		m_label_thread.request_stop();
+		{
+			std::lock_guard lock(m_operation_mutex); // the thread is waiting or has not looked yet
+		}
+		m_label_available.notify_all();
+		m_label_thread.join();
+	}
 	m_priority_thread.request_stop();
 	m_operation_available.notify_all();
 	if (m_priority_thread.joinable()) {
@@ -569,9 +595,21 @@ void CommandScheduler::Flush() {
 	Flush(submit);
 }
 
+// w266, KYTY_SUBMIT_SCALE=<n> (1): n times as many label writes and draws before the work so far goes to the host GPU on
+// its own account (the ends of the game's submissions and the waits still hand it over). KYTY_AB=fewsub: in the on windows.
+static uint32_t SubmitScale() {
+	static const uint32_t scale = [] {
+		const char* value = KYTY_ENV("KYTY_SUBMIT_SCALE");
+		const auto  n     = value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 1u;
+		return n >= 1u && n <= 64u ? n : 1u;
+	}();
+	static const bool ab = SyncToggle::AbNamed("fewsub");
+	return ab && !SyncToggle::State().load(std::memory_order_relaxed) ? 1u : scale;
+}
+
 void CommandScheduler::CompleteReleaseMemWrite() {
 	constexpr uint32_t WritesPerSubmission = 32;
-	if (++m_recorded_release_mem_writes < WritesPerSubmission) {
+	if (++m_recorded_release_mem_writes < WritesPerSubmission * SubmitScale()) {
 		return;
 	}
 	CheckActive();
@@ -601,7 +639,7 @@ void CommandScheduler::CompleteDraw() {
 	if (Common::FloorStats::Enabled()) {
 		Common::FloorStats::Add(Common::FloorStats::Get().draws, 1);
 	}
-	const auto interval = SyncToggle::Flush4Window() ? ToggleFlushInterval() : DrawFlushInterval();
+	const auto interval = SyncToggle::Flush4Window() ? ToggleFlushInterval() : DrawFlushInterval() * SubmitScale();
 	if (interval == 0u || ++m_recorded_draws < interval) {
 		return;
 	}
@@ -628,26 +666,34 @@ void CommandScheduler::Flush(SubmitInfo& submit) {
 	}
 	Submit(submit);
 	BeginNext();
+	if (AsyncStream::OnThisThread()) {
+		AsyncStreamBegin(); // w12
+	}
 }
 
-void CommandScheduler::FlushAndWait() {
+void CommandScheduler::FlushAndWait(std::source_location site) {
 	KYTY_PROFILER_FUNCTION();
+	if (GpuWaitStats::Enabled()) SetSubmitReasonIfUnset(GpuWaitStats::SiteName(site));
 	DefaultSubmitReason("flush and wait");
 	const auto tick = Submit();
-	m_master.Wait(tick);
+	m_master.Wait(tick, site);
 	BeginNext();
+	if (AsyncStream::OnThisThread()) {
+		AsyncStreamBegin(); // w12
+	}
 }
 
-void CommandScheduler::Finish() {
+void CommandScheduler::Finish(std::source_location site) {
 	KYTY_PROFILER_FUNCTION();
 	CheckActive();
 	const CpuCost::Phase cpu_phase_("Scheduler::Finish");
 	if (!m_command.IsInvalid()) {
+		if (GpuWaitStats::Enabled()) SetSubmitReasonIfUnset(GpuWaitStats::SiteName(site));
 		DefaultSubmitReason("finish");
 		Submit();
 	}
 	const auto wait_begin = std::chrono::steady_clock::now();
-	m_master.Wait(CurrentTick() - 1);
+	m_master.Wait(CurrentTick() - 1, site);
 	if (Common::FloorStats::Enabled() && GuestGpu::IsGpuThread()) {
 		auto& floor = Common::FloorStats::Get();
 		Common::FloorStats::Add(floor.gpu_wait_ns,
@@ -700,13 +746,13 @@ void RecordWait(double seconds, bool drained) {
 }
 } // namespace
 
-void CommandScheduler::Wait(uint64_t tick) {
+void CommandScheduler::Wait(uint64_t tick, std::source_location site) {
 	KYTY_PROFILER_FUNCTION();
 	const CpuCost::Phase cpu_phase_("Scheduler::Wait");
 	EXIT_IF(tick > CurrentTick());
 	// KYTY_WAIT_STACKS=1: a host stack for every 23rd wait that has to block (up to 60), to name
 	// the paths that make the command thread wait for the GPU.
-	if (static const bool stacks = std::getenv("KYTY_WAIT_STACKS") != nullptr;
+	if (static const bool stacks = KYTY_ENV("KYTY_WAIT_STACKS") != nullptr;
 	    stacks && !m_master.IsFree(tick)) {
 		static std::atomic<uint32_t> waits {0};
 		const auto                   n = waits.fetch_add(1);
@@ -729,7 +775,7 @@ void CommandScheduler::Wait(uint64_t tick) {
 			KYTY_PROFILER_BLOCK("CommandScheduler::Wait (forced submit-then-wait)");
 			// KYTY_DRAIN_STACKS=1: a host stack for every 37th forced drain (up to 48), to name
 			// the paths that make the command thread wait for the whole GPU.
-			if (static const bool stacks = std::getenv("KYTY_DRAIN_STACKS") != nullptr; stacks) {
+			if (static const bool stacks = KYTY_ENV("KYTY_DRAIN_STACKS") != nullptr; stacks) {
 				static std::atomic<uint32_t> drains {0};
 				const auto                   n = drains.fetch_add(1);
 				if (n % 37 == 0 && n / 37 < 48) {
@@ -737,18 +783,19 @@ void CommandScheduler::Wait(uint64_t tick) {
 					std::fflush(stderr);
 				}
 			}
+			if (GpuWaitStats::Enabled()) SetSubmitReasonIfUnset(GpuWaitStats::SiteName(site));
 			DefaultSubmitReason("wait for the open tick");
 			const auto submitted_tick = Submit();
 			EXIT_IF(submitted_tick != tick);
 			Timeline::Mark("drain-begin", tick);
-			m_master.Wait(tick);
+			m_master.Wait(tick, site);
 			Timeline::Mark("drain-end", tick);
 			BeginNext();
 		}
 		RecordWait(timer.GetTimeS(), true);
 	} else {
 		Timeline::Mark("wait-begin", tick);
-		m_master.Wait(tick);
+		m_master.Wait(tick, site);
 		Timeline::Mark("wait-end", tick);
 		RecordWait(timer.GetTimeS(), false);
 	}
@@ -781,10 +828,10 @@ void CommandScheduler::PopPendingOperations() {
 			// new work, and whoever waits for a tick submits first) or n microseconds have passed.
 			// An operation runs once its tick is done, never before; here it may run up to n us later.
 			static const int64_t poll_us = [] {
-				const char* value = std::getenv("KYTY_POP_POLL_US");
+				const char* value = KYTY_ENV("KYTY_POP_POLL_US");
 				return value != nullptr ? static_cast<int64_t>(std::strtoll(value, nullptr, 10)) : int64_t {50};
 			}();
-			static const bool poll_stats = std::getenv("KYTY_QUEUE_STATS") != nullptr;
+			static const bool poll_stats = KYTY_ENV("KYTY_QUEUE_STATS") != nullptr;
 			static std::atomic<uint64_t> calls {0}, polls {0};
 			static std::atomic<int64_t>  reported {0};
 			bool                         poll = true;
@@ -890,6 +937,49 @@ void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& ope
 	operation();
 }
 
+void CommandScheduler::DeferLabelOperation(Common::UniqueFunction<void>&& operation, uint64_t tick) {
+	CheckActive();
+	EXIT_IF(!operation || tick > CurrentTick());
+	{
+		std::unique_lock lock(m_operation_mutex);
+		if (m_operation_state == OperationState::Open) {
+			if (!m_label_thread.joinable()) {
+				m_label_thread = std::jthread([this](std::stop_token stop) { LabelOperationsThread(stop); });
+			}
+			m_label_operations.push({std::move(operation), tick});
+			lock.unlock();
+			m_label_available.notify_all();
+			return;
+		}
+	}
+	DeferPriorityOperation(std::move(operation));
+}
+
+void CommandScheduler::LabelOperationsThread(std::stop_token stop) {
+	Common::Sampler::RegisterCurrentThread("label-ops");
+	for (;;) {
+		PendingOperation operation;
+		{
+			std::unique_lock lock(m_operation_mutex);
+			m_label_available.wait(lock, [this, &stop] { return stop.stop_requested() || !m_label_operations.empty(); });
+			if (stop.stop_requested()) {
+				return;
+			}
+			operation = std::move(m_label_operations.front());
+			m_label_operations.pop();
+			m_label_active = true;
+		}
+		m_master.Wait(operation.tick);
+		DrainProtectionHelper(ProtectDrainReason::GuestSignal);
+		RunOperation(std::move(operation.callback));
+		{
+			std::lock_guard lock(m_operation_mutex);
+			m_label_active = false;
+		}
+		m_label_available.notify_all();
+	}
+}
+
 void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 	Common::Sampler::RegisterCurrentThread("prio-ops");
 	while (!stop.stop_requested()) {
@@ -976,8 +1066,8 @@ bool CommandScheduler::IsFree(uint64_t tick) {
 	return m_master.IsFree(tick);
 }
 
-bool CommandScheduler::WaitFor(uint64_t tick, uint64_t timeout_ns) {
-	return IsFree(tick) || (tick < CurrentTick() && m_master.WaitFor(tick, timeout_ns));
+bool CommandScheduler::WaitFor(uint64_t tick, uint64_t timeout_ns, std::source_location site) {
+	return IsFree(tick) || (tick < CurrentTick() && m_master.WaitFor(tick, timeout_ns, site));
 }
 
 void CommandScheduler::CheckActive() const {
@@ -992,6 +1082,14 @@ CommandBuffer& CommandScheduler::Current() {
 CommandBuffer& CommandScheduler::BeginCommand() {
 	const CpuCost::Phase cpu_phase_("Scheduler::BeginCommand");
 	EXIT_IF(!m_command.IsInvalid());
+	// v457 (toggle "segsink" / KYTY_SEG_SINK=1): record through a segment sink, or stop doing so.
+	if (m_threaded && SyncToggle::SegSink() != (m_sink != nullptr)) {
+		if (m_sink != nullptr) {
+			EndSegmentSink();
+		} else {
+			BeginSegmentSink();
+		}
+	}
 	m_command.m_open = true;
 	m_command_serial++;       // v445d: a new command buffer:
 	m_compute_state_serial++; // nothing is bound in it
@@ -1022,6 +1120,22 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	EXIT_IF(m_command.IsInvalid());
 	EXIT_IF(submit.num_wait_semaphores > SubmitInfo::MaxSemaphores ||
 	        submit.num_signal_semaphores >= SubmitInfo::MaxSemaphores);
+	if (AsyncStream::OnThisThread()) { // w12: the async thread's commands belong to this submission
+		AsyncStreamPublish();
+		// w18: End() below would skip the graphics thread's pass on this thread (EndRendering is the
+		// async thread's own there): a submission with the pass still open, and the graphics thread
+		// drawing on in the next command buffer without one. End it here, for both threads.
+		const AsyncStream::Bypass bypass;
+		m_command.EndRendering();
+	}
+	if (!m_async_pending.empty()) { // w12: segments recorded in this tick go in before it ends
+		{
+			const AsyncStream::Bypass bypass;
+			m_command.EndRendering();
+		}
+		SplicePendingAsync();
+	}
+	EmptySkip::BeforeSubmit(m_graphics, *this, [&] { m_command.EndRendering(); }, [&] { return m_command.Recorder(); }); // w249
 
 	if (!m_threaded) {
 		m_gpu_timer->End(m_command.Handle(), m_timer_slot);
@@ -1031,7 +1145,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	Profiler::Add(Profiler::Counter::CommandBuffersSubmitted);
 	// KYTY_SUBMIT_STACKS=1: a host stack for every 97th submission (up to 40), to name what splits
 	// the frame into so many submissions. KYTY_FPS_LOG: submissions per second every 5 s.
-	if (static const bool stacks = std::getenv("KYTY_SUBMIT_STACKS") != nullptr; stacks) {
+	if (static const bool stacks = KYTY_ENV("KYTY_SUBMIT_STACKS") != nullptr; stacks) {
 		static std::atomic<uint32_t> submits {0};
 		const auto                   n = submits.fetch_add(1);
 		if (n % 97 == 0 && n / 97 < 40) {
@@ -1082,8 +1196,12 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 			             static_cast<double>(n) * 1000.0 / static_cast<double>(now - start), text.c_str());
 		}
 	}
+	if (GpuWaitStats::Enabled()) {
+		GpuWaitStats::NoteSubmit(t_submit_reason != nullptr ? t_submit_reason : "untagged", Profiler::t_gpu_thread);
+	}
 	t_submit_reason = nullptr;
 
+	WaitTouchReads(); // w237: the staged bytes of a walk in progress
 	SubmitJob job {
 	    .buffer       = m_command.m_buffer,
 	    .submit       = submit,
@@ -1207,6 +1325,7 @@ void CommandScheduler::EnableAsyncSubmit() {
 
 void CommandScheduler::SubmitThread(std::stop_token stop) {
 	KYTY_PROFILER_THREAD("GpuQueueSubmit");
+	Libs::Graphics::HeapOwnThread(); // w258
 	for (;;) {
 		SubmitJob job;
 		{
@@ -1249,7 +1368,7 @@ void* CommandScheduler::Allocate(size_t size, size_t alignment) {
 		auto block = std::make_unique<std::byte[]>(size + alignment);
 		auto raw   = reinterpret_cast<uintptr_t>(block.get());
 		auto* data = reinterpret_cast<void*>((raw + alignment - 1) & ~(uintptr_t {alignment} - 1));
-		m_pending_big.push_back(std::move(block));
+		(ActiveSink() != nullptr ? ActiveSink()->pending_big : m_pending_big).push_back(std::move(block));
 		return data;
 	}
 	const auto take = [this] {
@@ -1261,6 +1380,21 @@ void* CommandScheduler::Allocate(size_t size, size_t alignment) {
 		m_free_chunks.pop_back();
 		return chunk;
 	};
+	if (auto* sink = ActiveSink(); sink != nullptr) {
+		// v457: the segment's own chunks. A full one waits in the sink (SpliceSink sends them).
+		auto& chunk = sink->chunk;
+		if (chunk == nullptr) {
+			chunk = take();
+		}
+		auto offset = (chunk->used + alignment - 1) & ~(alignment - 1);
+		if (offset + size > Chunk::Size) {
+			sink->full.push_back(std::move(chunk));
+			chunk  = take();
+			offset = 0;
+		}
+		chunk->used = offset + size;
+		return chunk->storage + offset;
+	}
 	if (m_chunk == nullptr) {
 		m_chunk = take();
 	}
@@ -1275,15 +1409,186 @@ void* CommandScheduler::Allocate(size_t size, size_t alignment) {
 }
 
 void CommandScheduler::DispatchChunk() {
-	if (m_chunk == nullptr || m_chunk->first == nullptr) {
-		return;
+	if (m_chunk != nullptr && m_chunk->first != nullptr) {
+		{
+			std::lock_guard lock(m_record_mutex);
+			m_record_queue.push_back(std::move(m_chunk));
+			m_chunks_dispatched++;
+		}
+		m_record_available.notify_one();
 	}
+	// v457: what the segment sink holds was recorded after everything in m_chunk.
+	if (m_sink != nullptr) {
+		SpliceSink();
+	}
+}
+
+void CommandScheduler::SpliceSink() {
+	SpliceFrom(*m_sink);
+}
+
+void CommandScheduler::SpliceFrom(RecordSink& sink) {
+	size_t moved = 0;
 	{
 		std::lock_guard lock(m_record_mutex);
-		m_record_queue.push_back(std::move(m_chunk));
-		m_chunks_dispatched++;
+		for (auto& chunk: sink.full) {
+			if (chunk->first != nullptr) {
+				m_record_queue.push_back(std::move(chunk));
+				m_chunks_dispatched++;
+				moved++;
+			}
+			// else: no command in it; it is freed with the list (as a full m_chunk without a
+			// command is when Allocate replaces it).
+		}
+		sink.full.clear();
+		// The open chunk goes too when it holds commands; one that holds only stashed data stays
+		// for the command that will read it.
+		if (sink.chunk != nullptr && sink.chunk->first != nullptr) {
+			m_record_queue.push_back(std::move(sink.chunk));
+			m_chunks_dispatched++;
+			moved++;
+		}
 	}
-	m_record_available.notify_one();
+	if (moved != 0) {
+		m_sink_chunks += moved;
+		m_sink_splices++;
+		m_record_available.notify_one();
+		if ((m_sink_splices & 0xffffu) == 0) {
+			std::fprintf(stderr, "[seg-sink] %llu splices, %llu chunks through the sink\n",
+			             static_cast<unsigned long long>(m_sink_splices),
+			             static_cast<unsigned long long>(m_sink_chunks));
+		}
+	}
+}
+
+// v481 (P3b): worker segments.
+std::unique_ptr<CommandScheduler::WorkerSegment> CommandScheduler::NewWorkerSegment() {
+	return std::make_unique<WorkerSegment>();
+}
+
+void CommandScheduler::BeginWorkerSegment(WorkerSegment& segment) {
+	EXIT_IF(!m_threaded || WorkerSinkSlot() != nullptr);
+	WorkerSinkSlot() = &segment.sink;
+}
+
+void CommandScheduler::EndWorkerSegment() {
+	WorkerSinkSlot() = nullptr;
+}
+
+void CommandScheduler::SpliceWorkerSegment(WorkerSegment& segment) {
+	EXIT_IF(WorkerSinkSlot() != nullptr);
+	DispatchChunk(); // what the producer recorded before the segment goes first
+	SpliceFrom(segment.sink);
+	// Stashes the worker made without a command after them (none expected) stay with the producer.
+	for (auto& block: segment.sink.pending_big) {
+		m_pending_big.push_back(std::move(block));
+	}
+	segment.sink.pending_big.clear();
+	segment.sink.chunk.reset();
+}
+
+// w12 KYTY_ASYNC_STREAM
+std::unique_ptr<CommandScheduler::WorkerSegment>& CommandScheduler::AsyncCur() {
+	static thread_local std::unique_ptr<WorkerSegment> current;
+	return current;
+}
+
+void CommandScheduler::AsyncStreamBegin() {
+	if (!m_threaded || AsyncCur() != nullptr || WorkerSinkSlot() != nullptr) {
+		return;
+	}
+	AsyncCur() = NewWorkerSegment();
+	BeginWorkerSegment(*AsyncCur());
+}
+
+void CommandScheduler::AsyncStreamPublish() {
+	if (AsyncCur() == nullptr) {
+		return;
+	}
+	if (AsyncStream::t_rendering && !AsyncStream::t_bypass) {
+		m_command.EndRendering(); // w12b: a segment never leaves its own pass open
+	}
+	EndWorkerSegment();
+	auto segment = std::move(AsyncCur());
+	AsyncPublishSegment(std::move(segment));
+}
+
+void CommandScheduler::AsyncPublishSegment(std::unique_ptr<WorkerSegment> segment) {
+	if (segment == nullptr) {
+		return;
+	}
+	m_async_pending.push_back(std::move(segment));
+	if (m_command.IsInvalid() || !m_command.IsRenderingRaw()) {
+		SplicePendingAsync(); // no render pass open: in the stream at once
+	}
+}
+
+void CommandScheduler::SplicePendingAsync() {
+	if (m_async_pending.empty() || WorkerSinkSlot() != nullptr) {
+		return;
+	}
+	for (auto& segment: m_async_pending) {
+		SpliceWorkerSegment(*segment);
+	}
+	m_async_pending.clear();
+	NoteComputeState(); // the segments bound their own compute state
+}
+
+void CommandScheduler::AsyncFlushForRead() {
+	const bool async_thread = AsyncStream::OnThisThread();
+	if (async_thread) {
+		AsyncStreamPublish();
+	}
+	if (!m_async_pending.empty() && !m_command.IsInvalid()) {
+		{
+			const AsyncStream::Bypass bypass;
+			m_command.EndRendering();
+		}
+		SplicePendingAsync();
+	}
+	if (async_thread) {
+		AsyncStreamBegin();
+	}
+}
+
+void CommandScheduler::BeginSegmentSink() {
+	if (!m_threaded || m_sink != nullptr) {
+		return;
+	}
+	// What is in m_chunk precedes the segment and is sent now. A chunk that holds only stashed data
+	// (no command yet) becomes the sink's first chunk: the command that reads it is recorded there.
+	if (m_sink_storage == nullptr) {
+		m_sink_storage = std::make_unique<RecordSink>();
+	}
+	if (m_chunk != nullptr && m_chunk->first == nullptr) {
+		m_sink_storage->chunk = std::move(m_chunk);
+	} else {
+		DispatchChunk();
+	}
+	m_sink_storage->pending_big = std::move(m_pending_big);
+	m_pending_big.clear();
+	m_sink = m_sink_storage.get();
+}
+
+void CommandScheduler::EndSegmentSink() {
+	if (m_sink == nullptr) {
+		return;
+	}
+	DispatchChunk(); // m_chunk (empty while the sink was installed), then the sink's chunks
+	auto& sink = *m_sink;
+	m_sink     = nullptr;
+	// A chunk left with stashed data only becomes the producer's chunk: the next command reads it.
+	if (sink.chunk != nullptr) {
+		if (m_chunk == nullptr) {
+			m_chunk = std::move(sink.chunk);
+		} else {
+			sink.chunk.reset();
+		}
+	}
+	for (auto& block: sink.pending_big) {
+		m_pending_big.push_back(std::move(block));
+	}
+	sink.pending_big.clear();
 }
 
 vk::CommandBuffer CommandScheduler::DrainRecording() {
@@ -1298,7 +1603,7 @@ vk::CommandBuffer CommandScheduler::DrainRecording() {
 	Profiler::Add(Profiler::Counter::RecordingDrains);
 	// KYTY_RECORD_DRAIN_STACKS=1: which raw Handle() sites make the GPU thread wait (a host stack
 	// for every 4,999th drain, up to 64).
-	static const bool stacks = std::getenv("KYTY_RECORD_DRAIN_STACKS") != nullptr;
+	static const bool stacks = KYTY_ENV("KYTY_RECORD_DRAIN_STACKS") != nullptr;
 	if (stacks && m_drains % 4999 == 0 && m_drains / 4999 <= 64) {
 		LOGF("Recording thread drain %" PRIu64 ":\n%s", m_drains,
 		     Common::HostBacktrace().c_str());
@@ -1321,6 +1626,7 @@ vk::CommandBuffer CommandScheduler::DrainRecording() {
 
 void CommandScheduler::RecordingThread(std::stop_token stop) {
 	KYTY_PROFILER_THREAD("GpuRecord");
+	Libs::Graphics::HeapOwnThread(); // w258
 	Common::Sampler::RegisterCurrentThread("record");
 	SetBarrierMergeThread();
 	Common::PreferPerformanceCores("Vulkan recording thread");

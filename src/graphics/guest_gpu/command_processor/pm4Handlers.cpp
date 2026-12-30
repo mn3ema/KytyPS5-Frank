@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/cachedGetenv.h"
 #include "common/fpsLog.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -67,13 +68,13 @@ thread_local bool g_cp_lenient_failed = false;
 // included, in command order ([gs-seq] lines), and the draws that see it (renderDraw).
 static int32_t TracedGsSlot() {
 	static const int32_t traced = [] {
-		const char* value = std::getenv("KYTY_TRACE_GS_SLOT");
+		const char* value = KYTY_ENV("KYTY_TRACE_GS_SLOT");
 		return value != nullptr ? static_cast<int32_t>(std::strtol(value, nullptr, 10)) : -1;
 	}();
 	return traced;
 }
 static std::atomic<int64_t> g_gs_seq_lines {[] {
-	const char* value = std::getenv("KYTY_TRACE_GS_SLOT_SEQ");
+	const char* value = KYTY_ENV("KYTY_TRACE_GS_SLOT_SEQ");
 	return value != nullptr ? static_cast<int64_t>(std::strtoll(value, nullptr, 10)) : int64_t {0};
 }()};
 static thread_local GsSlotWriter    t_gs_slot_writer;
@@ -89,7 +90,7 @@ bool TakeGsSlotSeqLine() {
 		return false;
 	}
 	static const auto after = [] {
-		const char* value = std::getenv("KYTY_TRACE_GS_SLOT_SEQ_AFTER");
+		const char* value = KYTY_ENV("KYTY_TRACE_GS_SLOT_SEQ_AFTER");
 		return std::chrono::seconds(value != nullptr ? std::strtoll(value, nullptr, 10) : 0);
 	}();
 	if (std::chrono::steady_clock::now() - g_gs_seq_start < after) {
@@ -107,7 +108,7 @@ static void NoteGsSlotWrite(uint32_t source, const uint32_t* where, uint32_t val
 	t_gs_slot_writer = {source, where, value, g_gs_seq_counter.fetch_add(1) + 1, start, count};
 	// KYTY_TRACE_GS_SLOT_VALUE: SET_SH_REG writes are logged only with that value.
 	static const uint32_t only = [] {
-		const char* env = std::getenv("KYTY_TRACE_GS_SLOT_VALUE");
+		const char* env = KYTY_ENV("KYTY_TRACE_GS_SLOT_VALUE");
 		return env != nullptr ? static_cast<uint32_t>(std::strtoul(env, nullptr, 16)) : 0u;
 	}();
 	if ((source != 1 || only == 0 || value == only) && TakeGsSlotSeqLine()) {
@@ -1211,7 +1212,7 @@ KYTY_HW_SH_PARSER(HwShSetGsUserSgpr) {
 
 	// KYTY_TRACE_GS_SLOT=<slot>: SET_SH_REG writes that cover that GS user-data slot.
 	if (static const int32_t traced = [] {
-		    const char* value = std::getenv("KYTY_TRACE_GS_SLOT");
+		    const char* value = KYTY_ENV("KYTY_TRACE_GS_SLOT");
 		    return value != nullptr ? static_cast<int32_t>(std::strtol(value, nullptr, 10)) : -1;
 	    }();
 	    traced >= 0 && static_cast<uint32_t>(traced) >= slot &&
@@ -1219,7 +1220,7 @@ KYTY_HW_SH_PARSER(HwShSetGsUserSgpr) {
 		static std::atomic<uint32_t> logged {0};
 		const auto value = buffer[static_cast<uint32_t>(traced) - slot];
 		static const uint32_t only = [] {
-			const char* env = std::getenv("KYTY_TRACE_GS_SLOT_VALUE");
+			const char* env = KYTY_ENV("KYTY_TRACE_GS_SLOT_VALUE");
 			return env != nullptr ? static_cast<uint32_t>(std::strtoul(env, nullptr, 16)) : 0u;
 		}();
 		if (value != 0 && (only == 0 || value == only) && logged.fetch_add(1) < 64u) {
@@ -1704,7 +1705,7 @@ KYTY_CP_OP_PARSER(CpOpDmaData) {
 // slots 12..20, with the guest flip (40 lines a flip at most).
 static void LogDrawPacket(CommandProcessor& cp, uint32_t cmd_id, const uint32_t* buffer, uint32_t count) {
 	static const uint64_t watch = [] {
-		const char* value = std::getenv("KYTY_LOG_DRAW_PACKET_ES");
+		const char* value = KYTY_ENV("KYTY_LOG_DRAW_PACKET_ES");
 		return value != nullptr ? std::strtoull(value, nullptr, 16) : 0ull;
 	}();
 	if (watch == 0) {
@@ -1753,7 +1754,7 @@ KYTY_CP_OP_PARSER(CpOpDrawIndex) {
 		uint32_t instance_count     = buffer[6];
 		uint32_t flags              = buffer[7];
 		// KYTY_LOG_DRAW_INDEX_MULTI=1: the packet's dwords, to learn its unparsed fields.
-		if (static const bool log = std::getenv("KYTY_LOG_DRAW_INDEX_MULTI") != nullptr; log) {
+		if (static const bool log = KYTY_ENV("KYTY_LOG_DRAW_INDEX_MULTI") != nullptr; log) {
 			static std::atomic<uint32_t> logged {0};
 			if (logged.fetch_add(1) < 64u) {
 				std::fprintf(stderr,
@@ -1800,7 +1801,7 @@ KYTY_CP_OP_PARSER(CpOpDrawIndirect) {
 	const auto draw_initiator = buffer[3];
 	const bool indexed        = (cmd_id == 0xc0032500);
 
-	if (static const bool packets = std::getenv("KYTY_TRACE_GS_SLOT_PACKETS") != nullptr;
+	if (static const bool packets = KYTY_ENV("KYTY_TRACE_GS_SLOT_PACKETS") != nullptr;
 	    packets && TracedGsSlot() >= 0 && TakeGsSlotSeqLine()) {
 		std::fprintf(stderr, "[gs-seq] draw-indirect indexed=%d base_vtx_loc=0x%x start_inst_loc=0x%x args=%p\n",
 		             indexed ? 1 : 0, buffer[1] & 0xffffu, buffer[2] & 0xffffu,
@@ -1833,7 +1834,7 @@ KYTY_CP_OP_PARSER(CpOpDrawIndirectMulti) {
 		count_addr = nullptr;
 	}
 
-	if (static const bool packets = std::getenv("KYTY_TRACE_GS_SLOT_PACKETS") != nullptr;
+	if (static const bool packets = KYTY_ENV("KYTY_TRACE_GS_SLOT_PACKETS") != nullptr;
 	    packets && TracedGsSlot() >= 0 && TakeGsSlotSeqLine()) {
 		std::fprintf(stderr,
 		             "[gs-seq] draw-indirect-multi indexed=%d base_vtx_loc=0x%x start_inst_loc=0x%x draw_index_loc=0x%x "
@@ -3833,12 +3834,12 @@ void GraphicsInitJmpTablesShIndirect() {
 		    [](KYTY_HW_SH_INDIRECT_ARGS) {
 			    auto sgpr = cmd_offset - Pm4::SPI_SHADER_USER_DATA_GS_0;
 			    if (static const int32_t traced = [] {
-				        const char* env = std::getenv("KYTY_TRACE_GS_SLOT");
+				        const char* env = KYTY_ENV("KYTY_TRACE_GS_SLOT");
 				        return env != nullptr ? static_cast<int32_t>(std::strtol(env, nullptr, 10)) : -1;
 			        }();
 			        traced >= 0 && sgpr == static_cast<uint32_t>(traced) && value != 0 &&
 			        [&] {
-				        const char* env = std::getenv("KYTY_TRACE_GS_SLOT_VALUE");
+				        const char* env = KYTY_ENV("KYTY_TRACE_GS_SLOT_VALUE");
 				        return env == nullptr || std::strtoul(env, nullptr, 16) == value;
 			        }()) {
 				    static std::atomic<uint32_t> logged {0};

@@ -2,6 +2,7 @@
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_RESOURCESNAPSHOT_H_
 
 #include <array>
+#include "common/cachedGetenv.h"
 #include <cstdint>
 #include <cstdlib>
 #include <utility>
@@ -100,7 +101,7 @@ struct SrtVerify {
 // renderer and the recompiler decide it the same way.
 inline bool SrtVerifyEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_SRT_VERIFY");
+		const char* value = KYTY_ENV("KYTY_SRT_VERIFY");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;

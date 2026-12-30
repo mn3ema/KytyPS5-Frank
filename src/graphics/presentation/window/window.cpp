@@ -1,4 +1,7 @@
 #include "graphics/host_gpu/renderer/fsr3FrameGen.h"
+#include "common/rtSwitch.h"
+#include "common/drawLedger.h"
+#include "common/cachedGetenv.h"
 #include "graphics/presentation/window.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderPrecompileProgress.h"
 
@@ -263,6 +266,21 @@ static void GameEventKeyboard(const EventKeyboard& key) {
 				// v0.5 FG (Mac 11-24): frame generation on/off at any moment, with a note on screen.
 				if (!key.repeat && Libs::Graphics::Fsr3::FrameGen::Active()) {
 					Libs::Graphics::ShowFrameGenerationHint(Libs::Graphics::Fsr3::FrameGen::Toggle(), 4);
+				}
+				break;
+			case SDLK_F6:
+				// w203 (Mac 12-25): the options on screen or hidden.
+				if (!key.repeat) (void)Libs::Graphics::ToggleOptionsShown();
+				break;
+			case SDLK_F10:
+				// w197 (Mac 12-25): hair or anything else missing on screen: write down what is drawn and left out now.
+				if (!key.repeat) Common::DrawLedger::Ask();
+				break;
+			case SDLK_F9:
+				// w166 (Mac 12-24): ray-traced reflections on/off at any moment, with a note on screen.
+				if (!key.repeat && Common::RtSwitch::Available()) {
+					Common::RtSwitch::Toggle();
+					Libs::Graphics::ShowFrameGenerationHint(Libs::Graphics::Fsr3::FrameGen::Enabled(), 4);
 				}
 				break;
 			case SDLK_RETURN:
@@ -829,7 +847,7 @@ static void WindowCreate(WindowContext& context) {
 	// SDL loads Vulkan while creating a Vulkan window, so select the bundled
 	// MoltenVK loader before calling SDL_CreateWindow. Keep an explicit user
 	// override, and fall back to SDL's normal loader search when no bundle is present.
-	if (std::getenv("SDL_VULKAN_LIBRARY") == nullptr) {
+	if (KYTY_ENV("SDL_VULKAN_LIBRARY") == nullptr) {
 		if (const char* base_path = SDL_GetBasePath(); base_path != nullptr) {
 			const std::string base_path_str = base_path;
 			std::string moltenvk_path = base_path_str + "libMoltenVK.dylib";
@@ -846,7 +864,7 @@ static void WindowCreate(WindowContext& context) {
 	// macOS 26 window chrome (CoreUI asset decode, SwiftUI titlebar) has been observed
 	// throwing NSExceptions under Rosetta during the first CATransaction commit. A
 	// borderless window skips that machinery entirely.
-	if (std::getenv("KYTY_BORDERLESS") != nullptr) {
+	if (KYTY_ENV("KYTY_BORDERLESS") != nullptr) {
 		window_flags |= static_cast<uint32_t>(SDL_WINDOW_BORDERLESS);
 	}
 #endif

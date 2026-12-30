@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
+#include "common/cachedGetenv.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 
 #include <cstdlib>
@@ -183,7 +184,7 @@ uint32_t EmitClassMaskF32(EmitterState& state, uint32_t value, uint32_t mask) {
 
 // KYTY_BITWISE_FLOAT_MINMAX=1 keeps the bitwise forms below, for comparisons.
 static bool NativeFloatMinMax(const EmitterState& state) {
-	static const bool bitwise = std::getenv("KYTY_BITWISE_FLOAT_MINMAX") != nullptr;
+	static const bool bitwise = KYTY_ENV("KYTY_BITWISE_FLOAT_MINMAX") != nullptr;
 	return state.float_controls && !bitwise;
 }
 
@@ -259,7 +260,7 @@ uint32_t EmitFlushF32DenormAlways(EmitterState& state, uint32_t value) {
 	// DenormFlushToZero (NVIDIA) paid ~9 ms of GPU time a frame for it in the jungle
 	// (RTX 5090 Laptop, slot 6: GPU 37.5 -> 28.7 ms; 283e883115bc9cd7 7.3 -> 4.5 ms).
 	static const bool software_flush = [] {
-		const char* v = std::getenv("KYTY_DENORM_FLUSH");
+		const char* v = KYTY_ENV("KYTY_DENORM_FLUSH");
 		return v != nullptr && v[0] == '1';
 	}();
 	if (!software_flush || state.f32_flushed.contains(value)) {

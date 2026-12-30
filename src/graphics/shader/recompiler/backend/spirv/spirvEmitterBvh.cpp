@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
+#include "common/cachedGetenv.h"
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 namespace {
@@ -353,7 +354,7 @@ uint32_t EmitBvhIntersect(ValueEmitContext& ctx, const IR::Inst& inst) {
 	// after the call-site ones: +12 active lanes intersecting, +16 of them answered "no child /
 	// invalid" (x = ~0), +20 a triangle missed (x = +inf).
 	static const bool count = [] {
-		const char* env = std::getenv("KYTY_RT_COUNT");
+		const char* env = KYTY_ENV("KYTY_RT_COUNT");
 		return env != nullptr && env[0] == '1';
 	}();
 	if (count && s.program.rt_role == IR::RtRole::Raygen &&

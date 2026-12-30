@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/addressBindings.h"
+#include "common/cachedGetenv.h"
 
 #include "graphics/host_gpu/renderer/image/imageHistory.h"
 
@@ -75,7 +76,7 @@ void Print(FILE* out, const char* what, const Range& r, uint64_t address, double
 
 bool Enabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_ADDRESS_BINDING_REPORT");
+		const char* value = KYTY_ENV("KYTY_ADDRESS_BINDING_REPORT");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;

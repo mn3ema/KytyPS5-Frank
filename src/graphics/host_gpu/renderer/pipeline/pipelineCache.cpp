@@ -1,4 +1,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "common/rtSwitch.h"
+#include "graphics/shader/recompiler/ir/RtHw.h"
+#include "common/cachedGetenv.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStats.h"
 #include "graphics/host_gpu/renderer/paintDraws.h"
 #include "common/floorStats.h"
@@ -23,6 +26,11 @@
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
 #include "graphics/host_gpu/renderer/drawPrep.h"
+#include "graphics/host_gpu/renderer/segCensus.h"
+#include "graphics/host_gpu/renderer/cache/bufferPeek.h"
+#include "graphics/host_gpu/renderer/itemPlan.h"
+#include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/gpuTiming.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
@@ -43,10 +51,13 @@
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "kernel/memory.h"
+#include "graphics/host_gpu/renderer/rbLat.h"
 #include "kytyGitVersion.h"
 #include "loader/systemContent.h"
 
+#include <set>
 #include <algorithm>
+#include "common/drawLedger.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -68,6 +79,7 @@
 #include <span>
 #include <string>
 #include <spirv-tools/libspirv.hpp>
+#include <spirv-tools/optimizer.hpp>
 #include <string_view>
 #include <thread>
 #include <unordered_set>
@@ -83,10 +95,11 @@ namespace {
 // KYTY_LOG_SKIPS=<n>: log the first n skipped draws/dispatches (resource materialization failed or
 // gave up) with the guest flip, to see what a scene drops (stderr).
 void LogSkip(const char* why, const char* stage, uint64_t hash, int line) {
+	Common::DrawLedger::Skip(why, stage, hash, line); // w197
 	// KYTY_LOG_SKIPS=<n>[:<from guest flip>]
 	static uint64_t       from_flip = 0;
 	static const uint32_t budget    = [] {
-		const char* value = std::getenv("KYTY_LOG_SKIPS");
+		const char* value = KYTY_ENV("KYTY_LOG_SKIPS");
 		if (value == nullptr) {
 			return 0u;
 		}
@@ -110,17 +123,63 @@ void LogSkip(const char* why, const char* stage, uint64_t hash, int line) {
 
 namespace Libs::Graphics {
 
+struct HeapWatch { // w254, allocStats.cpp
+	uint64_t ticks = 0, calls = 0, worst = 0;
+};
+void      HeapWatchBegin();
+HeapWatch HeapWatchEnd();
+uint64_t  ThreadCyclesNow();
+void      HeapCollect(); // w255
+void      HeapReport();
+
 namespace {
 // v440 M3: set by the PipelineCache from the device (GraphicContext::ray_tracing_pipeline_enabled).
 std::atomic<bool> g_rt_callables_device {false};
 // v440 M3: a callable split's lookup in this generation instead of the newest (its pipeline is
 // ready, the newest's is not yet); 0: the newest.
 thread_local uint32_t t_rt_forced_generation = 0;
+// w51: set by GetComputeProgram while an older generation of this callable split has a ready
+// pipeline: a new generation is then translated on a worker (KYTY_RT_ASYNC_TRANSLATE=0: at once on
+// the GPU thread, ~1.6 s per generation for e6d76d24, twice) and the older one runs meanwhile.
+thread_local bool t_rt_async_ok = false;
+bool RtAsyncTranslate() {
+	static const bool on = [] {
+		const char* value = KYTY_ENV("KYTY_RT_ASYNC_TRANSLATE");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on && t_rt_async_ok;
+}
+// w178 (Mac, 12-25: a 3.1 s stop when glass was first seen with ray tracing on, 18 s in the first load): the first
+// generation goes to a worker too; its dispatches are skipped meanwhile. KYTY_RT_ASYNC_FIRST=0: on the GPU thread.
+bool RtAsyncFirst() {
+	static const bool on = [] {
+		const char* value = KYTY_ENV("KYTY_RT_ASYNC_FIRST");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on;
+}
 // v443: the ray-tracing pipeline builds queued or running, per shader (GetComputePipeline). A
 // split's target set grows only while it has none (rt_key_from_split): its new targets then join
 // in one generation when the build ends, instead of one generation every KYTY_RT_GROW_MS, each
 // translated and compiled whole on the GPU thread while the builds queue up (g442c: 12 generations
 // in 12 minutes for each of the four shaders). KYTY_RT_GROW_WAIT=0: as before.
+// w167: how many call targets each ray-tracing shader is known to have (rt_key_from_split).
+std::mutex                             g_rt_known_mutex;
+std::unordered_map<uint64_t, size_t>   g_rt_known;
+// w183 (Mac, 12-25: reflections gone for good after an hour): the known set only grows, by the materials of every
+// area seen. What decides whether the reflections can be shown is what the material table calls now; and a target
+// whose code the game replaced is taken out of the older pipelines' tables, instead of giving those up whole.
+struct RtSceneTargets {
+	std::vector<uint64_t>                  called; // sorted: the last split's targets
+	std::unordered_map<uint64_t, uint32_t> changed; // target -> the first generation with its new code
+	uint64_t                               version = 1;
+	uint64_t                               changes = 0;
+	struct Split { std::chrono::steady_clock::time_point seen; std::vector<uint64_t> called; };
+	std::unordered_map<uint64_t, Split>    splits; // w184: per code address and wave size, dropped after 5 s
+	struct Covered { uint64_t version = 0; size_t have = 0; };
+	std::unordered_map<uint32_t, Covered>  covered; // per generation
+};
+std::unordered_map<uint64_t, RtSceneTargets> g_rt_scene; // under g_rt_known_mutex
 std::mutex                             g_rt_builds_mutex;
 std::unordered_map<uint64_t, uint32_t> g_rt_builds;
 void RtBuildsAdd(uint64_t shader_hash, int delta) {
@@ -130,7 +189,7 @@ void RtBuildsAdd(uint64_t shader_hash, int delta) {
 }
 bool RtBuildsPending(uint64_t shader_hash) {
 	static const bool wait = [] {
-		const char* value = std::getenv("KYTY_RT_GROW_WAIT");
+		const char* value = KYTY_ENV("KYTY_RT_GROW_WAIT");
 		return value == nullptr || value[0] != '0';
 	}();
 	if (!wait) {
@@ -150,12 +209,41 @@ struct RtModuleEntry {
 };
 std::mutex                                  g_rt_modules_mutex;
 std::unordered_map<uint64_t, RtModuleEntry> g_rt_modules;
+// w55: SPIR-V a translation worker validated (by its 128-bit hash): AddPermutation on the GPU thread
+// does not validate it again (spirv-val of e6d76d24's 376k-word ray generation took seconds there).
+std::mutex                   g_worker_validated_mutex;
+std::unordered_set<uint64_t> g_worker_validated;
+uint64_t SpirvKey(const std::vector<uint32_t>& spirv) {
+	const auto digest = XXH3_128bits(spirv.data(), spirv.size() * sizeof(uint32_t));
+	return digest.low64 ^ (digest.high64 * 0x9e3779b97f4a7c15ull) ^ spirv.size();
+}
+bool WorkerValidated(const std::vector<uint32_t>& spirv) {
+	const auto      key = SpirvKey(spirv);
+	std::lock_guard lock(g_worker_validated_mutex);
+	return g_worker_validated.contains(key);
+}
+void NoteWorkerValidated(const std::vector<uint32_t>& spirv) {
+	const auto      key = SpirvKey(spirv);
+	std::lock_guard lock(g_worker_validated_mutex);
+	g_worker_validated.insert(key);
+}
+// w55 (KYTY_RT_ASYNC_COMPILE=0: off): a callable split's new generation is also compiled (SPIR-V,
+// validation, callable modules) on the worker that translated it, not on the GPU thread (5-14 s
+// frames in Mac's 12-14 log: 63 new callable modules and the ray generation's validation, all on
+// the GPU thread). The last ready generation runs meanwhile.
+bool RtAsyncCompile() {
+	static const bool on = [] {
+		const char* value = KYTY_ENV("KYTY_RT_ASYNC_COMPILE");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on;
+}
 // v443: KYTY_RT_FALLBACK=0: while the newest generation's pipeline is being built the dispatch is
 // skipped (what happened before v443 in effect: the lookup of the last ready generation found the
 // newest one again), instead of running the last ready generation.
 static bool RtFallbackEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_RT_FALLBACK");
+		const char* value = KYTY_ENV("KYTY_RT_FALLBACK");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -163,12 +251,79 @@ static bool RtFallbackEnabled() {
 // v442b: KYTY_RT_REPLACE_CHANGED=0: a known call target keeps the code it was first seen with.
 static bool RtReplaceChangedTargets() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_RT_REPLACE_CHANGED");
+		const char* value = KYTY_ENV("KYTY_RT_REPLACE_CHANGED");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
 }
 } // namespace
+
+// w183. KYTY_RT_SCENE_TARGETS=0: the whole known set, and older generations refused after a change, as before.
+bool RtSceneTargetsOn() {
+	static const bool on = [] {
+		const char* value = KYTY_ENV("KYTY_RT_SCENE_TARGETS");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on;
+}
+std::pair<size_t, size_t> RtSceneCoverage(uint64_t shader_hash, const RtCallables& callables) {
+	if (!RtSceneTargetsOn()) {
+		return {callables.targets.size(), RtKnownTargets(shader_hash)};
+	}
+	std::lock_guard lock(g_rt_known_mutex);
+	auto&           scene   = g_rt_scene[shader_hash];
+	auto&           covered = scene.covered[callables.generation];
+	if (covered.version != scene.version) {
+		covered.version = scene.version;
+		covered.have    = 0;
+		for (const auto target: callables.targets) {
+			const auto changed = scene.changed.find(target);
+			if (std::binary_search(scene.called.begin(), scene.called.end(), target) &&
+			    (changed == scene.changed.end() || changed->second <= callables.generation)) {
+				covered.have++;
+			}
+		}
+	}
+	return {covered.have, scene.called.size()};
+}
+void RtDisableChangedTargets(uint64_t shader_hash, const RtCallables& callables, PipelineCache::Pipeline& pipeline) {
+	if (!RtSceneTargetsOn() || pipeline.rt_counters == nullptr) {
+		return;
+	}
+	std::lock_guard lock(g_rt_known_mutex);
+	const auto&     scene = g_rt_scene[shader_hash];
+	if (pipeline.rt_changed_seen == scene.changes) {
+		return;
+	}
+	pipeline.rt_changed_seen = scene.changes;
+	using namespace ShaderRecompiler;
+	auto*    table = const_cast<uint32_t*>(pipeline.rt_counters) - size_t {IR::RtTargetSlots} * IR::RtTargetWords;
+	uint32_t off   = 0;
+	for (const auto& [target, generation]: scene.changed) {
+		if (generation <= callables.generation) {
+			continue;
+		}
+		const auto low = static_cast<uint32_t>(target), high = static_cast<uint32_t>(target >> 32u);
+		const auto hash = IR::RtTargetHash(low, high);
+		for (uint32_t probe = 0; probe < IR::RtTargetProbes; probe++) {
+			auto* entry = table + size_t {(hash + probe) & (IR::RtTargetSlots - 1u)} * IR::RtTargetWords;
+			if (entry[0] == low && entry[1] == high && entry[2] != UINT32_MAX) {
+				entry[2] = UINT32_MAX; // calls nothing until a generation with the new code is ready
+				off++;
+			}
+		}
+	}
+	if (off != 0) {
+		std::fprintf(stderr, "[rt-scene] %016llx: %u replaced target(s) switched off in generation %u, which goes on\n",
+		             static_cast<unsigned long long>(shader_hash), off, callables.generation);
+	}
+}
+
+size_t RtKnownTargets(uint64_t shader_hash) {
+	std::lock_guard lock(g_rt_known_mutex);
+	const auto      found = g_rt_known.find(shader_hash);
+	return found != g_rt_known.end() ? found->second : 0u;
+}
 
 // v441c: the call targets a callable split has had, kept per shader across sessions
 // (_ShaderCache/<title>/rt_targets_<hash>.bin), so a session starts with the whole set in its
@@ -185,7 +340,7 @@ bool                  ReadShaderGuestMemoryRaw(void* userdata, uint64_t address,
 // walk reads (read_memory calls and bytes, pages mapped for direct reads). [srt-repeat] every 5 s.
 static bool SrtRepeatStats() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_SRT_REPEAT_STATS");
+		const char* value = KYTY_ENV("KYTY_SRT_REPEAT_STATS");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -235,7 +390,7 @@ static void SrtRepeatReport() {
 
 static bool RtTargetFileEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_RT_TARGET_FILE");
+		const char* value = KYTY_ENV("KYTY_RT_TARGET_FILE");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -249,7 +404,7 @@ static std::filesystem::path RtTargetFile(uint64_t shader_hash) {
 	return folder / fmt::format("rt_targets_{:016x}.bin", shader_hash);
 }
 
-static void RtWriteTargets(uint64_t shader_hash, const std::map<uint64_t, std::vector<uint32_t>>& targets) {
+static void RtWriteTargets(uint64_t shader_hash, const std::map<uint64_t, ShaderRecompiler::IR::RtCode>& targets) {
 	const auto path = RtTargetFile(shader_hash);
 	if (path.empty() || !RtTargetFileEnabled()) {
 		return;
@@ -330,8 +485,8 @@ static void RtLayoutNote(uint64_t image_kinds) {
 
 // `later`: the targets whose guest code does not match now (v443: the game may not have loaded it
 // yet; rt_key_from_split looks again).
-static void RtReadTargets(uint64_t shader_hash, std::map<uint64_t, std::vector<uint32_t>>& out,
-                          std::map<uint64_t, std::vector<uint32_t>>* later = nullptr) {
+static void RtReadTargets(uint64_t shader_hash, std::map<uint64_t, ShaderRecompiler::IR::RtCode>& out,
+                          std::map<uint64_t, ShaderRecompiler::IR::RtCode>* later = nullptr) {
 	const auto path = RtTargetFile(shader_hash);
 	if (path.empty() || !RtTargetFileEnabled()) {
 		return;
@@ -382,7 +537,7 @@ bool RtCallablesFor(uint64_t shader_hash) {
 	}
 	static const std::unordered_set<uint64_t> hashes = [] {
 		std::unordered_set<uint64_t> result;
-		if (const char* value = std::getenv("KYTY_RT_CALLABLES"); value != nullptr) {
+		if (const char* value = KYTY_ENV("KYTY_RT_CALLABLES"); value != nullptr) {
 			std::string_view rest(value);
 			while (!rest.empty()) {
 				const auto end   = rest.find_first_of(",; ");
@@ -410,7 +565,7 @@ bool RtCallablesFor(uint64_t shader_hash) {
 // finish on that shader).
 static double TranslateAbandonSeconds() {
 	static const double s = [] {
-		const char* value = std::getenv("KYTY_TRANSLATE_ABANDON_S");
+		const char* value = KYTY_ENV("KYTY_TRANSLATE_ABANDON_S");
 		return value != nullptr ? std::strtod(value, nullptr) : 60.0;
 	}();
 	return s;
@@ -520,6 +675,76 @@ static ShaderRecompiler::TranslateResult ReplayTranslate(std::span<const uint32_
 	return TimedTranslate(code, options, std::move(abandon), abandon_now);
 }
 
+// w177: a translation (or `compile`) during play whose fatal error skips the shader instead of ending the
+// game. `fatal` is set then: the refusal is for this session only, nothing is written to the disk cache. The
+// code goes to _bad_shaders (the first 16). KYTY_BAD_SHADER_FATAL=1: ends the game, as before.
+static bool BadShaderFatal() {
+	static const bool value = [] {
+		const char* text = KYTY_ENV("KYTY_BAD_SHADER_FATAL");
+		return text != nullptr && text[0] == '1';
+	}();
+	return value;
+}
+
+static void ReportBadShader(const char* where, const ShaderRecompiler::CompileOptions& options,
+                            std::span<const uint32_t> code, const std::string& text) {
+	static std::atomic<uint32_t> count {0};
+	const auto                   n = count.fetch_add(1);
+	if (n >= 64) {
+		return;
+	}
+	std::fprintf(stderr, "[bad-shader] %s %016" PRIx64 " stage %u: %s; skipped for this session (%zu words, content %016" PRIx64
+	             ", first %08x %08x %08x %08x)\n",
+	             where, options.shader_hash, static_cast<uint32_t>(options.stage), text.c_str(), code.size(),
+	             static_cast<uint64_t>(XXH3_64bits(code.data(), code.size_bytes())), !code.empty() ? code[0] : 0u,
+	             code.size() > 1 ? code[1] : 0u, code.size() > 2 ? code[2] : 0u, code.size() > 3 ? code[3] : 0u);
+	std::fflush(stderr);
+	if (n < 16) {
+		std::error_code error;
+		std::filesystem::create_directories("_bad_shaders", error);
+		if (FILE* file = std::fopen(fmt::format("_bad_shaders/{:016x}_{}.bin", options.shader_hash, static_cast<uint32_t>(options.stage)).c_str(), "wb");
+		    file != nullptr) {
+			std::fwrite(code.data(), sizeof(uint32_t), code.size(), file);
+			std::fclose(file);
+		}
+	}
+}
+
+static ShaderRecompiler::TranslateResult PlayTranslate(std::span<const uint32_t> code,
+                                                       const ShaderRecompiler::CompileOptions& options, bool& fatal) {
+	fatal = false;
+	// Test: KYTY_BAD_SHADER_TEST=<n>: every nth translation starts with the 12-25 crash's instruction.
+	static const uint32_t test_every = [] {
+		const char* value = KYTY_ENV("KYTY_BAD_SHADER_TEST");
+		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
+	}();
+	std::vector<uint32_t> broken;
+	if (test_every != 0 && options.stage != ShaderType::Compute && code.size() > 2) {
+		static std::atomic<uint32_t> calls {0};
+		if (calls.fetch_add(1) % test_every == test_every - 1u) {
+			broken.assign(code.begin(), code.end());
+			broken[0] = 0xf80001afu; // exp target 0x1a
+			broken[1] = 0u;
+			code      = broken;
+		}
+	}
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+	if (Common::RecoverableExitsSupported() && !BadShaderFatal()) {
+		try {
+			Common::RecoverableExitScope recoverable;
+			return TimedTranslate(code, options);
+		} catch (const Common::RecoverableExit& failure) {
+			ReportBadShader("translate", options, code, failure.text);
+			fatal = true;
+			ShaderRecompiler::TranslateResult refused;
+			refused.unsupported = true;
+			return refused;
+		}
+	}
+#endif
+	return TimedTranslate(code, options);
+}
+
 // A shader-level refusal in the disk cache: written when a compute shader is skipped for the
 // session ("refused with N inputs") or a precompile translation of it comes back unsupported. The
 // startup precompile skips such shaders: their ledger sources (e6d76d24f59f8015 has four variants of
@@ -558,7 +783,7 @@ static std::vector<uint8_t> ShaderRefusalKeyV2(std::span<const uint8_t> session_
 
 static double RefusalKeyMs() {
 	static const double ms = [] {
-		const char* value = std::getenv("KYTY_REFUSAL_KEY_MS");
+		const char* value = KYTY_ENV("KYTY_REFUSAL_KEY_MS");
 		return value != nullptr ? std::strtod(value, nullptr) : 3000.0;
 	}();
 	return ms;
@@ -921,7 +1146,7 @@ void CountGpuOwnedSrtRead(uint64_t address, uint32_t bytes) {
 // A report per shader goes to stderr every 4096 such reads.
 static int SrtSpeculateMode() {
 	static const int mode = [] {
-		const char* value = std::getenv("KYTY_SRT_SPECULATE");
+		const char* value = KYTY_ENV("KYTY_SRT_SPECULATE");
 		return value != nullptr ? std::atoi(value) : 0;
 	}();
 	return mode;
@@ -929,7 +1154,7 @@ static int SrtSpeculateMode() {
 
 static uint32_t SrtSpeculateCheckInterval() {
 	static const uint32_t interval = [] {
-		const char* value = std::getenv("KYTY_SRT_SPECULATE_CHECK");
+		const char* value = KYTY_ENV("KYTY_SRT_SPECULATE_CHECK");
 		const auto  n     = value != nullptr ? std::strtoul(value, nullptr, 10) : 16ul;
 		return static_cast<uint32_t>(n == 0 ? 1 : n);
 	}();
@@ -975,7 +1200,7 @@ bool SrtConditionReadRefused(uint64_t address, std::span<const uint32_t> values)
 // KYTY_SRT_DEFER_TOP=1: which shaders' SRT refreshes defer (read GPU-written bytes), by phase,
 // read size and condition reads, with the last address; the top 10 every 5 s ([srt-defer-top]).
 void NoteSrtDeferRead(uint64_t address, uint64_t bytes) {
-	static const bool enabled = std::getenv("KYTY_SRT_DEFER_TOP") != nullptr;
+	static const bool enabled = KYTY_ENV("KYTY_SRT_DEFER_TOP") != nullptr;
 	if (!enabled) {
 		return;
 	}
@@ -1021,7 +1246,161 @@ thread_local bool     t_srt_defer_allowed = false;
 thread_local uint64_t t_srt_defer_tick    = 0;
 thread_local uint32_t t_srt_defer_reads   = 0;
 
+} // namespace
+namespace ShaderRecompiler::IR {
+uint32_t SrtCurrentReadFeeds(uint64_t* site); // SrtWalker.cpp (v468, T3)
+} // namespace ShaderRecompiler::IR
+namespace {
+// v468, "srtpredict" (SyncToggle::SrtPredict, experiment): learning runs whenever the mode is
+// configured; prediction only in on-windows. GPU thread only (SRT refreshes).
+struct SrtPredictKey {
+	uint64_t streak = 0;
+	bool     disabled = false;
+};
+struct SrtLearn {
+	uint64_t              key = 0;
+	std::vector<uint32_t> words;
+};
+struct SrtCheck {
+	uint64_t              key = 0, address = 0, tick = 0, hash = 0;
+	std::vector<uint32_t> words;
+};
+struct SrtPredictState {
+	std::unordered_map<uint64_t, SrtPredictKey> keys;
+	std::unordered_map<uint64_t, SrtLearn>      learn; // address ^ size << 48 -> before-download words
+	std::vector<SrtCheck>                       checks;
+	uint64_t predicted = 0, checked = 0, mispredicts = 0, learned_same = 0, learned_changed = 0, check_drops = 0;
+	std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+};
+SrtPredictState& SrtPred() {
+	static SrtPredictState state;
+	return state;
+}
+uint64_t SrtPredictKeyOf(uint64_t hash, uint64_t address, uint64_t bytes) {
+	return (hash * 0x9E3779B97F4A7C15ull) ^ address ^ (bytes << 52u);
+}
+// Learning: the backing words a deferred read saw before its download, compared with the backing
+// once that download has been published (no byte of the range written or downloading).
+void SrtPredictLearnBefore(uint64_t address, uint64_t bytes, uint64_t hash) {
+	auto&    st = SrtPred();
+	SrtLearn l;
+	l.key = SrtPredictKeyOf(hash, address, bytes);
+	l.words.resize(bytes / 4u);
+	if (!Libs::LibKernel::Memory::TryReadBacking(address, l.words.data(), bytes)) return;
+	if (st.learn.size() > 65536u) st.learn.clear();
+	st.learn[address ^ (bytes << 48u)] = std::move(l);
+}
+void SrtPredictLearnAfter(uint64_t address, uint64_t bytes) {
+	auto&      st = SrtPred();
+	const auto it = st.learn.find(address ^ (bytes << 48u));
+	if (it == st.learn.end()) return;
+	std::vector<uint32_t> now(bytes / 4u);
+	if (Libs::LibKernel::Memory::TryReadBacking(address, now.data(), bytes)) {
+		auto& k = st.keys[it->second.key];
+		if (now == it->second.words) {
+			k.streak++;
+			st.learned_same++;
+		} else {
+			k.streak = 0;
+			st.learned_changed++;
+		}
+	}
+	st.learn.erase(it);
+}
+// Predictions whose download has been published: the backing now holds the GPU's words.
+void SrtPredictSweep() {
+	auto& st = SrtPred();
+	for (size_t i = 0; i < st.checks.size();) {
+		auto&          c     = st.checks[i];
+		const uint64_t bytes = c.words.size() * 4u;
+		if (Libs::LibKernel::Memory::IsGpuBufferDownloading(c.address, bytes)) {
+			i++;
+			continue;
+		}
+		std::vector<uint32_t> now(c.words.size());
+		if (Libs::LibKernel::Memory::TryReadBacking(c.address, now.data(), bytes)) {
+			st.checked++;
+			if (now != c.words) {
+				st.mispredicts++;
+				st.keys[c.key].disabled = true;
+				std::fprintf(stderr,
+				             "[srt-mispredict] shader %016llx addr=0x%llx dwords=%zu predicted %08x got %08x "
+				             "(key disabled)\n",
+				             static_cast<unsigned long long>(c.hash), static_cast<unsigned long long>(c.address),
+				             c.words.size(), c.words[0], now[0]);
+			}
+		}
+		st.checks[i] = std::move(st.checks.back());
+		st.checks.pop_back();
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now - st.last >= std::chrono::seconds(5)) {
+		st.last         = now;
+		uint64_t ready = 0, off = 0;
+		for (const auto& [key, k]: st.keys) {
+			ready += k.streak >= 16u && !k.disabled ? 1u : 0u;
+			off += k.disabled ? 1u : 0u;
+		}
+		std::fprintf(stderr,
+		             "[srt-predict] on=%d predicted %llu, checked %llu, mispredicts %llu, check drops %llu | learned "
+		             "same %llu changed %llu | keys %zu, eligible %llu, disabled %llu\n",
+		             Libs::Graphics::SyncToggle::SrtPredict() ? 1 : 0, (unsigned long long)st.predicted,
+		             (unsigned long long)st.checked, (unsigned long long)st.mispredicts,
+		             (unsigned long long)st.check_drops, (unsigned long long)st.learned_same,
+		             (unsigned long long)st.learned_changed, st.keys.size(), (unsigned long long)ready,
+		             (unsigned long long)off);
+		st.predicted = st.checked = st.learned_same = st.learned_changed = st.check_drops = 0;
+	}
+}
+// True when `values` was served from the backing store by prediction (the dispatch goes on).
+bool SrtPredictRead(uint64_t address, std::span<uint32_t> values) {
+	if (!t_srt_defer_allowed || !Libs::Graphics::GuestGpu::IsGpuThread() ||
+	    !Libs::Graphics::SyncToggle::SrtPredictConfigured()) {
+		return false;
+	}
+	SrtPredictSweep();
+	if (!Libs::Graphics::SyncToggle::SrtPredict() || (address & 3u) != 0u ||
+	    !Libs::LibKernel::Memory::IsGpuBufferPending(address, values.size_bytes())) {
+		return false;
+	}
+	auto&      st  = SrtPred();
+	const auto key = SrtPredictKeyOf(t_srt_shader_hash, address, values.size_bytes());
+	const auto it  = st.keys.find(key);
+	if (it == st.keys.end() || it->second.disabled || it->second.streak < 16u) {
+		return false;
+	}
+	if (!Libs::LibKernel::Memory::TryReadBacking(address, values.data(), values.size_bytes())) {
+		return false;
+	}
+	// The download still starts (when the bytes are GPU-written), and is compared once it lands.
+	uint64_t tick = 0;
+	if (Libs::LibKernel::Memory::IsGpuBufferWritten(address, values.size_bytes())) {
+		tick = Libs::LibKernel::Memory::StartGpuBufferReadback(address, values.size_bytes());
+	}
+	if (st.checks.size() < 4096u) {
+		st.checks.push_back({key, address, tick, t_srt_shader_hash, {values.begin(), values.end()}});
+	} else {
+		st.check_drops++;
+	}
+	st.predicted++;
+	return true;
+}
+
 bool SrtDeferRead(uint64_t address, std::span<const uint32_t> values) {
+	// v467b: `values` is not filled yet when this runs (the caller reads after it), so the words
+	// compared are read from the backing store here. After: only once the bytes are neither
+	// GPU-written nor downloading (the backing then holds the download's result).
+	if (Libs::Graphics::RbLat::Enabled() && Libs::Graphics::GuestGpu::IsGpuThread() &&
+	    !Libs::LibKernel::Memory::IsGpuBufferPending(address, values.size_bytes())) {
+		std::vector<uint32_t> now(values.size());
+		if (Libs::LibKernel::Memory::TryReadBacking(address, now.data(), values.size_bytes())) {
+			Libs::Graphics::RbLat::NoteSrtRead(address, now, false, 0, 0); // after its download
+		}
+	}
+	if (Libs::Graphics::SyncToggle::SrtPredictConfigured() && Libs::Graphics::GuestGpu::IsGpuThread() &&
+	    !Libs::LibKernel::Memory::IsGpuBufferPending(address, values.size_bytes())) {
+		SrtPredictLearnAfter(address, values.size_bytes()); // v468
+	}
 	if (!t_srt_defer_allowed || !Libs::Graphics::GuestGpu::IsGpuThread() ||
 	    !Libs::LibKernel::Memory::IsGpuBufferWritten(address, values.size_bytes())) {
 		// Bytes already downloading (not GPU-written any more) are left to the ordinary path,
@@ -1037,6 +1416,20 @@ bool SrtDeferRead(uint64_t address, std::span<const uint32_t> values) {
 	}
 	t_srt_defer_tick = std::max(t_srt_defer_tick, tick);
 	t_srt_defer_reads++;
+	if (Libs::Graphics::RbLat::Enabled()) {
+		std::vector<uint32_t> stale(values.size()); // v467b: the backing before the download
+		if (Libs::LibKernel::Memory::TryReadBacking(address, stale.data(), values.size_bytes())) {
+			Libs::Graphics::RbLat::NoteSrtRead(address, stale, true, tick, t_srt_shader_hash);
+		}
+		Libs::Graphics::RbLat::NoteSrtDeferClass(address, address + values.size_bytes(), t_srt_shader_hash); // v467
+		uint64_t   feed_site = 0; // v468 (T3): what the deferred word feeds, and its read site
+		const auto feeds     = ShaderRecompiler::IR::SrtCurrentReadFeeds(&feed_site);
+		Libs::Graphics::RbLat::NoteSrtFeeds(t_srt_shader_hash, feeds, feed_site, address,
+		                                    ShaderRecompiler::IR::SrtEvaluatingCondition());
+	}
+	if (Libs::Graphics::SyncToggle::SrtPredictConfigured() && (address & 3u) == 0u) {
+		SrtPredictLearnBefore(address, values.size_bytes(), t_srt_shader_hash); // v468
+	}
 	NoteSrtDeferRead(address, values.size_bytes());
 	return true;
 }
@@ -1049,7 +1442,7 @@ namespace {
 // KYTY_LOG_GPU_OWNED_SRT=1: the SRT reads that make the GPU thread download GPU-written bytes
 // (wait for the GPU), first three per shader and read size.
 void LogGpuOwnedSrtRead(const char* tag, uint64_t address, size_t dwords) {
-	static const bool enabled = std::getenv("KYTY_LOG_GPU_OWNED_SRT") != nullptr;
+	static const bool enabled = KYTY_ENV("KYTY_LOG_GPU_OWNED_SRT") != nullptr;
 	if (!enabled || !Libs::LibKernel::Memory::IsGpuBufferPending(address, dwords * 4u)) {
 		return;
 	}
@@ -1076,7 +1469,7 @@ void LogGpuOwnedSrtRead(const char* tag, uint64_t address, size_t dwords) {
 // KYTY_SRT_WAIT_STATS=1: time the SRT reads that download GPU-written bytes (the GPU thread waits
 // for the GPU), per shader, and print the top shaders by wait time every 10 s of wall time.
 bool TimedReadBufferBacking(uint64_t address, uint32_t* data, size_t bytes) {
-	static const bool enabled = std::getenv("KYTY_SRT_WAIT_STATS") != nullptr;
+	static const bool enabled = KYTY_ENV("KYTY_SRT_WAIT_STATS") != nullptr;
 	if (!enabled || !Libs::LibKernel::Memory::IsGpuBufferPending(address, bytes)) {
 		return Libs::LibKernel::Memory::TryReadBufferBacking(address, data, bytes);
 	}
@@ -1223,6 +1616,9 @@ bool ReadShaderGuestMemoryRawImpl(void* userdata, uint64_t address, std::span<ui
 	if (SrtConditionReadRefused(address, values)) {
 		return false;
 	}
+	if (SrtPredictRead(address, values)) { // v468, "srtpredict"
+		return true;
+	}
 	if (SrtDeferRead(address, values)) {
 		return false;
 	}
@@ -1241,7 +1637,7 @@ bool ReadShaderGuestMemoryRawImpl(void* userdata, uint64_t address, std::span<ui
 	}
 	if (t_srt_shader_hash != 0 && Libs::Graphics::GuestGpu::IsGpuThread()) {
 		CountGpuOwnedSrtRead(address, static_cast<uint32_t>(values.size_bytes()));
-		if (static const bool log_owned = std::getenv("KYTY_LOG_GPU_OWNED_SRT") != nullptr;
+		if (static const bool log_owned = KYTY_ENV("KYTY_LOG_GPU_OWNED_SRT") != nullptr;
 		    log_owned) {
 			static std::unordered_map<uint64_t, uint32_t> seen;
 			auto& n = seen[t_srt_shader_hash ^ (static_cast<uint64_t>(values.size()) << 56u)];
@@ -1261,7 +1657,7 @@ bool ReadShaderGuestMemoryRawImpl(void* userdata, uint64_t address, std::span<ui
 // the bytes, instead of leaving shader-only slots to the GPU (SrtGpuFill).
 bool SrtGpuFillEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_SRT_GPU_FILL");
+		const char* value = KYTY_ENV("KYTY_SRT_GPU_FILL");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -1285,6 +1681,9 @@ bool ReadShaderGuestMemoryImpl(void* userdata, uint64_t address, std::span<uint3
 	if (SrtConditionReadRefused(address, values)) {
 		return false;
 	}
+	if (SrtPredictRead(address, values)) { // v468, "srtpredict"
+		return true;
+	}
 	if (SrtDeferRead(address, values)) {
 		return false;
 	}
@@ -1299,7 +1698,7 @@ bool ReadShaderGuestMemoryImpl(void* userdata, uint64_t address, std::span<uint3
 	// tracked-page fault, which drains the GPU and refreshes the page, so the value read is
 	// the one the shader would see. Before, this only ever succeeded because the aggressive
 	// garbage collector happened to have downloaded the range first.
-	if (static const bool log_owned = std::getenv("KYTY_LOG_GPU_OWNED_SRT") != nullptr;
+	if (static const bool log_owned = KYTY_ENV("KYTY_LOG_GPU_OWNED_SRT") != nullptr;
 	    log_owned && Libs::Graphics::GuestGpu::IsGpuThread()) {
 		static std::unordered_map<uint64_t, uint32_t> seen;
 		auto& n = seen[t_srt_shader_hash ^ (static_cast<uint64_t>(values.size()) << 56u)];
@@ -1380,14 +1779,14 @@ const char* StageLabel(ShaderType stage) {
 // unset); 0 otherwise.
 static uint32_t TranslationVariantFor(uint64_t shader_hash) {
 	static const uint32_t bits = [] {
-		const char* value = std::getenv("KYTY_TRANSLATION_VARIANT");
+		const char* value = KYTY_ENV("KYTY_TRANSLATION_VARIANT");
 		return value == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(value, nullptr, 0)) & 3u;
 	}();
 	if (bits == 0u || !SyncToggle::VariantWindow()) {
 		return 0u;
 	}
 	static const std::string list = [] {
-		const char* value = std::getenv("KYTY_TRANSLATION_VARIANT_HASHES");
+		const char* value = KYTY_ENV("KYTY_TRANSLATION_VARIANT_HASHES");
 		return value == nullptr ? std::string() : std::string(value);
 	}();
 	if (!list.empty() && list.find(fmt::format("{:016x}", shader_hash)) == std::string::npos) {
@@ -1400,7 +1799,7 @@ static uint32_t TranslationVariantFor(uint64_t shader_hash) {
 // vertex-side stages (vertex, mesh, ...), 4 pixel.
 static bool TranslationVariantStage(uint32_t stage_bit) {
 	static const uint32_t mask = [] {
-		const char* value = std::getenv("KYTY_TRANSLATION_VARIANT_STAGES");
+		const char* value = KYTY_ENV("KYTY_TRANSLATION_VARIANT_STAGES");
 		return value == nullptr ? 1u : static_cast<uint32_t>(std::strtoul(value, nullptr, 0));
 	}();
 	return (mask & stage_bit) != 0u;
@@ -1411,6 +1810,9 @@ static bool TranslationVariantStage(uint32_t stage_bit) {
 // shader contributes, to step past one that loses the device, or to leave out work nothing can
 // use (the ray-tracing BVH updates whose only consumer gives up).
 bool SkipShaderRequested(uint64_t shader_hash) {
+	if (Common::RtSwitch::Skips(shader_hash)) { // w166: F9
+		return true;
+	}
 	static const std::vector<uint64_t> hashes = [] {
 		std::vector<uint64_t> result;
 		const auto parse = [&result](std::string_view list) {
@@ -1425,7 +1827,7 @@ bool SkipShaderRequested(uint64_t shader_hash) {
 			}
 		};
 		parse(Config::GetSkipShaderHashes());
-		if (const char* value = std::getenv("KYTY_SKIP_SHADER_HASHES"); value != nullptr) {
+		if (const char* value = KYTY_ENV("KYTY_SKIP_SHADER_HASHES"); value != nullptr) {
 			parse(value);
 		}
 		for (const auto hash: result) {
@@ -1440,7 +1842,7 @@ bool SkipShaderRequested(uint64_t shader_hash) {
 	// Diagnostics: KYTY_SKIP_SHADER_FILE=<path>: a list of hashes (hex, any separators) read
 	// again whenever the file changes (checked every 200 ms), to skip shaders while the game
 	// runs: one game session can bisect which shader draws something.
-	static const char* skip_file = std::getenv("KYTY_SKIP_SHADER_FILE");
+	static const char* skip_file = KYTY_ENV("KYTY_SKIP_SHADER_FILE");
 	if (skip_file == nullptr) {
 		return false;
 	}
@@ -1490,7 +1892,7 @@ void DumpShaderSpirv(const char* stage_name, uint64_t shader_hash,
 	// KYTY_DUMP_SPIRV_HASHES="hash,hash,...": dump these shaders' SPIR-V without the full
 	// graphics debug dump.
 	static const std::string requested = [] {
-		const char* value = std::getenv("KYTY_DUMP_SPIRV_HASHES");
+		const char* value = KYTY_ENV("KYTY_DUMP_SPIRV_HASHES");
 		return value != nullptr ? std::string(value) : std::string();
 	}();
 	if (!Config::GraphicsDebugDumpEnabled() &&
@@ -1531,6 +1933,85 @@ void DumpShaderOriginal(const char* stage_name, uint64_t shader_hash,
 }
 
 bool ValidateShaderSpirv(const char* label, uint64_t shader_hash,
+                         const std::vector<uint32_t>& spirv);
+
+// v465 (X3), KYTY_SPV_OPT_HASHES=<hash>[,<hash>...] (experiment, off by default): the listed compute
+// shaders' SPIR-V goes through spirv-opt's performance passes before their module is created. Only
+// the module's copy changes: the shader disk cache keeps the emitted SPIR-V, and the driver caches
+// key on the module's own contents. On failure (or a failed validation, when shader validation is
+// on) the emitted SPIR-V is used. [spv-opt]: one line per shader permutation.
+static bool SpvOptListed(uint64_t hash) {
+	static const std::vector<uint64_t> list = [] {
+		std::vector<uint64_t> out;
+		if (const char* value = KYTY_ENV("KYTY_SPV_OPT_HASHES")) {
+			for (const char* p = value; *p != '\0';) {
+				char*      end = nullptr;
+				const auto v   = std::strtoull(p, &end, 16);
+				if (end == p) {
+					p++;
+					continue;
+				}
+				out.push_back(v);
+				p = end;
+			}
+		}
+		return out;
+	}();
+	return std::find(list.begin(), list.end(), hash) != list.end();
+}
+
+static size_t SpvInstructionCount(const std::vector<uint32_t>& words) {
+	size_t count = 0;
+	for (size_t i = 5; i < words.size();) {
+		const uint32_t n = words[i] >> 16u;
+		if (n == 0) break;
+		i += n;
+		count++;
+	}
+	return count;
+}
+
+static bool SpvOptimize(const char* label, uint64_t hash, const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+	(void)label;
+	const auto        begin = std::chrono::steady_clock::now();
+	std::string       messages;
+	spvtools::Optimizer optimizer(SPV_ENV_VULKAN_1_3);
+	optimizer.SetMessageConsumer([&messages](spv_message_level_t level, const char*, const spv_position_t&,
+	                                         const char* message) {
+		if (level <= SPV_MSG_ERROR) {
+			messages += message;
+			messages += "; ";
+		}
+	});
+	optimizer.RegisterPerformancePasses();
+	spvtools::OptimizerOptions options;
+	options.set_run_validator(false);
+	const bool ran = optimizer.Run(in.data(), in.size(), &out, options);
+	const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+	// The optimised module is always validated (spirv-val, Vulkan 1.3), whatever --shader-validation.
+	const char* validation = "not run";
+	bool        use        = ran && !out.empty();
+	if (use) {
+		spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_3);
+		std::string          errors;
+		validator.SetMessageConsumer([&errors](spv_message_level_t, const char*, const spv_position_t&,
+		                                       const char* message) {
+			errors += message;
+			errors += "; ";
+		});
+		use        = validator.Validate(out);
+		validation = use ? "passed" : "FAILED";
+		if (!use) messages += errors;
+	}
+	std::fprintf(stderr,
+	             "[spv-opt] cs %016llx: %s, instructions %zu -> %zu, words %zu -> %zu, %.1f ms, validation %s%s%s\n",
+	             static_cast<unsigned long long>(hash), use ? "optimised module used" : "emitted module used",
+	             SpvInstructionCount(in), ran ? SpvInstructionCount(out) : 0u, in.size(), ran ? out.size() : 0u, ms,
+	             validation, messages.empty() ? "" : "; optimizer: ", messages.c_str());
+	return use;
+}
+
+bool ValidateShaderSpirv(const char* label, uint64_t shader_hash,
                          const std::vector<uint32_t>& spirv) {
 	if (!Config::ShaderValidationEnabled()) {
 		return true;
@@ -1568,7 +2049,7 @@ bool SlowGraphicsPipelineListed(uint64_t vs_hash, uint64_t ps_hash); // shaders.
 // pipeline on the GPU thread, as before) and how long a draw waits for a new one
 // (KYTY_PIPELINE_WAIT_MS, default 20) before it is skipped.
 static const bool g_async_pipelines = [] {
-	const char* value = std::getenv("KYTY_ASYNC_PIPELINES");
+	const char* value = KYTY_ENV("KYTY_ASYNC_PIPELINES");
 	return value == nullptr || value[0] != '0';
 }();
 // Pipelines whose stages are this small (SPIR-V words, all stages; KYTY_PIPELINE_SYNC_WORDS)
@@ -1576,11 +2057,11 @@ static const bool g_async_pipelines = [] {
 // draw is lost for good when the game draws it once into a cached layer: the title's UI drew its
 // WOLVERINE logo once, during the cold-start compile backlog, and the logo stayed missing.
 static const uint64_t g_pipeline_sync_words = [] {
-	const char* value = std::getenv("KYTY_PIPELINE_SYNC_WORDS");
+	const char* value = KYTY_ENV("KYTY_PIPELINE_SYNC_WORDS");
 	return value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {12000};
 }();
 static const bool g_dynamic_raster_state = [] {
-	const char* value = std::getenv("KYTY_DYNAMIC_RASTER_STATE");
+	const char* value = KYTY_ENV("KYTY_DYNAMIC_RASTER_STATE");
 	return value == nullptr || value[0] != '0';
 }();
 
@@ -1681,11 +2162,11 @@ bool PipelineCache::PlanUserDataReads(const ShaderRecompiler::IR::ResourceSnapsh
 // starts the title's frosted panels lost their blur (PS 0x09161b28ae4039bb, 80k words) and
 // showed as dark boxes.
 static const uint64_t g_pipeline_sync_ui_vs_words = [] {
-	const char* value = std::getenv("KYTY_PIPELINE_SYNC_UI_VS_WORDS");
+	const char* value = KYTY_ENV("KYTY_PIPELINE_SYNC_UI_VS_WORDS");
 	return value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {8000};
 }();
 static const std::chrono::milliseconds g_pipeline_wait = [] {
-	const char* value = std::getenv("KYTY_PIPELINE_WAIT_MS");
+	const char* value = KYTY_ENV("KYTY_PIPELINE_WAIT_MS");
 	return std::chrono::milliseconds(value != nullptr ? std::strtoul(value, nullptr, 10) : 20u);
 }();
 
@@ -1801,6 +2282,7 @@ public:
 private:
 	void Run() {
 		KYTY_PROFILER_THREAD("PipelineCompiler");
+		Libs::Graphics::HeapOwnThread(); // w258
 		for (;;) {
 			std::shared_ptr<PendingGraphicsPipeline> job;
 			{
@@ -1853,7 +2335,7 @@ private:
 // draws, which a game may draw once, translate at once, as their pipelines compile at once.
 // Compute always translates at once: a skipped dispatch can leave data unwritten.
 static const bool g_async_translation = [] {
-	const char* value = std::getenv("KYTY_ASYNC_TRANSLATION");
+	const char* value = KYTY_ENV("KYTY_ASYNC_TRANSLATION");
 	return value == nullptr || value[0] != '0';
 }();
 
@@ -1863,10 +2345,75 @@ struct TranslationJob {
 	std::vector<uint32_t>                user_data;
 	ShaderVertexInputInfo                vertex {};
 	ShaderPixelInputInfo                 pixel {};
+	ShaderComputeInputInfo               compute {};
+	// w51: a callable split's generation translated here: its split, with the targets' code owned.
+	ShaderRecompiler::IR::RtSplitInput   rt_split;
+	std::vector<std::vector<uint32_t>>   rt_codes;
 	ShaderRecompiler::CompileOptions     options;
 	ShaderRecompiler::TranslateResult    result;
 	std::chrono::steady_clock::time_point queued;
+	std::chrono::steady_clock::time_point finished; // w202: written before `done`
 	std::atomic<bool>                    done {false};
+	// w55: work run on the worker instead of the translation (the compile of a translation done).
+	std::function<void()>                work;
+	bool                                 rt_async = false; // w55: a callable split's generation
+	bool                                 compiled = false; // w55: the work above ran (not a translation)
+	bool                                 fatal    = false; // w177: the translation hit a fatal error
+	// w208: of a callable split's generation, made here after the translation (KYTY_RT_WORKER_PLAN=0: on the GPU thread).
+	std::optional<ShaderRecompiler::IR::ResourcePlan> plan;
+	bool                                 uses_clock = false;
+	bool                                 kept       = false; // w251: its first use failed; uses_clock is known, the plan is in the entry
+};
+
+// w251: KYTY_RT_KEEP_TRANSLATION=0: a translation whose first use fails is dropped and made again, as before.
+static bool RtKeepTranslation() {
+	static const bool on = [] {
+		const char* value = KYTY_ENV("KYTY_RT_KEEP_TRANSLATION");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on;
+}
+
+// w250: where a callable split's lookup spends its time on the GPU thread, when it takes 8 ms or more ([rt-swap]).
+// w254: and how much of it the thread really ran (cycles) and spent in new/delete (allocStats.cpp): a wait or a crowded heap
+// shows as a step that is slow for no reason of its own.
+struct RtSwapTimer {
+	using Clock = std::chrono::steady_clock;
+	uint64_t tsc_start = 0, cycles_start = 0;
+	void Begin(bool rt) {
+		on = rt;
+		if (!on) return;
+		HeapWatchBegin();
+		tsc_start    = __rdtsc();
+		cycles_start = ThreadCyclesNow();
+	}
+	bool              on   = false;
+	uint64_t          hash = 0;
+	Clock::time_point start = Clock::now(), last = start;
+	std::string       text;
+	void Mark(const char* what) {
+		if (!on) return;
+		const auto now = Clock::now();
+		const auto ms  = std::chrono::duration<double, std::milli>(now - last).count();
+		last           = now;
+		if (ms >= 0.5) {
+			char part[96];
+			std::snprintf(part, sizeof(part), " %s %.1f,", what, ms);
+			text += part;
+		}
+	}
+	~RtSwapTimer() {
+		if (!on) return;
+		const auto watch = HeapWatchEnd();
+		const auto ms    = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+		if (ms < 8.0) return;
+		const double ticks  = static_cast<double>(__rdtsc() - tsc_start);
+		const double per_ms = ticks > 0.0 ? ticks / ms : 1.0;
+		const double ran    = static_cast<double>(ThreadCyclesNow() - cycles_start) / per_ms;
+		Mark("end");
+		std::fprintf(stderr, "[rt-swap] %016llx %.1f ms:%s ran %.1f ms, new/delete %.1f ms in %llu calls (worst %.2f ms)\n", static_cast<unsigned long long>(hash), ms, text.c_str(),
+		             ran, static_cast<double>(watch.ticks) / per_ms, static_cast<unsigned long long>(watch.calls), static_cast<double>(watch.worst) / per_ms);
+	}
 };
 
 class TranslationWorkers {
@@ -1896,31 +2443,74 @@ public:
 		}
 		m_work.notify_one();
 	}
+	// w251: the last owner of something big gives it to a worker to free: a ray tracing shader's translation or
+	// compile holds millions of small blocks, and freeing them stopped the GPU thread for 100-360 ms.
+	// KYTY_FREE_ON_WORKER=0: freed where it is, as before.
+	void Drop(std::shared_ptr<void> owned) {
+		static const bool on = [] {
+			const char* value = KYTY_ENV("KYTY_FREE_ON_WORKER");
+			return value == nullptr || value[0] != '0';
+		}();
+		if (!on || owned == nullptr) return;
+		auto job  = std::make_shared<TranslationJob>();
+		job->work = [held = std::move(owned)]() mutable { held.reset(); };
+		Submit(std::move(job));
+	}
 
 private:
 	void Run() {
 		KYTY_PROFILER_THREAD("ShaderTranslator");
+		Libs::Graphics::HeapOwnThread(); // w258
 		for (;;) {
 			std::shared_ptr<TranslationJob> job;
 			{
 				std::unique_lock lock(m_mutex);
-				m_work.wait(lock, [this] { return m_stopped || !m_queue.empty(); });
+				// w255: an idle worker gives free memory back every 5 s (one of them: the others wait on).
+				while (!m_work.wait_for(lock, std::chrono::seconds(5), [this] { return m_stopped || !m_queue.empty(); })) {
+					const auto now = std::chrono::steady_clock::now();
+					if (now - m_collected < std::chrono::seconds(5)) continue;
+					m_collected       = now;
+					const bool report = ++m_collects % 12u == 0;
+					lock.unlock();
+					HeapCollect();
+					if (report) HeapReport();
+					lock.lock();
+				}
 				if (m_queue.empty()) {
 					return;
 				}
 				job = std::move(m_queue.front());
 				m_queue.pop_front();
 			}
-			job->result = TimedTranslate(job->code, job->options);
+			if (job->work) {
+				auto work = std::move(job->work); // (its captures may hold the job)
+				job->work = nullptr;
+				work();
+			} else {
+				job->result = PlayTranslate(job->code, job->options, job->fatal);
+				static const bool worker_plan = [] {
+					const char* value = KYTY_ENV("KYTY_RT_WORKER_PLAN");
+					return value == nullptr || value[0] != '0';
+				}();
+				if (worker_plan && job->rt_async && !job->fatal && !job->result.unsupported) { // w208
+					job->uses_clock = UsesShaderClock(job->result.program);
+					job->plan.emplace(ShaderRecompiler::IR::ExtractResourcePlan(job->result.program));
+				}
+			}
+			job->finished = std::chrono::steady_clock::now();
 			job->done.store(true, std::memory_order_release);
+			job.reset();
+			HeapCollect(); // w255: what the job used
 		}
 	}
 
 	std::mutex                                  m_mutex;
 	std::condition_variable                     m_work;
 	std::deque<std::shared_ptr<TranslationJob>> m_queue;
-	std::vector<std::thread>                    m_threads;
 	bool                                        m_stopped = false;
+	std::chrono::steady_clock::time_point       m_collected {}; // w255
+	uint32_t                                    m_collects = 0;
+	std::vector<std::thread>                    m_threads;
 };
 
 // Vertex and pixel SRT refresh in parallel (plan.md P10, after Jetsku's draw-prep S3, c7c4da45).
@@ -1936,7 +2526,7 @@ private:
 // than the walk it saved (Tracy, 2026-10-07). KYTY_STAGE_PREP_PARALLEL=1 turns it on;
 // KYTY_STAGE_PREP_VERIFY=1 repeats each parallel walk on the exact path and logs differences.
 static const bool g_stage_prep_parallel = [] {
-	const char* value = std::getenv("KYTY_STAGE_PREP_PARALLEL");
+	const char* value = KYTY_ENV("KYTY_STAGE_PREP_PARALLEL");
 	return value != nullptr && value[0] == '1';
 }();
 
@@ -1953,7 +2543,7 @@ public:
 	using Job = void (*)(void* context);
 
 	StagePrepWorker() {
-		const char* spin = std::getenv("KYTY_STAGE_PREP_SPIN_US");
+		const char* spin = KYTY_ENV("KYTY_STAGE_PREP_SPIN_US");
 		m_spin           = std::chrono::microseconds(spin != nullptr ? std::atoi(spin) : 250);
 		m_thread         = std::thread([this] { Run(); });
 	}
@@ -2113,7 +2703,7 @@ std::atomic<uint32_t>        g_warm_twin_records {0}; // pixel records read only
 // KYTY_COMPUTE_WARM=0: compute pipelines are not warmed (with or without GPL).
 bool ComputeWarmEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_COMPUTE_WARM");
+		const char* value = KYTY_ENV("KYTY_COMPUTE_WARM");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled && g_warm_graphics != nullptr && g_warm_main_cache != nullptr;
@@ -2121,7 +2711,7 @@ bool ComputeWarmEnabled() {
 
 bool GplWarmEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_GPL_WARM");
+		const char* value = KYTY_ENV("KYTY_GPL_WARM");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled && g_warm_graphics != nullptr && g_warm_graphics->graphics_pipeline_library_enabled;
@@ -2169,7 +2759,7 @@ void GplWarmLoad() {
 		std::fclose(in);
 	}
 	// KYTY_GPL_WARM_RESET=1: the record is ignored and started over (diagnosis).
-	if (const char* reset = std::getenv("KYTY_GPL_WARM_RESET"); reset != nullptr && reset[0] == '1') {
+	if (const char* reset = KYTY_ENV("KYTY_GPL_WARM_RESET"); reset != nullptr && reset[0] == '1') {
 		g_warmed.clear();
 		if (std::FILE* trunc = std::fopen(Common::PathToString(path).c_str(), "wb"); trunc != nullptr) {
 			std::fclose(trunc);
@@ -2299,6 +2889,11 @@ void GplWarmTwinLibrary(ShaderType stage, std::span<const uint32_t> spirv,
 	uint32_t              loads  = 0;
 	if (!StripBufferCoherent(spirv, plain, arrays, loads)) {
 		return;
+	}
+	if (PopsSinkListed(program.shader_hash)) { // w223: as AddPermutation
+		std::vector<uint32_t> sunk;
+		std::string           why;
+		if (SinkPixelInterlock(plain, sunk, why)) plain = std::move(sunk);
 	}
 	bool miss = false;
 	if (GplWarmLibrary(*g_warm_graphics, g_warm_cache, stage, plain, program, keep, &miss)) {
@@ -2459,13 +3054,13 @@ void GplWarmSetCachesComplete(bool complete) {
 }
 
 uint32_t GplWarmThreads() {
-	if (const char* value = std::getenv("KYTY_GPL_WARM_THREADS"); value != nullptr) {
+	if (const char* value = KYTY_ENV("KYTY_GPL_WARM_THREADS"); value != nullptr) {
 		return static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
 	}
 	// The game waits for it at startup (KYTY_GPL_WARM_WAIT, graphicsRun.cpp): every core but two;
 	// in the background while the game runs: half.
 	const uint32_t cores = std::max(2u, std::thread::hardware_concurrency());
-	const char*    wait  = std::getenv("KYTY_GPL_WARM_WAIT");
+	const char*    wait  = KYTY_ENV("KYTY_GPL_WARM_WAIT");
 	return wait != nullptr && wait[0] == '0' ? std::max(1u, cores / 2u) : std::max(1u, cores - 2u);
 }
 
@@ -2526,7 +3121,7 @@ Prefetcher& Prefetch() {
 // workers are then as in v438h: graphics permutations, for their libraries).
 bool GplPrefetchRecordsEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_PREFETCH_RECORDS");
+		const char* value = KYTY_ENV("KYTY_PREFETCH_RECORDS");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -2635,7 +3230,7 @@ bool GplPrefetchLoadRecord(const std::filesystem::path& directory, const Prefetc
 // file cache by now, which is most of what the read cost).
 void GplPrefetchKeep(const PrefetchItem& item, std::vector<uint8_t>&& file) {
 	static const uint64_t cap = [] {
-		const char* value = std::getenv("KYTY_PREFETCH_KEEP_MB");
+		const char* value = KYTY_ENV("KYTY_PREFETCH_KEEP_MB");
 		return (value != nullptr ? std::strtoull(value, nullptr, 10) : 256ull) << 20u;
 	}();
 	if (!GplPrefetchRecordsEnabled() || file.size() > cap) {
@@ -2766,7 +3361,7 @@ void GplPrefetchWork() {
 
 bool GplPrefetchEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_GPL_PREFETCH");
+		const char* value = KYTY_ENV("KYTY_GPL_PREFETCH");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled && GplWarmEnabled();
@@ -2826,7 +3421,7 @@ void GplPrefetchRequest(uint64_t shader_hash) {
 			// They run ahead of the GPU thread's draw: normal priority, a few threads (the work is
 			// a record read and a driver-cache hit per library). KYTY_GPL_PREFETCH_THREADS=<n>.
 			uint32_t count = std::clamp(std::thread::hardware_concurrency() / 6u, 2u, 4u);
-			if (const char* value = std::getenv("KYTY_GPL_PREFETCH_THREADS"); value != nullptr) {
+			if (const char* value = KYTY_ENV("KYTY_GPL_PREFETCH_THREADS"); value != nullptr) {
 				count = std::clamp(static_cast<uint32_t>(std::strtoul(value, nullptr, 10)), 1u, 16u);
 			}
 			for (uint32_t i = 0; i < count; i++) {
@@ -2897,6 +3492,9 @@ struct PipelineCache::ProgramCache {
 		uint64_t plan_fingerprint = 0;
 		// KYTY_MULTI_DRAW_REPLAY: the plan's user-data reads are registered (NotePlanUserDataReads).
 		bool plan_reads_noted = false;
+		// R2 (KYTY_ITEM_PLAN_CHECK): the permutation the GPU thread last used, for the scanner's plan.
+		// Permutations live in a deque and are never removed while running, so the pointer stays valid.
+		std::atomic<const Permutation*> published_permutation {nullptr};
 	};
 
 	struct ProgramKeyHash {
@@ -2936,6 +3534,171 @@ struct PipelineCache::ProgramCache {
 		        .program           = std::move(result.program).TakeCompiledInfo(),
 		        .rt_callable_spirv   = std::move(result.rt_callable_spirv),
 		        .rt_callable_records = std::move(result.rt_callable_records)};
+	}
+
+	// v443: a callable's module, made once per session for its words (an older generation, or another
+	// split that calls the same target, made it before: validated, checked and made then). w55: also
+	// called on a translation worker (PrepareRtOnWorker), so the GPU thread finds every module made.
+	vk::ShaderModule MakeRtCallableModule(const char* stage_name, const ShaderRecompiler::CompileOptions& options,
+	                                      size_t index, uint64_t target, const std::vector<uint32_t>& callable,
+	                                      const ShaderRecompiler::IR::CompiledShaderInfo& program, bool& made) {
+		made              = false;
+		const auto digest = XXH3_128bits(callable.data(), callable.size() * sizeof(uint32_t));
+		{
+			std::lock_guard lock(g_rt_modules_mutex);
+			if (const auto known = g_rt_modules.find(digest.low64);
+			    known != g_rt_modules.end() && known->second.check == digest.high64 &&
+			    known->second.words == callable.size()) {
+				return known->second.module;
+			}
+		}
+		const auto label = fmt::format("{}_rc{}", stage_name, index);
+		if (!ValidateShaderSpirv(options.dump_label, options.shader_hash, callable)) {
+			DumpShaderSpirv(label.c_str(), options.shader_hash, callable);
+			EXIT("%s failed hash=0x%016" PRIx64 ": callable %zu SPIR-V validation failed\n",
+			     options.dump_label, options.shader_hash, index);
+		}
+		DumpShaderSpirv(label.c_str(), options.shader_hash, callable);
+		CheckSpirvBindings(options.shader_hash, label.c_str(), callable, program);
+		const auto callable_module = CompileSPV(callable, device);
+		EXIT_IF(callable_module == nullptr);
+		{
+			std::lock_guard lock(g_rt_modules_mutex);
+			const auto [slot, inserted] = g_rt_modules.try_emplace(
+			    digest.low64, RtModuleEntry {callable_module, digest.high64, callable.size()});
+			if (!inserted) {
+				if (slot->second.check == digest.high64 && slot->second.words == callable.size()) {
+					// Made by the other thread meanwhile: its module is the one.
+					device.destroyShaderModule(callable_module);
+					return slot->second.module;
+				}
+				slot->second = RtModuleEntry {callable_module, digest.high64, callable.size()};
+			}
+		}
+		PipelineRecipe::RegisterModule(callable_module, callable, false); // its hash keys its library
+		// v443m: a callable is named by its guest code address under 0xca11 ([aftermath-map]
+		// ... -> guest ca11<address>), so a crash dump (KYTY_AFTERMATH_DLL) says which callable
+		// faulted, not only which split. A module shared by several splits has one name.
+		Aftermath::NoteShader((uint64_t {0xca11} << 48u) | (target & 0xffffffffffffull), callable.data(),
+		                      callable.size());
+		made = true;
+		return callable_module;
+	}
+
+	// w256: what AddPermutation needs of a generation, made on the worker: the ray generation's module (up to 3 MB of SPIR-V),
+	// the callables' modules in order and their code hashes (8-17 ms of the GPU thread at every rebuild).
+	// KYTY_RT_PREPARE_MODULE=0: there, as before.
+	struct RtPrepared {
+		vk::Device                    device;
+		vk::ShaderModule              module = nullptr; // destroyed with this when nobody took it
+		std::vector<vk::ShaderModule> callables;
+		std::vector<uint32_t>         code_hashes;
+		bool                          ready = false;
+		RtPrepared() = default;
+		RtPrepared(const RtPrepared&)            = delete;
+		RtPrepared& operator=(const RtPrepared&) = delete;
+		~RtPrepared() {
+			if (module) device.destroyShaderModule(module);
+		}
+	};
+
+	// w55: on the worker, after its compile: the ray generation validated (AddPermutation then skips
+	// that) and every callable's module made (AddPermutation then finds them made before).
+	void PrepareRtOnWorker(const ShaderRecompiler::CompileOptions& options, const Compiled& compiled,
+	                       size_t& made, RtPrepared& prepared) {
+		made       = 0;
+		bool valid = false;
+		if (ValidateShaderSpirv(options.dump_label, options.shader_hash, compiled.spirv)) {
+			valid = true;
+			CheckSpirvBindings(options.shader_hash, "cs", compiled.spirv, compiled.program);
+			NoteWorkerValidated(compiled.spirv);
+		}
+		if (options.rt_split == nullptr || compiled.rt_callable_spirv.size() != options.rt_split->targets.size()) {
+			return;
+		}
+		for (size_t index = 0; index < compiled.rt_callable_spirv.size(); index++) {
+			bool new_module = false;
+			prepared.callables.push_back(MakeRtCallableModule("cs", options, index, options.rt_split->targets[index].address,
+			                                                  compiled.rt_callable_spirv[index], compiled.program, new_module));
+			made += new_module ? 1u : 0u;
+		}
+		static const bool prepare = [] {
+			const char* value = KYTY_ENV("KYTY_RT_PREPARE_MODULE");
+			return value == nullptr || value[0] != '0';
+		}();
+		if (!prepare || !valid || prepared.callables.empty() || SpvOptListed(options.shader_hash)) return;
+		prepared.code_hashes.reserve(options.rt_split->targets.size());
+		for (const auto& target: options.rt_split->targets) {
+			prepared.code_hashes.push_back(ShaderRecompiler::IR::RtCodeHash(target.code));
+		}
+		prepared.device = device;
+		prepared.module = CompileSPV(compiled.spirv, device);
+		Aftermath::NoteShader(options.shader_hash, compiled.spirv.data(), compiled.spirv.size());
+		prepared.ready = static_cast<bool>(prepared.module);
+	}
+
+	// w55: a callable split's generation compiled on a translation worker (RtAsyncCompile).
+	struct RtCompileState {
+		std::shared_ptr<TranslationJob>              job; // owns what job->options points to
+		ShaderRecompiler::TranslateResult            translated;
+		ShaderRecompiler::IR::ResourceSpecialization specialization;
+		uint32_t                                     cursor = 0;
+		Compiled                                     compiled;
+		RtPrepared                                   prepared; // w256
+	};
+	std::unordered_map<ProgramKey, std::shared_ptr<RtCompileState>, ProgramKeyHash> rt_compiling;
+
+	// w202 (Mac, 12-25: "it didn't flush the old data"): a finished translation waits under its key, and a callable
+	// split's key names its targets. When a target was found meanwhile, the game asks for the new list and never for the
+	// old one: every outdated generation stayed for the session with the instructions of ~200 callables (the heap went
+	// from 0.8 to 4 GB in 10 minutes of play). One nobody took KYTY_TRANSLATION_KEEP_S seconds after it was done (60;
+	// 0: never) goes; asked for again, it is made again. Freed on a worker: millions of small blocks.
+	// w208: the job a callable split's lookup waits for, by its fast key (weak: DropUncollected owns the clean-up).
+	std::unordered_map<uint64_t, std::weak_ptr<TranslationJob>> rt_waiting;
+	uint64_t                              uncollected_dropped = 0;
+	std::chrono::steady_clock::time_point uncollected_checked {};
+	void DropUncollected() {
+		static const int64_t keep_s = [] {
+			const char* value = KYTY_ENV("KYTY_TRANSLATION_KEEP_S");
+			return value != nullptr ? static_cast<int64_t>(std::atoi(value)) : int64_t {60};
+		}();
+		const auto now = std::chrono::steady_clock::now();
+		if (translators == nullptr || now - uncollected_checked < std::chrono::seconds(5)) {
+			return;
+		}
+		uncollected_checked = now;
+		auto   old     = std::make_shared<std::vector<std::shared_ptr<void>>>();
+		size_t waiting = 0, dropped = 0;
+		for (auto it = translating.begin(); it != translating.end();) {
+			if (!it->second->done.load(std::memory_order_acquire)) {
+				++it;
+				continue;
+			}
+			waiting++;
+			if (keep_s <= 0 || now - it->second->finished < std::chrono::seconds(keep_s) || it->first == lookup_key) {
+				++it;
+				continue;
+			}
+			if (const auto state = rt_compiling.find(it->first); state != rt_compiling.end()) {
+				old->push_back(std::move(state->second));
+				rt_compiling.erase(state);
+			}
+			old->push_back(std::move(it->second));
+			it = translating.erase(it);
+			dropped++;
+		}
+		static size_t reported = 0;
+		if (dropped != 0 || waiting > reported + 4) {
+			reported = waiting;
+			uncollected_dropped += dropped;
+			std::fprintf(stderr, "[uncollected] finished translations nobody took: %zu there, %zu dropped now, %llu in all; %zu in work or waiting\n",
+			             waiting, dropped, static_cast<unsigned long long>(uncollected_dropped), translating.size());
+		}
+		if (dropped != 0) {
+			auto job  = std::make_shared<TranslationJob>();
+			job->work = [old] { old->clear(); };
+			translators->Submit(std::move(job));
+		}
 	}
 
 	// v296: every set-0 binding the SPIR-V declares must be one the program's bindings put in the
@@ -3085,27 +3848,42 @@ struct PipelineCache::ProgramCache {
 	                             InputInfo& input_info, uint32_t& push_data_cursor,
 	                             const ShaderRecompiler::IR::ResourceSpecialization* module_specialization = nullptr,
 	                             const std::vector<std::vector<uint32_t>>*           rt_callable_spirv = nullptr,
-	                             const std::vector<std::vector<uint32_t>>*           rt_callable_records = nullptr) {
+	                             const std::vector<std::vector<uint32_t>>*           rt_callable_records = nullptr,
+	                             RtPrepared*                                         prepared = nullptr) {
 		const CpuCost::Phase cpu_phase_("Program::AddPermutation");
+		if (prepared != nullptr && (!prepared->ready || rt_callable_spirv == nullptr || prepared->callables.size() != rt_callable_spirv->size())) {
+			prepared = nullptr; // w256
+		}
 		Profiler::Phases phases;
 		phases.SetText("%s 0x%016" PRIx64, stage_name, options.shader_hash);
 		KYTY_PROFILER_PHASE(phases, "Shader: SPIR-V validate", profiler::colors::Blue300);
-		if (!ValidateShaderSpirv(options.dump_label, options.shader_hash, spirv)) {
+		// w55: a callable split's generation compiled on a worker was validated and checked there.
+		const bool checked_on_worker = prepared != nullptr || (rt_callable_spirv != nullptr && WorkerValidated(spirv));
+		if (!checked_on_worker && !ValidateShaderSpirv(options.dump_label, options.shader_hash, spirv)) {
 			DumpShaderSpirv(stage_name, options.shader_hash, spirv);
 			EXIT("%s failed hash=0x%016" PRIx64 ": SPIR-V validation failed\n", options.dump_label,
 			     options.shader_hash);
 		}
 		DumpShaderSpirv(stage_name, options.shader_hash, spirv);
 
-		CheckSpirvBindings(options.shader_hash, stage_name, spirv, program);
+		if (!checked_on_worker) {
+			CheckSpirvBindings(options.shader_hash, stage_name, spirv, program);
+		}
 		KYTY_PROFILER_PHASE(phases, "Shader: module create", profiler::colors::Blue300);
-		const auto module = CompileSPV(spirv, device);
+		// v465 (KYTY_SPV_OPT_HASHES): the listed compute shaders' module from optimised SPIR-V.
+		const std::vector<uint32_t>* module_spirv = &spirv;
+		std::vector<uint32_t>        optimized_spirv;
+		if (options.stage == ShaderType::Compute && SpvOptListed(options.shader_hash) &&
+		    SpvOptimize(options.dump_label, options.shader_hash, spirv, optimized_spirv)) {
+			module_spirv = &optimized_spirv;
+		}
+		const auto module = prepared != nullptr ? std::exchange(prepared->module, vk::ShaderModule {}) : CompileSPV(*module_spirv, device);
 		EXIT_IF(module == nullptr);
-		PipelineRecipe::RegisterModule(module, spirv, options.stage != ShaderType::Compute);
+		PipelineRecipe::RegisterModule(module, *module_spirv, options.stage != ShaderType::Compute);
 		if (options.stage != ShaderType::Compute) {
 			RegisterBindlessSet3Twin(device, module, spirv);
 		}
-		Aftermath::NoteShader(options.shader_hash, spirv.data(), spirv.size());
+		if (prepared == nullptr) Aftermath::NoteShader(options.shader_hash, spirv.data(), spirv.size());
 		// KYTY_POPS_NOINTERLOCK=1 (v438zh): a pixel shader with a fragment interlock also gets a
 		// twin module without it, from the same SPIR-V (StripPixelInterlock). Registered by its own
 		// SPIR-V hash like any module, so linked pipelines share its fragment library; its
@@ -3150,12 +3928,43 @@ struct PipelineCache::ProgramCache {
 		// (pipelineCache.h). [pops-buffers]: each twin made, and why one was not.
 		vk::ShaderModule plain_buffers_module = nullptr;
 		if (options.stage == ShaderType::Pixel && PopsPlainBuffersEnabled()) {
-			const bool writes = !PopsPlainBuffersProgram(program); // the test the warm-up uses (v438zk)
+			// KYTY_POPS_PLAIN_FORCE=<hash>[,<hash>...] (v451, MEASUREMENT ONLY: the picture may be
+			// wrong): these pixel shaders get the plain-buffer twin although they write a buffer, to
+			// time what Coherent costs them before an exact per-array version is built.
+			const bool forced_images = PopsForceListed("KYTY_POPS_IMAGES_FORCE", options.shader_hash);
+			const bool forced = forced_images || PopsForceListed("KYTY_POPS_PLAIN_FORCE", options.shader_hash);
+			const bool writes = !forced && !PopsPlainBuffersProgram(program); // the test the warm-up uses (v438zk)
 			std::vector<uint32_t> plain;
 			uint32_t              arrays = 0;
 			uint32_t              loads  = 0;
-			const bool            made   = !writes && StripBufferCoherent(spirv, plain, arrays, loads) &&
+			const bool            made   = !writes && StripBufferCoherent(spirv, plain, arrays, loads, forced, forced_images) &&
 			                               ValidateShaderSpirv(options.dump_label, options.shader_hash, plain);
+			static const bool drop_original = KYTY_ENV("KYTY_POPS_DROP_ORIGINAL") != nullptr;
+			if (made && PopsSinkListed(options.shader_hash)) { // w223
+				std::vector<uint32_t> sunk;
+				std::string           why;
+				const bool            done = SinkPixelInterlock(plain, sunk, why) && ValidateShaderSpirv(options.dump_label, options.shader_hash, sunk);
+				std::fprintf(stderr, "[pops-sink] ps=%016" PRIx64 ": %s%s\n", options.shader_hash, done ? "" : "not done: ", why.c_str());
+				if (done) {
+					if (drop_original && no_interlock_module == nullptr && PopsForceListed("KYTY_POPS_DROP", options.shader_hash)) {
+						no_interlock_module = CompileSPV(plain, device);
+						PipelineRecipe::RegisterModule(no_interlock_module, plain, false);
+						RegisterBindlessSet3Twin(device, no_interlock_module, plain);
+					}
+					plain = std::move(sunk);
+				}
+			}
+			if (made && !drop_original && no_interlock_module == nullptr && PopsForceListed("KYTY_POPS_DROP", options.shader_hash)) { // w222
+				std::vector<uint32_t> bare;
+				uint32_t              bare_removed = 0;
+				if (StripPixelInterlock(plain, bare, no_interlock_flags, bare_removed) &&
+				    ValidateShaderSpirv(options.dump_label, options.shader_hash, bare)) {
+					no_interlock_module = CompileSPV(bare, device);
+					PipelineRecipe::RegisterModule(no_interlock_module, bare, false);
+					RegisterBindlessSet3Twin(device, no_interlock_module, bare);
+					std::fprintf(stderr, "[pops-drop] ps=%016" PRIx64 ": twin without the interlock made (%u removed)\n", options.shader_hash, bare_removed);
+				}
+			}
 			if (made) {
 				plain_buffers_module = CompileSPV(plain, device);
 				EXIT_IF(plain_buffers_module == nullptr);
@@ -3172,13 +3981,23 @@ struct PipelineCache::ProgramCache {
 				if (made) {
 					std::fprintf(stderr,
 					             "[pops-buffers] ps=%016" PRIx64 ": twin module made (Coherent removed from %u buffer "
-					             "array%s, %u loads through them)\n",
-					             options.shader_hash, arrays, arrays == 1 ? "" : "s", loads);
+					             "array%s, %u loads through them)%s\n",
+					             options.shader_hash, arrays, arrays == 1 ? "" : "s", loads,
+					             forced_images ? " FORCED, images too (KYTY_POPS_IMAGES_FORCE)" : forced ? " FORCED (KYTY_POPS_PLAIN_FORCE)" : "");
 				} else {
-					std::fprintf(stderr, "[pops-buffers] ps=%016" PRIx64 ": no twin (%s)\n", options.shader_hash,
+					uint32_t written = 0, atomic = 0;
+					for (const auto& buffer: program.info.buffers) {
+						written += buffer.written ? 1u : 0u;
+						atomic += buffer.atomic ? 1u : 0u;
+					}
+					std::fprintf(stderr,
+					             "[pops-buffers] ps=%016" PRIx64 ": no twin (%s) [buffers %zu, written %u, atomic %u, "
+					             "address writes %d]\n",
+					             options.shader_hash,
 					             writes ? "the program writes a buffer or an address"
 					                    : "its SPIR-V stores to a buffer, polls memory, has no Coherent buffer "
-					                      "array or failed validation");
+					                      "array or failed validation",
+					             program.info.buffers.size(), written, atomic, program.has_address_writes ? 1 : 0);
 				}
 			}
 		}
@@ -3189,8 +4008,9 @@ struct PipelineCache::ProgramCache {
 			auto modules = std::make_shared<RtCallables>();
 			for (const auto& target: options.rt_split->targets) {
 				modules->targets.push_back(target.address);
-				modules->code_hashes.push_back(ShaderRecompiler::IR::RtCodeHash(target.code));
+				if (prepared == nullptr) modules->code_hashes.push_back(ShaderRecompiler::IR::RtCodeHash(target.code));
 			}
+			if (prepared != nullptr) modules->code_hashes = std::move(prepared->code_hashes);
 			modules->generation = options.rt_split->generation;
 			modules->safe_from  = options.rt_split->safe_from;
 			if (rt_callable_records != nullptr) {
@@ -3201,46 +4021,13 @@ struct PipelineCache::ProgramCache {
 				RtLayoutNote(program.bindings.rt_image_kinds);
 			}
 			size_t made = 0;
-			for (size_t index = 0; index < rt_callable_spirv->size(); index++) {
-				const auto& callable = (*rt_callable_spirv)[index];
-				// v443: a module with these words was made before (an older generation, or another
-				// split that calls the same target): validated, checked and made then.
-				const auto       digest          = XXH3_128bits(callable.data(), callable.size() * sizeof(uint32_t));
-				vk::ShaderModule callable_module = nullptr;
-				{
-					std::lock_guard lock(g_rt_modules_mutex);
-					if (const auto known = g_rt_modules.find(digest.low64);
-					    known != g_rt_modules.end() && known->second.check == digest.high64 &&
-					    known->second.words == callable.size()) {
-						callable_module = known->second.module;
-					}
-				}
-				if (callable_module != nullptr) {
-					modules->modules.push_back(callable_module);
-					continue;
-				}
-				const auto  label    = fmt::format("{}_rc{}", stage_name, index);
-				if (!ValidateShaderSpirv(options.dump_label, options.shader_hash, callable)) {
-					DumpShaderSpirv(label.c_str(), options.shader_hash, callable);
-					EXIT("%s failed hash=0x%016" PRIx64 ": callable %zu SPIR-V validation failed\n",
-					     options.dump_label, options.shader_hash, index);
-				}
-				DumpShaderSpirv(label.c_str(), options.shader_hash, callable);
-				CheckSpirvBindings(options.shader_hash, label.c_str(), callable, program);
-				callable_module = CompileSPV(callable, device);
-				EXIT_IF(callable_module == nullptr);
-				PipelineRecipe::RegisterModule(callable_module, callable, false); // its hash keys its library
-				// v443m: a callable is named by its guest code address under 0xca11 ([aftermath-map]
-				// ... -> guest ca11<address>), so a crash dump (KYTY_AFTERMATH_DLL) says which callable
-				// faulted, not only which split. A module shared by several splits has one name.
-				Aftermath::NoteShader((uint64_t {0xca11} << 48u) | (modules->targets[index] & 0xffffffffffffull),
-				                      callable.data(), callable.size());
-				{
-					std::lock_guard lock(g_rt_modules_mutex);
-					g_rt_modules.insert_or_assign(digest.low64,
-					                              RtModuleEntry {callable_module, digest.high64, callable.size()});
-				}
-				made++;
+			if (prepared != nullptr) modules->modules = std::move(prepared->callables);
+			for (size_t index = 0; prepared == nullptr && index < rt_callable_spirv->size(); index++) {
+				bool       new_module = false;
+				const auto callable_module =
+				    MakeRtCallableModule(stage_name, options, index, modules->targets[index],
+				                         (*rt_callable_spirv)[index], program, new_module);
+				made += new_module ? 1u : 0u;
 				modules->modules.push_back(callable_module);
 			}
 			std::fprintf(stderr, "[rt-callables] %016llx: ray generation %zu words, %zu callables (%zu new modules, %zu made before)\n",
@@ -3272,7 +4059,7 @@ struct PipelineCache::ProgramCache {
 		// KYTY_SHADER_DATA_STATS=1 (zero-compile plan): each new module's shader-data size, where it
 		// lives (push constants or the ShaderData storage buffer) and its descriptor count.
 		if (static const bool data_stats = [] {
-			    const char* value = std::getenv("KYTY_SHADER_DATA_STATS");
+			    const char* value = KYTY_ENV("KYTY_SHADER_DATA_STATS");
 			    return value != nullptr && value[0] == '1';
 		    }();
 		    data_stats) {
@@ -3319,7 +4106,7 @@ struct PipelineCache::ProgramCache {
 	// must match. KYTY_NULL_BUFFER_MATCH=0: exact matches only.
 	static bool NullBufferMatchEnabled() {
 		static const bool enabled = [] {
-			const char* value = std::getenv("KYTY_NULL_BUFFER_MATCH");
+			const char* value = KYTY_ENV("KYTY_NULL_BUFFER_MATCH");
 			return value == nullptr || value[0] != '0';
 		}();
 		return enabled;
@@ -3512,7 +4299,7 @@ struct PipelineCache::ProgramCache {
 		static const uint64_t sized_written = [] {
 			std::string text;
 			for (const char* name: {"KYTY_GPU_SIZED_WRITTEN", "KYTY_GPU_SIZED_WRITTEN_SHADERS"}) {
-				const char* value = std::getenv(name);
+				const char* value = Common::CachedGetenv(name);
 				text += value != nullptr ? value : "-";
 				text += ';';
 			}
@@ -3618,7 +4405,7 @@ struct PipelineCache::ProgramCache {
 		auto& floor = Common::FloorStats::Get();
 		Common::FloorStats::Add(floor.expand_ns, ns);
 		static const double bar_ms = [] {
-			const char* value = std::getenv("KYTY_EXPAND_SLOW_MS");
+			const char* value = KYTY_ENV("KYTY_EXPAND_SLOW_MS");
 			return value != nullptr ? std::strtod(value, nullptr) : 5.0;
 		}();
 		const double ms = static_cast<double>(ns) * 1e-6;
@@ -3651,6 +4438,7 @@ struct PipelineCache::ProgramCache {
 	ShaderProgram Get(const ShaderParams& params, InputInfo& input_info,
 	                  uint32_t& push_data_cursor) {
 		const CpuCost::Phase cpu_phase_("ProgramCache::Get");
+		RtSwapTimer rt_swap_; // w250 (first, so it ends after everything below was freed)
 		ShaderType stage;
 		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
 			stage = input_info.logical_stage;
@@ -3669,10 +4457,12 @@ struct PipelineCache::ProgramCache {
 			return ShaderProgram {};
 		}
 		const auto user_data = std::span(params.user_data).first(params.user_data_count);
+		rt_swap_.hash = params.hash;
 		// v440 M3 (KYTY_RT_CALLABLES): a ray-tracing shader on the ray-tracing pipeline leaves the
 		// shader disk cache and the ledger alone: its modules are made in each session, and what
 		// earlier sessions recorded of its compute form (refusals, skips) does not apply to it.
 		const bool rt_callables = stage == ShaderType::Compute && RtCallablesFor(params.hash);
+		rt_swap_.Begin(rt_callables);
 		// v446h: an A/B translation variant stays out of both too (its ShaderInfo flag is not on disk).
 		const bool variant = input_info.translation_variant != 0u;
 		ShaderDiskCache::Store* const disk   = rt_callables || variant ? nullptr : this->disk.get();
@@ -3686,12 +4476,61 @@ struct PipelineCache::ProgramCache {
 		std::string                                rt_split_reason;
 		const auto rt_key_from_split = [&]() {
 			if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-				rt_split_done = ShaderRecompiler::Decoder::SplitShaderCalls(
-				    params.code, params.Base(), user_data,
-				    [](uint64_t address, std::span<uint32_t> words) {
-					    return ReadShaderGuestMemoryRaw(nullptr, address, words);
-				    },
-				    input_info.wave_size, rt_split_code, rt_split_reason);
+				// w53: the split (reading every call target's code from guest memory: ~50 ms for e6d76d24
+				// with 200 targets) is reused for KYTY_RT_SPLIT_REUSE_MS (default 1000) by shader, code
+				// address and wave size: while a generation translates or its pipeline builds, no program
+				// is found and every dispatch split again (the title froze at 6 fps).
+				struct SplitMemo {
+					std::chrono::steady_clock::time_point     at;
+					bool                                      done = false;
+					ShaderRecompiler::Decoder::ShaderCallSplit split;
+					std::string                               reason;
+				};
+				static std::mutex                                  split_memo_mutex;
+				static std::unordered_map<uint64_t, SplitMemo>     split_memo;
+				static const auto split_reuse = std::chrono::milliseconds([] {
+					if (Common::RtSwitch::Never()) return 3'600'000ul; // w260: it only has to exist
+					const char* value = KYTY_ENV("KYTY_RT_SPLIT_REUSE_MS");
+					return value != nullptr ? std::strtoul(value, nullptr, 10) : 1000ul;
+				}());
+				const uint64_t memo_key = params.hash ^ params.Base() ^ (uint64_t {input_info.wave_size} << 56u) ^
+				                          (static_cast<uint64_t>(params.code.size()) << 32u);
+				const auto     memo_now = std::chrono::steady_clock::now();
+				bool           reused   = false;
+				if (split_reuse.count() != 0) {
+					std::lock_guard lock(split_memo_mutex);
+					if (const auto it = split_memo.find(memo_key); it != split_memo.end() && memo_now - it->second.at < split_reuse) {
+						rt_split_done   = it->second.done;
+						rt_split_code   = it->second.split;
+						rt_split_reason = it->second.reason;
+						reused          = true;
+					}
+				}
+				// w57: an expired split is made again with the last one as a hint: a target at the same
+				// address whose code reads the same is taken from it, not decoded again (the refresh was
+				// 40-70 ms on the GPU thread every KYTY_RT_SPLIT_REUSE_MS; w54's helper thread could only
+				// read bytes no GPU work wrote, failed, and left it on the GPU thread).
+				std::optional<ShaderRecompiler::Decoder::ShaderCallSplit> previous_split;
+				if (!reused && split_reuse.count() != 0) {
+					std::lock_guard lock(split_memo_mutex);
+					if (const auto it = split_memo.find(memo_key); it != split_memo.end() && it->second.done) {
+						previous_split.emplace(std::move(it->second.split));
+						split_memo.erase(it);
+					}
+				}
+				if (!reused) {
+					rt_split_done = ShaderRecompiler::Decoder::SplitShaderCalls(
+					    params.Source(), params.Base(), user_data,
+					    [](uint64_t address, std::span<uint32_t> words) {
+						    return ReadShaderGuestMemoryRaw(nullptr, address, words);
+					    },
+					    input_info.wave_size, rt_split_code, rt_split_reason,
+					    previous_split ? &*previous_split : nullptr);
+					if (split_reuse.count() != 0) {
+						std::lock_guard lock(split_memo_mutex);
+						split_memo[memo_key] = {memo_now, rt_split_done, rt_split_code, rt_split_reason};
+					}
+				}
 				auto& key = lookup_key.function_code;
 				key.clear();
 				key.push_back(0x5254434bu); // "KCTR": a callable split's key
@@ -3712,15 +4551,16 @@ struct PipelineCache::ProgramCache {
 				// and new targets join at most every KYTY_RT_GROW_MS (default 30 s), so a streaming
 				// material table does not make a program, and a pipeline, per frame.
 				static const auto grow_interval = std::chrono::milliseconds([] {
-					const char* value = std::getenv("KYTY_RT_GROW_MS");
+					const char* value = KYTY_ENV("KYTY_RT_GROW_MS");
 					return value != nullptr ? std::strtoul(value, nullptr, 10) : 30000ul; // v440r: was 10 s
 				}());
+				rt_swap_.Mark("read the split"); // w254
 				auto&      u   = rt_unions[params.hash ^ params.Base() ^ (uint64_t {input_info.wave_size} << 56u)];
 				const auto now = std::chrono::steady_clock::now();
 				if (u.generation == 0 && !u.loaded) {
 					u.loaded = true;
 					RtLayoutSeed(); // (before the first split is translated)
-					RtReadTargets(params.hash, u.pending, &u.later);
+					if (!Common::RtSwitch::Never()) RtReadTargets(params.hash, u.pending, &u.later);
 					u.later_checked = now;
 				}
 				// v443: the last sessions' targets the guest had not loaded yet join once their code is
@@ -3751,6 +4591,51 @@ struct PipelineCache::ProgramCache {
 						             static_cast<unsigned long long>(params.hash), joined, u.later.size());
 					}
 				}
+				rt_swap_.Mark("look at the last sessions' targets"); // w254
+				static const auto drop_after = std::chrono::seconds([] {
+					const char* value = KYTY_ENV("KYTY_RT_DROP_TARGETS_S");
+					return value != nullptr ? std::strtoul(value, nullptr, 10) : 60ul;
+				}());
+				u.refused |= ShaderRecompiler::Decoder::RtTakeRefused(params.hash);
+				if (!reused && drop_after.count() != 0) { // w188
+					for (const auto& target: rt_split_code.targets) {
+						u.last_called[target.address] = now;
+						if (u.dropped.erase(target.address) != 0) u.rejoin.insert(target.address);
+					}
+					for (const auto& [address, code]: u.pending) u.last_called.try_emplace(address, now);
+				}
+				const auto gone = [&](uint64_t address) {
+					if (drop_after.count() == 0) return false;
+					const auto last = u.last_called.find(address);
+					// (w189: after a refusal nothing of the shader's newest set runs, so sooner)
+					return last == u.last_called.end() ||
+					       now - last->second > (u.refused ? std::min(drop_after, std::chrono::seconds(15)) : drop_after);
+				};
+				if (!reused) { // w183: what the material table calls now
+					std::vector<uint64_t> called;
+					called.reserve(rt_split_code.targets.size());
+					for (const auto& target: rt_split_code.targets) called.push_back(target.address);
+					std::sort(called.begin(), called.end());
+					std::lock_guard scene_lock(g_rt_known_mutex);
+					auto&           scene = g_rt_scene[params.hash];
+					scene.splits[params.Base() ^ (uint64_t {input_info.wave_size} << 56u)] = {now, std::move(called)};
+					std::erase_if(scene.splits, [&](const auto& split) { return now - split.second.seen > std::chrono::seconds(5); });
+					std::vector<uint64_t> all;
+					for (const auto& [base, split]: scene.splits) all.insert(all.end(), split.called.begin(), split.called.end());
+					std::sort(all.begin(), all.end());
+					all.erase(std::unique(all.begin(), all.end()), all.end());
+					if (scene.called != all) {
+						scene.called = std::move(all);
+						scene.version++;
+					}
+				}
+				if (Common::RtSwitch::Never()) { // w260: one small program per shader, for its bindings (its output is cleared)
+					if (u.generation != 0) {
+						rt_split_code.targets.clear();
+					} else if (rt_split_code.targets.size() > 1u) {
+						rt_split_code.targets.erase(rt_split_code.targets.begin() + 1, rt_split_code.targets.end());
+					}
+				}
 				for (auto& target: rt_split_code.targets) {
 					const auto known = u.targets.find(target.address);
 					if (known == u.targets.end()) {
@@ -3762,16 +4647,62 @@ struct PipelineCache::ProgramCache {
 							             known->second.size(), target.code.size());
 						}
 						u.replaced.insert_or_assign(target.address, std::move(target.code));
+					} else if (known->second == target.code) {
+						known->second = target.code; // w216: one copy, and the next comparison is of pointers
 					}
 				}
 				// v443: new targets wait for this shader's pipeline builds to end (RtBuildsPending) and
 				// then join together; changed code (v442b) is still compiled at once.
-				if ((!u.pending.empty() || !u.replaced.empty()) &&
-				    (u.generation == 0 || !u.replaced.empty() ||
-				     (now - u.grown >= grow_interval && !RtBuildsPending(params.hash)))) {
+				// w209: many targets the scene calls now are missing (its reflections are hidden meanwhile): soon,
+				// not after the whole interval. Targets of the last sessions nobody calls yet do not count.
+				static const auto grow_fast = std::chrono::milliseconds([] {
+					const char* value = KYTY_ENV("KYTY_RT_GROW_FAST_MS");
+					return value != nullptr ? std::strtoul(value, nullptr, 10) : 4000ul;
+				}());
+				static const size_t grow_fast_min = [] {
+					const char* value = KYTY_ENV("KYTY_RT_GROW_FAST_MIN");
+					return value != nullptr ? static_cast<size_t>(std::strtoul(value, nullptr, 10)) : size_t {8};
+				}();
+				auto   interval = grow_interval;
+				if (grow_fast_min != 0 && !u.refused && u.generation != 0 && grow_fast < grow_interval &&
+				    u.pending.size() >= grow_fast_min) {
+					size_t missing = 0;
+					for (const auto& target: rt_split_code.targets) missing += u.pending.contains(target.address) ? 1u : 0u;
+					if (missing >= grow_fast_min) {
+						interval = grow_fast;
+						if (now - u.grown >= grow_fast && now - u.grown < grow_interval && !RtBuildsPending(params.hash)) {
+							std::fprintf(stderr, "[rt-callables] %016llx: %zu called targets missing, the next generation starts early (%.1f s after the last)\n",
+							             static_cast<unsigned long long>(params.hash), missing,
+							             std::chrono::duration<double>(now - u.grown).count());
+						}
+					}
+				}
+				if ((!u.pending.empty() || !u.replaced.empty() || !u.rejoin.empty() ||
+				     (u.refused && u.generation != 0 && now - u.grown >= std::chrono::seconds(15))) &&
+				    (u.generation == 0 || !u.replaced.empty() || (u.refused && now - u.grown >= std::chrono::seconds(5)) ||
+				     (now - u.grown >= interval && !RtBuildsPending(params.hash)))) {
 					// v440q: a generation keeps the previous one's order and appends the new targets,
 					// so the modules it shares with it keep their resource indices.
 					std::vector<uint64_t> order = u.generation != 0 ? u.snapshots[u.generation] : std::vector<uint64_t> {};
+					size_t left = 0; // w188
+					// w189: only near the limits; dropping at every growth rebuilt the pipelines (reflections hidden
+					// meanwhile) whenever an area came back, and left the next start with one area's targets.
+					const bool crowded = u.refused || ShaderRecompiler::Decoder::RtIsCrowded(params.hash);
+					std::erase_if(order, [&](uint64_t address) {
+						if (!crowded || !gone(address)) return false;
+						u.dropped.insert(address);
+						left++;
+						return true;
+					});
+					for (const auto address: u.rejoin) {
+						if (std::find(order.begin(), order.end(), address) == order.end()) order.push_back(address);
+					}
+					if (left != 0 || !u.rejoin.empty() || u.refused) {
+						std::fprintf(stderr, "[rt-scene] %016llx: %zu target(s) not called for a while left out, %zu back%s\n",
+						             static_cast<unsigned long long>(params.hash), left, u.rejoin.size(), u.refused ? ", after a refused generation" : "");
+					}
+					u.rejoin.clear();
+					u.refused = false;
 					for (auto& [address, code]: u.pending) {
 						u.targets.emplace(address, std::move(code));
 						order.push_back(address);
@@ -3781,6 +4712,16 @@ struct PipelineCache::ProgramCache {
 						u.targets.insert_or_assign(address, std::move(code)); // keeps its place in the order
 					}
 					const bool replaced = !u.replaced.empty();
+					if (replaced) { // w183
+						std::lock_guard scene_lock(g_rt_known_mutex);
+						auto&           scene = g_rt_scene[params.hash];
+						for (const auto& [address, code]: u.replaced) {
+							// (a second change of the same target: counted again, so every table is looked at again)
+							scene.changed.insert_or_assign(address, u.generation + 1u);
+						}
+						scene.version++;
+						scene.changes += u.replaced.size();
+					}
 					u.replaced.clear();
 					u.generation++;
 					if (replaced) {
@@ -3791,7 +4732,15 @@ struct PipelineCache::ProgramCache {
 					snapshot       = std::move(order);
 					std::fprintf(stderr, "[rt-callables] %016llx: generation %u, %zu call targets\n",
 					             static_cast<unsigned long long>(params.hash), u.generation, snapshot.size());
-					RtWriteTargets(params.hash, u.targets);
+					if (!Common::RtSwitch::Never()) { // w188: the file keeps what this generation has, not every area of the session
+						std::map<uint64_t, ShaderRecompiler::IR::RtCode> kept;
+						for (const auto address: snapshot) kept.emplace(address, u.targets[address]);
+						RtWriteTargets(params.hash, kept);
+					}
+				}
+				{
+					std::lock_guard known_lock(g_rt_known_mutex); // w167
+					g_rt_known[params.hash] = u.targets.size() + u.pending.size();
 				}
 				const uint32_t generation = t_rt_forced_generation != 0 && u.snapshots.contains(t_rt_forced_generation)
 				                                ? t_rt_forced_generation
@@ -3799,10 +4748,32 @@ struct PipelineCache::ProgramCache {
 				const auto&    snapshot   = u.snapshots[generation];
 				rt_split_code.targets.clear();
 				for (const auto address: snapshot) {
+					// w26: a callable the driver crashed compiling is left out (its calls call nothing).
+					if (ShaderRecompiler::Decoder::RtCallableBlocked(u.targets[address].Hash())) {
+						continue;
+					}
+					// w27 KYTY_RT_BLOCK_ADDRS: call targets left out by guest address (a test).
+					static const std::vector<uint64_t> blocked_addrs = [] {
+						std::vector<uint64_t> result;
+						if (const char* value = KYTY_ENV("KYTY_RT_BLOCK_ADDRS"); value != nullptr) {
+							for (const char* p = value; *p != '\0';) {
+								char*          end  = nullptr;
+								const uint64_t addr = std::strtoull(p, &end, 16);
+								if (end == p) break;
+								result.push_back(addr);
+								p = (*end == ',' || *end == ' ') ? end + 1 : end;
+							}
+						}
+						return result;
+					}();
+					if (std::find(blocked_addrs.begin(), blocked_addrs.end(), address) != blocked_addrs.end()) {
+						continue;
+					}
 					rt_split_code.targets.push_back({address, u.targets[address]});
 				}
 				rt_split_generation = generation;
 				rt_split_safe_from  = u.safe_from;
+				rt_swap_.Mark("targets and generation"); // w254
 				key.push_back(rt_split_code.call_pc);
 				key.push_back(rt_split_code.source_reg | (rt_split_code.return_reg << 16u));
 				key.push_back(generation);
@@ -3811,6 +4782,8 @@ struct PipelineCache::ProgramCache {
 		};
 		std::optional<CpuCost::Phase> lookup_phase_;
 		lookup_phase_.emplace("Program::Lookup");
+		std::optional<CpuCost::Phase> part_phase_; // w215
+		part_phase_.emplace("Lookup::Key");
 		lookup_key.stage           = stage;
 		lookup_key.hash            = params.hash;
 		lookup_key.user_data_count = params.user_data_count;
@@ -3824,8 +4797,8 @@ struct PipelineCache::ProgramCache {
 		// KYTY_DUMP_SHADER_HASHES="hash,..." with KYTY_DUMP_GAVE_UP=<folder>: the guest code of
 		// those shaders, once, at their first lookup, even when the program comes from the disk
 		// cache and is never translated in this session (diagnostics, for offline disassembly).
-		if (static const char* dump_list = std::getenv("KYTY_DUMP_SHADER_HASHES"); dump_list != nullptr) {
-			static const char*                  dump_folder = std::getenv("KYTY_DUMP_GAVE_UP");
+		if (static const char* dump_list = KYTY_ENV("KYTY_DUMP_SHADER_HASHES"); dump_list != nullptr) {
+			static const char*                  dump_folder = KYTY_ENV("KYTY_DUMP_GAVE_UP");
 			static std::mutex                   dump_mutex;
 			static std::unordered_set<uint64_t> dumped;
 			if (dump_folder != nullptr && !params.code.empty() &&
@@ -3836,12 +4809,13 @@ struct PipelineCache::ProgramCache {
 					const auto path = fmt::format("{}/{}_{:016x}.bin", dump_folder, StageLabel(stage),
 					                              params.hash);
 					if (FILE* file = std::fopen(path.c_str(), "wb"); file != nullptr) {
-						std::fwrite(params.code.data(), sizeof(uint32_t), params.code.size(), file);
+						std::fwrite(params.Source().data(), sizeof(uint32_t), params.code.size(), file);
 						std::fclose(file);
 					}
 				}
 			}
 		}
+		part_phase_.reset();
 		uint64_t gave_up_key = 0;
 		[[maybe_unused]] uint64_t gave_up_shader_key = 0; // the shader as a whole (KYTY_GAVE_UP_SHADER_AFTER)
 		[[maybe_unused]] uint32_t gave_up_limit      = 0;
@@ -3859,11 +4833,11 @@ struct PipelineCache::ProgramCache {
 			// seen; the fast-program window still applies, from the program's last validation.
 			auto& compute_memo = ComputeMemoSlot();
 			static const bool fast_program_on = [] {
-				const char* value = std::getenv("KYTY_FAST_PROGRAM");
+				const char* value = KYTY_ENV("KYTY_FAST_PROGRAM");
 				return value == nullptr || value[0] != '0';
 			}();
 			static const auto memo_window = std::chrono::milliseconds([] {
-				const char* value = std::getenv("KYTY_FAST_PROGRAM_MS");
+				const char* value = KYTY_ENV("KYTY_FAST_PROGRAM_MS");
 				return value != nullptr ? std::strtoul(value, nullptr, 10) : 1000ul;
 			}());
 			compute_memo_on = fast_program_on && SyncToggle::ComputeMemo();
@@ -3884,17 +4858,20 @@ struct PipelineCache::ProgramCache {
 			compute_memo.entry = nullptr; // set again once this lookup finds its program
 		}
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) if (fast_hit == nullptr) {
-			static const bool fast = [] {
-				const char* value = std::getenv("KYTY_GAVE_UP_FAST");
+			static const bool gave_up_fast_on = [] {
+				const char* value = KYTY_ENV("KYTY_GAVE_UP_FAST");
 				return value == nullptr || value[0] != '0';
 			}();
+			// w189: not a callable split. Its refusal is one generation's, not its inputs': remembered by inputs it
+			// also stopped the next generations and the fallback to the last ready one (reflections gone for good).
+			const bool fast = gave_up_fast_on && !rt_callables;
 			// The shader (code address, static state) as a whole: past KYTY_GAVE_UP_SHADER_AFTER
 			// refusals with different inputs (default 16; 0: off) every dispatch of it is taken as
 			// refused. The title's call shader fc0537b7278db60c gives up with every call target
 			// set, and turning the camera brought new user data each dispatch: each expanded its
 			// functions (and built hundreds of expansions) just to give up again.
 			static const uint32_t gave_up_after = [] {
-				const char* value = std::getenv("KYTY_GAVE_UP_SHADER_AFTER");
+				const char* value = KYTY_ENV("KYTY_GAVE_UP_SHADER_AFTER");
 				return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 16u;
 			}();
 			const uint64_t shader_key = XXH3_64bits_withSeed(
@@ -3910,7 +4887,7 @@ struct PipelineCache::ProgramCache {
 			// (ShaderSkippedBefore). Not ShaderRefusalKey, as v438n had it: that one is also written for
 			// shaders with working variants (see ShaderSkipKey). KYTY_GAVE_UP_FROM_DISK=0 turns it off.
 			static const bool gave_up_from_disk = [] {
-				const char* value = std::getenv("KYTY_GAVE_UP_FROM_DISK");
+				const char* value = KYTY_ENV("KYTY_GAVE_UP_FROM_DISK");
 				return value == nullptr || value[0] != '0';
 			}();
 			if (fast && gave_up_after != 0 && gave_up_from_disk && disk != nullptr && params.hash != 0 &&
@@ -3956,14 +4933,19 @@ struct PipelineCache::ProgramCache {
 			// (~12 us a dispatch, 3 s in 20 s of the command thread in the jungle, 2026-10-16).
 			// Entries are never erased, so the pointer stays valid. KYTY_FAST_PROGRAM=0 turns it off.
 			static const bool fast_program = [] {
-				const char* value = std::getenv("KYTY_FAST_PROGRAM");
+				const char* value = KYTY_ENV("KYTY_FAST_PROGRAM");
 				return value == nullptr || value[0] != '0';
 			}();
 			// The program depends on the user data only through the expanded functions
 			// (ExpansionInputsHash), and on the static state.
 			const auto make_fast_key = [&] {
+				// w49: a callable split's program covers every target the shader has had (its
+				// union; the dispatch's own table picks the callable on the GPU), so it does not
+				// depend on the user data: keyed without it, the split (40 ms in the level, its
+				// user data new each frame) runs once a fast-program window, not every dispatch.
+				const auto inputs_data = rt_callables ? std::span<const uint32_t> {} : user_data;
 				const uint64_t inputs = ExpansionInputsHash(
-				    params, user_data, input_info.wave_size,
+				    params, inputs_data, input_info.wave_size,
 				    params.hash ^ params.Base() ^
 				        (static_cast<uint64_t>(input_info.wave_size) << 56u) ^
 				        (static_cast<uint64_t>(params.code.size()) << 32u));
@@ -3975,11 +4957,12 @@ struct PipelineCache::ProgramCache {
 				       1u;
 			};
 			if (fast_program) {
+				const CpuCost::Phase fast_phase_("Lookup::Fast");
 				fast_key = make_fast_key();
 				// A dispatch comes back once a frame (~100 ms at our frame rates), so the window is
 				// longer than the expansion reuse's 50 ms. KYTY_FAST_PROGRAM_MS sets it.
 				static const auto window = std::chrono::milliseconds([] {
-					const char* value = std::getenv("KYTY_FAST_PROGRAM_MS");
+					const char* value = KYTY_ENV("KYTY_FAST_PROGRAM_MS");
 					return value != nullptr ? std::strtoul(value, nullptr, 10) : 1000ul;
 				}());
 				if (const auto it = fast_entries.find(fast_key);
@@ -3992,13 +4975,47 @@ struct PipelineCache::ProgramCache {
 			if (fast && refusal_after_fast && fast_hit == nullptr && refused_before()) {
 				return ShaderProgram {};
 			}
+			if (rt_callables && fast_hit == nullptr && fast_key != 0) { // w208
+				if (const auto it = rt_waiting.find(fast_key); it != rt_waiting.end()) {
+					if (const auto job = it->second.lock(); job != nullptr && !job->done.load(std::memory_order_acquire)) {
+						translation_skips++;
+						return ShaderProgram {}; // the last ready generation runs meanwhile (GetComputeProgram)
+					}
+					rt_waiting.erase(it);
+				}
+			}
 			if (fast_hit == nullptr) {
+				const CpuCost::Phase expand_phase_("Lookup::Expand");
+				NoteLookupMiss(params.hash, no_call_shaders.contains(params.hash ^ (static_cast<uint64_t>(params.code.size()) << 32u) ^
+				                                                     (static_cast<uint64_t>(input_info.wave_size) << 56u)),
+				               fast_entries.contains(fast_key), fast_entries.size());
 				KYTY_PROFILER_BLOCK("ProgramCache::ExpandFunctions");
 				const auto expand_start = std::chrono::steady_clock::now();
-				ExpandShaderFunctions(params, user_data, input_info.wave_size,
-				                      lookup_key.function_code);
+				// w48: a callable split's key is its split (rt_key_from_split replaces the
+				// expansion): the inlining expansion of e6d76d24 (refused: nested calls) took
+				// 57-130 ms every dispatch on the GPU thread, its user data being new each frame.
+				// KYTY_RT_EXPAND=1: expand first, as before.
+				static const bool rt_expand = [] {
+					const char* value = KYTY_ENV("KYTY_RT_EXPAND");
+					return value != nullptr && value[0] == '1';
+				}();
+				if (!rt_callables || rt_expand) {
+					ExpandShaderFunctions(params, user_data, input_info.wave_size,
+					                      lookup_key.function_code);
+				}
 				if (rt_callables) {
+					const auto split_start = std::chrono::steady_clock::now(); // w217
+					ShaderRecompiler::Decoder::LastSplitTimes() = {};
 					rt_key_from_split();
+					const double split_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - split_start).count();
+					if (split_ms >= 3.0) {
+						const auto& s = ShaderRecompiler::Decoder::LastSplitTimes();
+						std::fprintf(stderr, "[split-time] %016llx %.1f ms: analysis %.2f, resolve %.2f (reads %.2f in %u, table %u words), known code %.2f (%u same, %u changed, bad %u same, %u changed, %llu words), decode %.2f (%u, %u bad), kept %u, slowest read %.2f ms at %llx, %u words\n",
+						             static_cast<unsigned long long>(params.hash), split_ms, s.analysis * 1e-3, s.resolve * 1e-3, s.table_read * 1e-3,
+						             s.resolve_reads, s.table_words, s.known_read * 1e-3, s.known, s.known_changed, s.bad, s.bad_changed,
+						             static_cast<unsigned long long>(s.known_words), s.decode * 1e-3, s.decoded, s.decoded_bad, s.kept, // w218
+						             s.worst_read * 1e-3, static_cast<unsigned long long>(s.worst_address), s.worst_words);
+					}
 				}
 				// v438zl: [expand-slow]. A dispatch with inputs not seen before expands its
 				// functions on the GPU thread before its program, or its refusal, is known. For
@@ -4017,7 +5034,10 @@ struct PipelineCache::ProgramCache {
 		}
 		if (fast_hit == nullptr && unsupported.contains(lookup_key)) {
 			if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-				if (gave_up_key != 0) {
+				if (rt_callables && t_rt_forced_generation == 0) {
+					ShaderRecompiler::Decoder::RtNoteRefused(params.hash); // w189: the next split grows without the old targets
+				}
+				if (gave_up_key != 0 && !rt_callables) {
 					// Keyed by the registers this expansion consulted.
 					gave_up_key = ExpansionInputsHash(params, user_data, input_info.wave_size,
 					                                  gave_up_shader_key) |
@@ -4063,7 +5083,7 @@ struct PipelineCache::ProgramCache {
 				// user data: at 4,096 entries the map was cleared every frame or two and most
 				// dispatches expanded their functions again. KYTY_FAST_PROGRAM_ENTRIES sets the cap.
 				static const size_t fast_cap = [] {
-					const char* value = std::getenv("KYTY_FAST_PROGRAM_ENTRIES");
+					const char* value = KYTY_ENV("KYTY_FAST_PROGRAM_ENTRIES");
 					return value != nullptr ? static_cast<size_t>(std::strtoull(value, nullptr, 10))
 					                        : size_t {65536};
 				}();
@@ -4117,12 +5137,24 @@ struct PipelineCache::ProgramCache {
 			{
 				// One zone per refresh, named by the program (kept with KYTY_PROFILE_ZONES=0).
 				const CpuCost::Phase refresh_phase_("Program::SrtRefresh");
+				std::optional<CpuCost::Phase> zone_sub_;
+				zone_sub_.emplace("Srt::Zone");
 				Profiler::Phases refresh_zone;
 				refresh_zone.SetText("%s %016" PRIx64, StageLabel(stage), params.hash);
 				KYTY_PROFILER_PHASE(refresh_zone, "SRT refresh", profiler::colors::Amber300);
+				zone_sub_.reset();
 				// Compute: flat slots only the shader uses are left to the GPU when it wrote their
 				// bytes; the renderer copies them on the GPU before the dispatch (SrtGpuFill).
-				entry->second.resources.gpu_fills.clear();
+				// v493 (KYTY_FILLS_FIX=1): not here but before the walk and the parallel take. A
+				// scanned refresh used again by a later item of the packet (TakeScanned, "again")
+				// keeps the entry's GPU fills; cleared here, that item lost them.
+				static const bool fills_fix = [] {
+					const char* value = KYTY_ENV("KYTY_FILLS_FIX");
+					return value != nullptr && value[0] == '1';
+				}();
+				if (!fills_fix) {
+					entry->second.resources.gpu_fills.clear();
+				}
 				if (stage == ShaderType::Compute && SrtGpuFillEnabled()) {
 					runtime.gpu_written = SrtBytesGpuWritten;
 					runtime.gpu_fills   = &entry->second.resources.gpu_fills;
@@ -4130,8 +5162,11 @@ struct PipelineCache::ProgramCache {
 				// KYTY_SRT_VERIFY: GPU-written bytes the host needs are read as the host holds
 				// them and verified by the shader (SrtVerifyRead), not waited for. Cleared only
 				// for a walk here: a prepared refresh brings its own.
+				std::optional<CpuCost::Phase> verify_sub_;
+				verify_sub_.emplace("Srt::VerifyCheck");
 				const bool verify_walk =
 				    SrtVerifyProgram(entry->second.resource_plan, stage, params.hash);
+				verify_sub_.reset();
 				runtime.peek_gpu_dword = +[](uint64_t address) {
 					DrawPipe::DrainIfPendingWrite(address, sizeof(uint32_t));
 					const RenderContext::ReacquireScope reacquire;
@@ -4159,11 +5194,18 @@ struct PipelineCache::ProgramCache {
 					};
 					t_srt_repeat_reads = t_srt_repeat_bytes = t_srt_repeat_pages = 0;
 				}
-				if (TakePrepared(&entry->second)) {
+				if (ItemPlan::Build()) ItemPlan::Invalidate(&entry->second.resources); // R2
+				const bool direct = params.hash == DirectRefresh::Hash && stage == ShaderType::Compute && direct_refresh.Mode() != 0; // w219
+				if (direct && direct_refresh.Take(entry->second, runtime)) {
+					entry->second.prepared_serial = 0;
+					materialized                  = true;
+				} else if (TakePrepared(&entry->second)) {
+					if (fills_fix) entry->second.resources.gpu_fills.clear(); // as before the fix
+					ApplyStats::NoteRefresh(false); // KYTY_APPLY_STATS
 					if (repeat_stats) g_srt_repeat.prepared++;
 					entry->second.prepared_serial = 0;
 					// Refreshed in this draw's parallel window (PrepareStagesInParallel).
-					static const bool verify = std::getenv("KYTY_STAGE_PREP_VERIFY") != nullptr;
+					static const bool verify = KYTY_ENV("KYTY_STAGE_PREP_VERIFY") != nullptr;
 					materialized             = true;
 					if (verify) {
 						VerifyPrepared(entry->second, runtime, stage, params.hash);
@@ -4172,12 +5214,15 @@ struct PipelineCache::ProgramCache {
 				           TakeScanned(entry->second, stage, runtime, params.hash)) {
 					// Prepared by the draw-prep scanner from the same inputs and bytes.
 					materialized = true;
+					ApplyStats::NoteRefresh(false); // KYTY_APPLY_STATS
 					if (repeat_stats) g_srt_repeat.scanned++;
 				} else {
+					ApplyStats::NoteRefresh(true); // KYTY_APPLY_STATS
 					std::lock_guard walk_lock(entry->second.walk_mutex);
 					entry->second.prepared_serial = 0;
 					const auto walk_begin = std::chrono::steady_clock::now();
 					entry->second.resources.srt_verify.clear();
+					if (fills_fix) entry->second.resources.gpu_fills.clear(); // the walk fills them
 					t_srt_verify = verify_walk ? &entry->second.resources.srt_verify : nullptr;
 					t_srt_qualify = !verify_walk &&
 					                SrtVerifyPlan(entry->second.resource_plan, stage) &&
@@ -4215,7 +5260,7 @@ struct PipelineCache::ProgramCache {
 					}
 					// KYTY_LOG_SLOW_SRT=1: refreshes over 1 ms (a guest read that waited for the GPU),
 					// by shader: the first 4 of each, for up to 64 shaders.
-					if (static const bool log_slow = std::getenv("KYTY_LOG_SLOW_SRT") != nullptr;
+					if (static const bool log_slow = KYTY_ENV("KYTY_LOG_SLOW_SRT") != nullptr;
 					    log_slow) {
 						const auto ms = std::chrono::duration<double, std::milli>(
 						                    std::chrono::steady_clock::now() - walk_begin)
@@ -4244,6 +5289,7 @@ struct PipelineCache::ProgramCache {
 						}
 					}
 				}
+				if (direct && materialized && t_srt_defer_tick == 0) direct_refresh.After(entry->second, runtime); // w219
 				t_srt_shader_hash = 0;
 				runtime.gpu_written = nullptr;
 				runtime.gpu_fills   = nullptr;
@@ -4314,6 +5360,9 @@ struct PipelineCache::ProgramCache {
 				                                  entry->second.resources);
 			        });
 			    permutation != entry->second.permutations.end()) {
+				if (ItemPlan::Build()) {
+					entry->second.published_permutation.store(&*permutation, std::memory_order_release);
+				}
 				input_info.stage = {.program   = &permutation->program,
 				                    .resources = &entry->second.resources};
 				permutation->program.bindings.AdvancePushData(push_data_cursor);
@@ -4333,18 +5382,38 @@ struct PipelineCache::ProgramCache {
 				return ShaderProgram {};
 			}
 		}
+		rt_swap_.Mark("lookup");
 		if (fast_hit != nullptr) {
 			// No permutation fits: the compile below needs the expanded code.
 			if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-				ExpandShaderFunctions(params, user_data, input_info.wave_size,
-				                      lookup_key.function_code);
+				// w207: not for a callable split (as w48 above). Between a generation's translation and the end
+				// of its compile on the worker (2-3 s) its entry is found here without a permutation, and every
+				// dispatch expanded the functions (~25 ms on the GPU thread) only to learn that the worker is not
+				// done: 150-300 ms frames for 5-10 s each time new call targets joined.
+				static const bool rt_expand = [] {
+					const char* value = KYTY_ENV("KYTY_RT_EXPAND");
+					return value != nullptr && value[0] == '1';
+				}();
+				if (!rt_callables || rt_expand) {
+					ExpandShaderFunctions(params, user_data, input_info.wave_size,
+					                      lookup_key.function_code);
+				}
 				if (rt_callables) {
+					if (!rt_expand) {
+						if (const auto job = translating.find(fast_hit->first);
+						    job != translating.end() && !job->second->done.load(std::memory_order_acquire)) {
+							translation_skips++;
+							return ShaderProgram {}; // the last ready generation runs meanwhile (GetComputeProgram)
+						}
+					}
 					rt_key_from_split();
 				}
 			}
 		}
+		rt_swap_.Mark("split");
 		// A translation on the workers (TranslationWorkers): the draw waits for it by being skipped.
 		if (!translating.empty()) {
+			DropUncollected(); // w202
 			if (const auto job = translating.find(lookup_key);
 			    job != translating.end() && !job->second->done.load(std::memory_order_acquire)) {
 				translation_skips++;
@@ -4394,12 +5463,28 @@ struct PipelineCache::ProgramCache {
 		} else {
 			options.wave_size = input_info.wave_size;
 		}
-		DumpShaderOriginal(stage_name, options.shader_hash, params.code);
+		DumpShaderOriginal(stage_name, options.shader_hash, params.Source());
 		options.non_fatal = ShaderFailureNonFatal();
 		options.bindless_images = bindless_images;
 		auto compile_code = lookup_key.function_code.empty()
-		                        ? params.code
+		                        ? params.Source()
 		                        : std::span<const uint32_t>(lookup_key.function_code);
+		if (params.code_copy != nullptr) {
+			// w177: was the guest memory still this shader? (first lookups of a program only)
+			std::vector<uint32_t> live(params.code.size());
+			if (Libs::LibKernel::Memory::TryReadGpuCleanBacking(params.Base(), live.data(), params.code.size_bytes()) &&
+			    std::memcmp(live.data(), params.code_copy, params.code.size_bytes()) != 0) {
+				static std::atomic<uint32_t> changed {0};
+				if (const auto n = changed.fetch_add(1); n < 64) {
+					size_t words = 0;
+					for (size_t i = 0; i < live.size(); i++) {
+						words += live[i] != params.code_copy[i] ? 1u : 0u;
+					}
+					std::fprintf(stderr, "[shader-copy] %s %016" PRIx64 ": guest memory reused since it was created, %zu of %zu words "
+					             "differ; the copy is translated\n", stage_name, params.hash, words, live.size());
+				}
+			}
+		}
 		// v440 M3: the callable split (main as ray generation, each call target as a callable)
 		// instead of the inlined code; the program key stays the expanded code's.
 		ShaderRecompiler::IR::RtSplitInput         rt_split;
@@ -4414,7 +5499,8 @@ struct PipelineCache::ProgramCache {
 						std::fprintf(stderr, "[rt-callables] %016llx: no callable split: %s\n",
 						             static_cast<unsigned long long>(params.hash), rt_split_reason.c_str());
 					}
-					unsupported.insert(lookup_key);
+					// w102: not `unsupported`: all failed splits share one key, so a table that could not
+					// be read once (while a level streams in) turned the shader off for the session.
 					return ShaderProgram {};
 				}
 				rt_split.generation = rt_split_generation;
@@ -4426,6 +5512,20 @@ struct PipelineCache::ProgramCache {
 					rt_split.targets.push_back({.address = target.address, .code = target.code});
 				}
 				options.rt_split = &rt_split;
+				// w31 KYTY_RT_HW (ir/RtHw.h): the walk's first instruction becomes a branch to where its result
+				// is read; the translator puts the ray query before it.
+				if (ShaderRecompiler::IR::RtHwEnabled() && params.hash == ShaderRecompiler::IR::RtHwShader) {
+					constexpr uint32_t at = ShaderRecompiler::IR::RtHwTracePc / 4u, resume = ShaderRecompiler::IR::RtHwResumePc / 4u;
+					const bool same = rt_split_code.main_code.size() > resume && rt_split_code.main_code[at] == 0xd760000bu &&
+					                  rt_split_code.main_code[at + 1u] == 0x0001198fu && rt_split_code.main_code[resume] == 0xbe89037eu;
+					if (same) {
+						rt_split_code.main_code[at]      = 0xbf820000u | ((resume - at - 1u) & 0xffffu); // s_branch
+						rt_split_code.main_code[at + 1u] = 0xbf800000u;                                   // s_nop
+					}
+					std::fprintf(stderr, "[rt-hw] %016llx: walk 0x%x..0x%x %s\n", static_cast<unsigned long long>(params.hash),
+					             ShaderRecompiler::IR::RtHwTracePc, ShaderRecompiler::IR::RtHwResumePc,
+					             same ? "replaced by a ray query" : "NOT replaced: the code is not the expected one");
+				}
 				compile_code     = rt_split_code.main_code;
 				std::fprintf(stderr, "[rt-callables] %016llx: split at pc 0x%x, %zu callables, main %zu words\n",
 				             static_cast<unsigned long long>(params.hash), rt_split.call_pc, rt_split.targets.size(),
@@ -4579,7 +5679,7 @@ struct PipelineCache::ProgramCache {
 		// The refusal of this session's kind (ShaderRefusalKeyV2: expensive to repeat) always
 		// counts; one of the old kind only for a shader nothing of which has run in this session
 		// (the title's four refused shaders have theirs from earlier builds).
-		if (stage == ShaderType::Compute && disk != nullptr &&
+		if (stage == ShaderType::Compute && disk != nullptr && options.rt_split == nullptr && // (w189)
 		    (disk->Contains(ShaderRefusalKeyV2(DiskSessionKey(), params.hash)) ||
 		     (!(KeepWorkingVariants() && compute_with_program.contains(params.hash)) &&
 		      disk->Contains(ShaderRefusalKey(params.hash))))) {
@@ -4592,12 +5692,18 @@ struct PipelineCache::ProgramCache {
 			unsupported.insert(lookup_key);
 			return ShaderProgram {};
 		}
+		rt_swap_.Mark("prepare");
 		// The whole compile as one zone on the timeline, its phases below it.
 		Profiler::Phases compile_zone;
 		compile_zone.SetText("%s 0x%016" PRIx64, stage_name, params.hash);
 		KYTY_PROFILER_PHASE(compile_zone, "Shader compile", profiler::colors::DeepOrangeA200);
 		const auto compile_begin = std::chrono::steady_clock::now();
 		ShaderRecompiler::TranslateResult translated;
+		bool                              translated_fatal = false; // w177
+		std::shared_ptr<TranslationJob>   rt_phase1; // w55: its compile goes to the worker too
+		std::optional<ShaderRecompiler::IR::ResourcePlan> worker_plan; // w208
+		bool                                              worker_clock = false;
+		bool                                              worker_kept  = false; // w251
 		if (const auto job = translating.find(lookup_key); job != translating.end()) {
 			// Done (the check above returned while it was not): take the worker's translation.
 			const auto waited = std::chrono::duration<double, std::milli>(
@@ -4608,9 +5714,56 @@ struct PipelineCache::ProgramCache {
 				     " draws skipped so far while translating\n",
 				     stage_name, params.hash, waited, translation_skips);
 			}
-			translated = std::move(job->second->result);
+			if (job->second->compiled) {
+				// w55: the worker compiled it too (RtAsyncCompile): only the permutation is left.
+				auto state = rt_compiling.count(lookup_key) != 0 ? rt_compiling[lookup_key] : nullptr;
+				rt_compiling.erase(lookup_key);
+				translating.erase(job);
+				if (state == nullptr || entry == nullptr || state->cursor != push_data_cursor ||
+				    !(state->specialization == entry->second.specialization)) {
+					// The program's resources changed meanwhile: translated again, on the worker.
+					std::fprintf(stderr, "[rt-callables] %016llx: the worker's compile no longer fits (%s); again\n",
+					             static_cast<unsigned long long>(params.hash),
+					             state == nullptr ? "no state" : entry == nullptr ? "no entry"
+					             : state->cursor != push_data_cursor ? "push data" : "specialization");
+					return ShaderProgram {};
+				}
+				auto&                compiled = state->compiled;
+				std::vector<uint8_t> permutation_payload;
+				if (disk != nullptr) {
+					ShaderDiskCache::EncodePermutationRecord(compiled.spirv, compiled.program, permutation_payload);
+				}
+				rt_swap_.Mark("take the compile");
+				const auto add_begin = std::chrono::steady_clock::now();
+				const auto handle    = AddPermutation(entry->second, stage_name, state->job->options, compiled.spirv,
+				                                      std::move(compiled.program), input_info, push_data_cursor, nullptr,
+				                                      &compiled.rt_callable_spirv, &compiled.rt_callable_records, &state->prepared);
+				std::fprintf(stderr, "[rt-callables] %016llx: generation %u from the worker added in %.1f ms on the GPU thread\n",
+				             static_cast<unsigned long long>(params.hash),
+				             state->job->options.rt_split != nullptr ? state->job->options.rt_split->generation : 0u,
+				             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - add_begin).count());
+				Profiler::Add(Profiler::Counter::ShadersCompiled);
+				compile_zone.End();
+				if (disk != nullptr) {
+					StoreEntry(false, params.hash, permutation_key, cached_permutation, permutation_payload);
+				}
+				rt_swap_.Mark("add");
+				translators->Drop(std::move(state));
+				rt_swap_.Mark("free the state");
+				return handle;
+			}
+			if (job->second->rt_async && translators != nullptr && RtAsyncCompile()) {
+				rt_phase1 = job->second;
+			}
+			translated       = std::move(job->second->result);
+			translated_fatal = job->second->fatal;
+			worker_plan      = std::move(job->second->plan);
+			worker_clock     = job->second->uses_clock;
+			worker_kept      = job->second->kept;
+			job->second->plan.reset();
 			translating.erase(job);
-		} else if (defer_translation && stage != ShaderType::Compute && translators != nullptr) {
+		} else if (translators != nullptr &&
+		           ((defer_translation && stage != ShaderType::Compute) || (rt_callables && RtAsyncTranslate() && (rt_split_generation > 1 || RtAsyncFirst())))) {
 			auto job = std::make_shared<TranslationJob>();
 			job->code.assign(compile_code.begin(), compile_code.end());
 			job->back_code.assign(params.back_code.begin(), params.back_code.end());
@@ -4624,16 +5777,36 @@ struct PipelineCache::ProgramCache {
 			} else if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
 				job->pixel                   = input_info;
 				job->options.input_info.pixel = &job->pixel;
+			} else if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+				job->compute                    = input_info;
+				job->options.input_info.compute = &job->compute;
+				if (options.rt_split != nullptr) {
+					job->rt_split = *options.rt_split;
+					job->rt_codes.reserve(job->rt_split.targets.size());
+					for (auto& target: job->rt_split.targets) {
+						job->rt_codes.emplace_back(target.code.begin(), target.code.end());
+						target.code = job->rt_codes.back();
+					}
+					job->options.rt_split = &job->rt_split;
+				}
+				job->rt_async = options.rt_split != nullptr;
+				std::fprintf(stderr, "[rt-callables] %016llx: generation %u translated on a worker; the last ready one runs meanwhile\n",
+				             static_cast<unsigned long long>(params.hash), options.rt_split != nullptr ? options.rt_split->generation : 0u);
 			}
 			job->queued = std::chrono::steady_clock::now();
 			translating.emplace(lookup_key, job);
+			if (rt_callables && fast_key != 0) rt_waiting[fast_key] = job; // w208
 			translators->Submit(std::move(job));
 			translation_skips++;
 			Profiler::CommandZone::Annotate("skipped %s %016" PRIx64 ": translating",
 			                                StageLabel(stage), params.hash);
 			return ShaderProgram {};
 		} else {
-			translated = TimedTranslate(compile_code, options);
+			translated = PlayTranslate(compile_code, options, translated_fatal);
+		}
+		if (translated.unsupported && translated_fatal) {
+			unsupported.insert(lookup_key); // w177: this session only
+			return ShaderProgram {};
 		}
 		if (translated.unsupported) {
 			// v438o: a compute translation that took long only to be refused is not repeated for the
@@ -4655,11 +5828,15 @@ struct PipelineCache::ProgramCache {
 			unsupported.insert(lookup_key);
 			return ShaderProgram {};
 		}
-		const bool uses_clock = UsesShaderClock(translated.program);
+		const bool uses_clock = worker_plan.has_value() || worker_kept ? worker_clock : UsesShaderClock(translated.program);
 		std::optional<ShaderRecompiler::IR::ResourcePlan> plan;
 		uint64_t                                          plan_fingerprint = 0;
 		if (entry == nullptr) {
-			plan.emplace(ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
+			if (worker_plan.has_value()) {
+				plan = std::move(worker_plan);
+			} else {
+				plan.emplace(ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
+			}
 			if (disk != nullptr) {
 				std::vector<uint8_t> payload;
 				if (ShaderDiskCache::EncodeSourceRecord(false, uses_clock, &*plan, payload)) {
@@ -4686,9 +5863,31 @@ struct PipelineCache::ProgramCache {
 				compute_with_program.insert(params.hash);
 			}
 			entry->second.plan_fingerprint = plan_fingerprint;
-			if (!MaterializeFirstUse(entry->second, runtime, stage, stage_name, params.hash)) {
+			rt_swap_.Mark("new entry");
+			// w252, test only: KYTY_RT_TEST_FIRST_USE=<n>: the first n first uses of ray tracing translations count as failed.
+			const bool test_fail = [&] {
+				static std::atomic<int> left {[] {
+					const char* value = KYTY_ENV("KYTY_RT_TEST_FIRST_USE");
+					return value != nullptr ? std::atoi(value) : 0;
+				}()};
+				return rt_phase1 != nullptr && left.load(std::memory_order_relaxed) > 0 && left.fetch_sub(1) > 0;
+			}();
+			if (!MaterializeFirstUse(entry->second, runtime, stage, stage_name, params.hash) || test_fail) {
+				// w251: a ray tracing shader's translation (3-15 s on a worker) was thrown away here when a table of
+				// its first dispatch could not be read, and made again. It stays for the next dispatch: the entry has
+				// the plan, and the lookup refreshes its resources before it comes back here.
+				if (rt_phase1 != nullptr && RtKeepTranslation()) {
+					std::fprintf(stderr, "[rt-callables] %016llx: the first use failed; the translation is kept for the next dispatch\n",
+					             static_cast<unsigned long long>(params.hash));
+					rt_phase1->result     = std::move(translated);
+					rt_phase1->uses_clock = uses_clock;
+					rt_phase1->kept       = true;
+					rt_phase1->finished   = std::chrono::steady_clock::now(); // (DropUncollected counts from here)
+					translating.emplace(lookup_key, rt_phase1);
+				}
 				return ShaderProgram {};
 			}
+			rt_swap_.Mark("first use");
 			if (disk != nullptr) {
 				BuildPermutationKey(permutation_key, source_key, entry->second.specialization,
 				                    push_data_cursor);
@@ -4705,8 +5904,57 @@ struct PipelineCache::ProgramCache {
 				}
 			}
 		}
-		auto compiled = CompileTranslated(options, std::move(translated),
-		                                  entry->second.specialization, push_data_cursor);
+		if (rt_phase1 != nullptr) {
+			// w55: the compile, its validation and the callables' modules on the worker too; the
+			// last ready generation runs meanwhile, and the next call after it is done adds it.
+			auto state            = std::make_shared<RtCompileState>();
+			state->job            = rt_phase1;
+			state->translated     = std::move(translated);
+			state->specialization = entry->second.specialization;
+			state->cursor         = push_data_cursor;
+			rt_phase1->compiled   = true;
+			rt_phase1->queued     = std::chrono::steady_clock::now();
+			rt_phase1->done.store(false, std::memory_order_release);
+			rt_phase1->work = [this, state] {
+				const auto begin = std::chrono::steady_clock::now();
+				state->compiled  = CompileTranslated(state->job->options, std::move(state->translated),
+				                                     state->specialization, state->cursor);
+				const auto middle = std::chrono::steady_clock::now();
+				size_t     made   = 0;
+				PrepareRtOnWorker(state->job->options, state->compiled, made, state->prepared);
+				const auto end = std::chrono::steady_clock::now();
+				std::fprintf(stderr,
+				             "[rt-callables] %016llx: generation %u compiled on a worker: SPIR-V %zu words in %.0f ms, "
+				             "validation and %zu new callable modules in %.0f ms\n",
+				             static_cast<unsigned long long>(state->job->options.shader_hash),
+				             state->job->options.rt_split != nullptr ? state->job->options.rt_split->generation : 0u,
+				             state->compiled.spirv.size(), std::chrono::duration<double, std::milli>(middle - begin).count(),
+				             made, std::chrono::duration<double, std::milli>(end - middle).count());
+			};
+			rt_compiling[lookup_key] = state;
+			translating.emplace(lookup_key, rt_phase1);
+			if (rt_callables && fast_key != 0) rt_waiting[fast_key] = rt_phase1; // w208
+			translators->Submit(rt_phase1);
+			translation_skips++;
+			rt_swap_.Mark("hand over");
+			return ShaderProgram {};
+		}
+		Compiled compiled;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+		if (Common::RecoverableExitsSupported() && !BadShaderFatal()) { // w177
+			try {
+				Common::RecoverableExitScope recoverable;
+				compiled = CompileTranslated(options, std::move(translated), entry->second.specialization, push_data_cursor);
+			} catch (const Common::RecoverableExit& failure) {
+				ReportBadShader("compile", options, compile_code, failure.text);
+				unsupported.insert(lookup_key);
+				return ShaderProgram {};
+			}
+		} else
+#endif
+		{
+			compiled = CompileTranslated(options, std::move(translated), entry->second.specialization, push_data_cursor);
+		}
 		std::vector<uint8_t> permutation_payload;
 		if (disk != nullptr) {
 			ShaderDiskCache::EncodePermutationRecord(compiled.spirv, compiled.program,
@@ -4782,7 +6030,7 @@ struct PipelineCache::ProgramCache {
 		}
 		if (g_async_translation) {
 			// KYTY_TRANSLATION_THREADS=<n> (default 2).
-			const char* value   = std::getenv("KYTY_TRANSLATION_THREADS");
+			const char* value   = KYTY_ENV("KYTY_TRANSLATION_THREADS");
 			const auto  threads = std::max<uint32_t>(
 			    value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 2u, 1u);
 			translators = std::make_unique<TranslationWorkers>(threads);
@@ -4900,7 +6148,7 @@ struct PipelineCache::ProgramCache {
 		if (ledger == nullptr || disk == nullptr || !disk_owner || !precompile_threads.empty()) {
 			return;
 		}
-		if (const char* value = std::getenv("KYTY_PRECOMPILE"); value != nullptr && value[0] == '0') {
+		if (const char* value = KYTY_ENV("KYTY_PRECOMPILE"); value != nullptr && value[0] == '0') {
 			PipelineCacheLog("Shader precompile: off (KYTY_PRECOMPILE=0)");
 			return;
 		}
@@ -4914,7 +6162,7 @@ struct PipelineCache::ProgramCache {
 	// The import of the disk cache's keys into the ledger (plan 4.13): the first time a ledger has
 	// none, forced with KYTY_LEDGER_IMPORT=1, never with KYTY_LEDGER_IMPORT=0.
 	[[nodiscard]] bool ImportWanted() const {
-		const char* value = std::getenv("KYTY_LEDGER_IMPORT");
+		const char* value = KYTY_ENV("KYTY_LEDGER_IMPORT");
 		if (value != nullptr && value[0] == '0') {
 			return false;
 		}
@@ -4927,13 +6175,13 @@ struct PipelineCache::ProgramCache {
 		Common::LowerBackgroundThreadPriority();
 		auto&    progress = GetShaderPrecompileProgress();
 		uint32_t threads  = std::max(2u, std::thread::hardware_concurrency() / 3u);
-		if (const char* value = std::getenv("KYTY_PRECOMPILE_THREADS"); value != nullptr) {
+		if (const char* value = KYTY_ENV("KYTY_PRECOMPILE_THREADS"); value != nullptr) {
 			threads = std::max(1u, static_cast<uint32_t>(std::strtoul(value, nullptr, 10)));
 		}
 		// KYTY_SHADER_CACHE_PRUNE=1: after the replay, entries of other sessions (older builds,
 		// other recompiler switches) are moved to <cache dir>_old, in the background and without
 		// a counter (their recipes are in the ledger); nothing is deleted.
-		const char* prune_value = std::getenv("KYTY_SHADER_CACHE_PRUNE");
+		const char* prune_value = KYTY_ENV("KYTY_SHADER_CACHE_PRUNE");
 		const bool  prune       = prune_value != nullptr && prune_value[0] == '1';
 		if (ImportWanted()) {
 			progress.import_done.store(0);
@@ -5230,7 +6478,7 @@ struct PipelineCache::ProgramCache {
 				// The whole item is in flight (v437t: a crash at ~19,000 also without the library).
 				GplWarmInFlight(worker, key);
 				static const bool trace = [] {
-					const char* value = std::getenv("KYTY_WARM_TRACE");
+					const char* value = KYTY_ENV("KYTY_WARM_TRACE");
 					return value != nullptr && value[0] == '1';
 				}();
 				if (trace) {
@@ -5313,7 +6561,7 @@ struct PipelineCache::ProgramCache {
 			// start retries them one at a time first (suspects). KYTY_WARM_COMPUTE_SINGLE=1: one thread.
 			if (!compute.empty()) {
 				static const bool single = [] {
-					const char* value = std::getenv("KYTY_WARM_COMPUTE_SINGLE");
+					const char* value = KYTY_ENV("KYTY_WARM_COMPUTE_SINGLE");
 					return value != nullptr && value[0] == '1';
 				}();
 				const auto     count   = compute.size();
@@ -5514,7 +6762,7 @@ struct PipelineCache::ProgramCache {
 		// fatal error of the recompiler while compiling it only drops it (RecoverableExitScope).
 		// KYTY_LEDGER_CARRY=0 turns it off.
 		static const bool carry_enabled = [] {
-			const char* value = std::getenv("KYTY_LEDGER_CARRY");
+			const char* value = KYTY_ENV("KYTY_LEDGER_CARRY");
 			return (value == nullptr || value[0] != '0') && Common::RecoverableExitsSupported();
 		}();
 		std::unordered_set<uint64_t> seen; // (cursor, specialization bytes) for this source
@@ -5529,7 +6777,7 @@ struct PipelineCache::ProgramCache {
 		// replayed at the cursors this build uses, with zero_stride_oob cleared, and recorded
 		// under them; KYTY_LEDGER_REKEY=0 replays it as recorded.
 		static const bool rekey_enabled = [] {
-			const char* value = std::getenv("KYTY_LEDGER_REKEY");
+			const char* value = KYTY_ENV("KYTY_LEDGER_REKEY");
 			return value == nullptr || value[0] != '0';
 		}();
 		struct Work {
@@ -5834,7 +7082,7 @@ struct PipelineCache::ProgramCache {
 	// is neither skipped as a whole nor refused a new variant because another variant failed.
 	static bool KeepWorkingVariants() {
 		static const bool enabled = [] {
-			const char* value = std::getenv("KYTY_GAVE_UP_KEEP_WORKING");
+			const char* value = KYTY_ENV("KYTY_GAVE_UP_KEEP_WORKING");
 			return value == nullptr || value[0] != '0';
 		}();
 		return enabled;
@@ -5861,7 +7109,7 @@ struct PipelineCache::ProgramCache {
 	// KYTY_EXPAND_BY_CONSULTED=0: the reuse and fast-program keys hash all of the user data.
 	static bool KeyByConsulted() {
 		static const bool enabled = [] {
-			const char* value = std::getenv("KYTY_EXPAND_BY_CONSULTED");
+			const char* value = KYTY_ENV("KYTY_EXPAND_BY_CONSULTED");
 			return value == nullptr || value[0] != '0';
 		}();
 		return enabled;
@@ -5883,7 +7131,7 @@ struct PipelineCache::ProgramCache {
 			if (no_call_shaders.contains(no_call_key)) {
 				return XXH3_64bits_withSeed(&count, sizeof(count), seed ^ 0x6e6f2d63616c6c73ull);
 			}
-			if (const auto* regs = function_expander.ConsultedUserData(params.code, params.hash,
+			if (const auto* regs = function_expander.ConsultedUserData(params.Source(), params.hash,
 			                                                           wave_size)) {
 				consulted_scratch.clear();
 				consulted_scratch.push_back(static_cast<uint32_t>(count));
@@ -5908,7 +7156,7 @@ struct PipelineCache::ProgramCache {
 		// jungle, 2026-10-10). The same shader with the same user data reuses the result for
 		// 50 ms before it is validated again. KYTY_EXPAND_REUSE_MS=0 validates every time.
 		static const auto reuse = std::chrono::milliseconds([] {
-			const char* value = std::getenv("KYTY_EXPAND_REUSE_MS");
+			const char* value = KYTY_ENV("KYTY_EXPAND_REUSE_MS");
 			return value != nullptr ? std::strtoul(value, nullptr, 10) : 250ul;
 		}());
 		// Code without calls expands to nothing whatever the user data: once the expander has
@@ -5954,7 +7202,7 @@ struct PipelineCache::ProgramCache {
 		} remember {expand_reuse, reuse_key, now, expanded};
 		std::string reason;
 		const bool  expanded_ok = function_expander.Expand(
-		     params.code, params.Base(), user_data,
+		     params.Source(), params.Base(), user_data,
 		     [](uint64_t address, std::span<uint32_t> words) {
 			     return ReadShaderGuestMemoryRaw(nullptr, address, words);
 		     },
@@ -5967,21 +7215,21 @@ struct PipelineCache::ProgramCache {
 		// those shaders (main with the call as s_nop, each target's code, the call's registers and
 		// the user data), once per shader, for the offline translator work.
 		if (static const std::string split_dump = [] {
-			    const char* value = std::getenv("KYTY_RT_SPLIT_DUMP");
+			    const char* value = KYTY_ENV("KYTY_RT_SPLIT_DUMP");
 			    return value != nullptr ? std::string(value) : std::string();
 		    }();
 		    !split_dump.empty() && params.hash != 0 &&
 		    split_dump.find(fmt::format("{:016x}", params.hash)) != std::string::npos) {
 			static std::mutex                           split_mutex;
 			static std::unordered_map<uint64_t, size_t> split_done; // targets in the last dump
-			const char*                                 folder = std::getenv("KYTY_DUMP_GAVE_UP");
+			const char*                                 folder = KYTY_ENV("KYTY_DUMP_GAVE_UP");
 			std::lock_guard                             split_lock(split_mutex);
 			ShaderRecompiler::Decoder::ShaderCallSplit  split;
 			std::string                                 split_reason;
 			bool                                        split_ok = false;
 			if (folder != nullptr) {
 				split_ok = ShaderRecompiler::Decoder::SplitShaderCalls(
-				    params.code, params.Base(), user_data,
+				    params.Source(), params.Base(), user_data,
 				    [](uint64_t address, std::span<uint32_t> words) {
 					    return ReadShaderGuestMemoryRaw(nullptr, address, words);
 				    },
@@ -6021,7 +7269,7 @@ struct PipelineCache::ProgramCache {
 			}
 		}
 		if (expanded_ok && expanded.empty() && reason.empty() && params.hash != 0 &&
-		    !function_expander.HasCalls(params.code)) {
+		    !function_expander.HasCalls(params.Source())) {
 			no_call_shaders.insert(no_call_key);
 		}
 		// The draw-prep scanner cannot run the expander (GPU-thread state), and a program key
@@ -6069,6 +7317,32 @@ struct PipelineCache::ProgramCache {
 		ProgramsMap::value_type*              entry = nullptr;
 		std::chrono::steady_clock::time_point validated {};
 	};
+	// w215 (KYTY_CPU_COST only): the compute shaders whose lookups find no fast entry, every 10 s.
+	static void NoteLookupMiss(uint64_t hash, bool no_calls, bool stale, size_t entries) {
+		static const bool on = KYTY_ENV("KYTY_CPU_COST") != nullptr;
+		if (!on) return;
+		struct Miss { uint64_t n = 0, stale = 0; bool no_calls = false; };
+		static std::map<uint64_t, Miss> misses;
+		static auto                     told = std::chrono::steady_clock::now();
+		auto& m = misses[hash];
+		m.n++;
+		m.stale += stale ? 1u : 0u;
+		m.no_calls = no_calls;
+		const auto now = std::chrono::steady_clock::now();
+		if (now - told < std::chrono::seconds(10)) return;
+		told = now;
+		std::vector<std::pair<uint64_t, uint64_t>> top;
+		for (const auto& [h, v]: misses) top.emplace_back(v.n, h);
+		std::sort(top.rbegin(), top.rend());
+		std::fprintf(stderr, "[lookup-miss] %zu entries:", entries);
+		for (size_t i = 0; i < top.size() && i < 6; i++) {
+			const auto& v = misses[top[i].second];
+			std::fprintf(stderr, " %016" PRIx64 " %llu (too old %llu, no calls %d)", top[i].second, static_cast<unsigned long long>(v.n),
+			             static_cast<unsigned long long>(v.stale), v.no_calls ? 1 : 0);
+		}
+		std::fprintf(stderr, "\n");
+		misses.clear();
+	}
 	static ComputeMemo& ComputeMemoSlot() {
 		thread_local ComputeMemo memo;
 		return memo;
@@ -6098,22 +7372,29 @@ struct PipelineCache::ProgramCache {
 	}
 	// v440 M3: the call targets each callable split has had (pipelineCache.cpp, rt_key_from_split).
 	struct RtUnion {
-		std::map<uint64_t, std::vector<uint32_t>>    targets;  // in the newest generation
-		std::map<uint64_t, std::vector<uint32_t>>    pending;  // seen, joining at the next growth
+		std::map<uint64_t, ShaderRecompiler::IR::RtCode> targets;  // in the newest generation
+		std::map<uint64_t, ShaderRecompiler::IR::RtCode> pending;  // seen, joining at the next growth
 		std::map<uint32_t, std::vector<uint64_t>>    snapshots; // each generation's targets
 		uint32_t                                     generation = 0;
 		std::chrono::steady_clock::time_point        grown {};
 		bool                                         loaded = false; // v441c: the target file was read
 		// v443: targets of the last sessions whose code the guest's memory did not have yet when the
 		// file was read (g442c: 117 of 151 at the title screen); looked at again at each growth.
-		std::map<uint64_t, std::vector<uint32_t>>    later;
+		std::map<uint64_t, ShaderRecompiler::IR::RtCode> later;
 		std::chrono::steady_clock::time_point        later_checked {};
 		// v442b: a known call target whose guest code changed (the game streams other code to the
 		// same address). The next generation, made at once, compiles the new code there; the older
 		// generations run the old code at that address, so none below safe_from is used again.
-		std::map<uint64_t, std::vector<uint32_t>>    replaced;
+		std::map<uint64_t, ShaderRecompiler::IR::RtCode> replaced;
 		uint32_t                                     safe_from    = 0;
 		uint32_t                                     replacements = 0;
+		// w188 (Mac, 12-25: no room for the new data): the set only grew, and past 64 buffers together every new
+		// generation of all four shaders was refused, from minute 46 of a session on (37 refusals). A generation
+		// takes what was called in the last minute; one that left comes back when it is called again (its library
+		// is still there). KYTY_RT_DROP_TARGETS_S=<seconds>, 0: never dropped, as before.
+		std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> last_called;
+		std::set<uint64_t>                           dropped, rejoin;
+		bool                                         refused = false;
 	};
 	std::unordered_map<uint64_t, RtUnion>                          rt_unions;
 	ShaderRecompiler::Decoder::ShaderFunctionExpander             function_expander;
@@ -6336,8 +7617,42 @@ struct PipelineCache::ProgramCache {
 
 	// KYTY_FPS_LOG: the shaders the scanner could not prepare most often (no entry / walk failed),
 	// every 10 s.
+	// w206: also with KYTY_DRAWPREP_STATS=1 (which changes no shader cache key).
+	static bool ScanStatsOn() {
+		static const bool on = Common::FpsLogDiagnostics() || [] {
+			const char* env = KYTY_ENV("KYTY_DRAWPREP_STATS");
+			return env != nullptr && env[0] == '1';
+		}();
+		return on;
+	}
+	// w206, GPU threads: what became of the scanner's refresh, by shader, every 10 s.
+	enum TakeWhy : uint32_t { TakeUsed, TakeNone, TakeEntry, TakeInputs, TakeReads, TakeFills, TakeWhyCount };
+	static bool NoteTake(uint64_t hash, TakeWhy why) {
+		if (ScanStatsOn()) {
+			using Row = std::array<uint64_t, TakeWhyCount>;
+			static thread_local std::unordered_map<uint64_t, Row> rows;
+			static thread_local auto last = std::chrono::steady_clock::now();
+			rows[hash][why]++;
+			if (const auto now = std::chrono::steady_clock::now(); now - last >= std::chrono::seconds(10)) {
+				last = now;
+				std::vector<std::pair<uint64_t, Row>> list(rows.begin(), rows.end());
+				const auto walked = [](const Row& r) { return r[TakeNone] + r[TakeEntry] + r[TakeInputs] + r[TakeReads] + r[TakeFills]; };
+				std::sort(list.begin(), list.end(), [&](const auto& a, const auto& b) { return walked(a.second) > walked(b.second); });
+				for (size_t i = 0; i < list.size() && i < 14; i++) {
+					const auto& r = list[i].second;
+					std::fprintf(stderr, "[scan-take] %016llx used %llu | none %llu entry %llu inputs %llu reads %llu fills %llu\n",
+					             static_cast<unsigned long long>(list[i].first), static_cast<unsigned long long>(r[TakeUsed]),
+					             static_cast<unsigned long long>(r[TakeNone]), static_cast<unsigned long long>(r[TakeEntry]),
+					             static_cast<unsigned long long>(r[TakeInputs]), static_cast<unsigned long long>(r[TakeReads]),
+					             static_cast<unsigned long long>(r[TakeFills]));
+				}
+				rows.clear();
+			}
+		}
+		return why == TakeUsed;
+	}
 	static void NoteScanMiss(uint64_t hash, bool walk) {
-		static const bool log = Common::FpsLogDiagnostics();
+		static const bool log = ScanStatsOn();
 		if (!log) return;
 		static std::mutex                                                  mutex;
 		static std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> misses;
@@ -6373,11 +7688,15 @@ struct PipelineCache::ProgramCache {
 	// certificate cannot cover a read it did not record.
 	static bool ReadRecorded(void* userdata, uint64_t address, std::span<uint32_t> values) {
 		auto& reader = *static_cast<RecordingReader*>(userdata);
+		// v495 W4: the pages' clean stamps before the probe's clean check reads them.
+		reader.reads->NotePages(address, values.size_bytes());
+		BufferPeek::Check::OtherThreadPeek(address, values.size_bytes()); // R1 check (scanner thread)
+		bool verified = false;
 		if (!ReadShaderGuestMemoryProbe(&reader.cache, address, values) &&
-		    !SrtVerifyRead(address, values)) {
+		    !(verified = SrtVerifyRead(address, values))) {
 			reader.failed = true;
 			// KYTY_FPS_LOG: the first refused reads of each shader, and why.
-			static const bool log = Common::FpsLogDiagnostics();
+			static const bool log = ScanStatsOn();
 			if (log) {
 				static std::mutex                                 diag_mutex;
 				static std::unordered_map<uint64_t, uint32_t>     diag_seen;
@@ -6393,6 +7712,9 @@ struct PipelineCache::ProgramCache {
 				}
 			}
 			return false;
+		}
+		if (verified) {
+			reader.reads->PoisonPages(address, values.size_bytes());
 		}
 		reader.reads->Add(address, values.data(), static_cast<uint32_t>(values.size_bytes()));
 		return true;
@@ -6467,6 +7789,61 @@ struct PipelineCache::ProgramCache {
 			NoteScanMiss(params.hash, true);
 			return false;
 		}
+		result.plan.Clear();
+		if (ItemPlan::Build()) { // R2 step 1: the texture part of the item's plan, read-only
+			const Permutation* p = entry->published_permutation.load(std::memory_order_acquire);
+			if (p == nullptr || !SpecializationFits(p->specialization, result.specialization, result.resources)) {
+				ItemPlan::NoteNoProgram();
+			} else {
+				const auto& images = p->program.info.images;
+				result.plan.program = &p->program;
+				result.plan.images.resize(images.size());
+				for (size_t i = 0; i < images.size(); i++) {
+					ItemPlan::PlannedImage  planned;
+					TextureCache::ImageDesc descs[2] {};
+					bool                    exact[2] {};
+					if (i < result.resources.images.size()) {
+						planned.count = ItemPlan::BuildTextureDescs(images[i], result.resources.images[i], descs, exact);
+						for (int k = 0; k < planned.count; k++) {
+							planned.kind[k] =
+							    TextureCache::PeekImageShared(descs[k], exact[k], planned.id[k], &planned.token[k]);
+						}
+					}
+					ItemPlan::NotePlanned(planned);
+					result.plan.images[i] = planned;
+				}
+				// FindBuffers' sources with the lock-free buffer lookup (BufferPeek).
+				result.plan.buffer_epoch = BufferPeek::Epoch();
+				const auto& layout = p->program.bindings;
+				if (layout.memory_offset_count != 0 && !layout.descriptors.empty()) {
+					for (const auto resource: layout.descriptors.front().resources) {
+						ItemPlan::PlannedBuffer planned;
+						if (resource < result.resources.buffers.size()) {
+							const auto descriptor =
+							    DecodeNativeDescriptor<ShaderBufferResource>(result.resources.buffers[resource]);
+							const uint64_t address = descriptor.Base48(), requested = descriptor.GetSize();
+							if (address >= BufferCache::CACHING_PAGESIZE && requested != 0) {
+								const uint64_t size = Libs::LibKernel::Memory::TryClampRangeSize(address, requested);
+								if (size != 0) {
+									planned.address = address;
+									planned.size    = size;
+									if (const auto* r = BufferPeek::Peek(address, size); r != nullptr) {
+										planned.kind = 3;
+										planned.id   = {r->slot_index, r->slot_generation};
+									} else {
+										planned.kind = BufferPeek::Enabled() ? 0 : -2;
+									}
+								}
+							}
+						} else {
+							planned.kind = -2;
+						}
+						ItemPlan::NoteBufferPlanned(planned.kind);
+						result.plan.buffers.push_back(planned);
+					}
+				}
+			}
+		}
 		static std::atomic<uint64_t> serials {0};
 		result.ok       = true;
 		result.consumed = false;
@@ -6474,6 +7851,177 @@ struct PipelineCache::ProgramCache {
 		DrawPrep::Add(DrawPrep::Counter::Prepared);
 		return true;
 	}
+
+	// w219. The shader (a bottom-up BVH refit) takes s0-3, a V#, and s4-5, an object; its other buffers are at offsets the object
+	// holds, with counts from it. Everything else in its snapshot is as the last full refresh of the same entry left it; which slot
+	// is which buffer is learned from that refresh, and nothing is done directly unless every slot was recognised.
+	struct DirectRefresh {
+		static constexpr uint64_t Hash = 0xbad108e74fb72e9full;
+		static constexpr uint32_t Made = 7;
+		using V                        = std::array<uint32_t, 4>;
+		const SourceEntry*               entry = nullptr;
+		std::vector<uint32_t>            slots; // for each of the snapshot's buffers, which made V# it is
+		std::vector<std::pair<uint32_t, uint64_t>> reads; // w220: the refresh's reads: offset from the object, size
+		static constexpr std::array<uint32_t, 8> Flat = {0x48, 0x4c, 0x80, 0x58, 0x60, 0x38, 0x3c, 0x74}; // the flat SRT, w220
+		struct Object {
+			uint64_t                 address = 0;
+			std::array<uint32_t, 19> words {}; // +0x38 .. +0x80
+			[[nodiscard]] uint32_t   At(uint32_t offset) const { return words[(offset - 0x38u) / 4u]; }
+		};
+		// check mode: what Take would have left
+		bool                                   have_expected = false;
+		ShaderRecompiler::IR::ResourceSnapshot expected;
+		uint64_t taken = 0, learned = 0, not_learned = 0, refused = 0, checked = 0, wrong = 0;
+		std::chrono::steady_clock::time_point told {};
+
+		static int Mode() {
+			static const int mode = [] {
+				const char* value = KYTY_ENV("KYTY_DIRECT_REFRESH");
+				return value != nullptr ? std::atoi(value) : 0;
+			}();
+			return mode;
+		}
+		static bool Make(std::span<const uint32_t> user, std::array<V, Made>& made, Object& kept) {
+			if (user.size() < 6) return false;
+			const uint32_t lo = user[4], hi = user[5] & 0xffffu; // s_pack_ll_b32_b16
+			const uint64_t object = uint64_t {lo} | (uint64_t {hi} << 32u);
+			auto&          o = kept.words;
+			kept.address     = object;
+			if (object < 0x10000u || (object & 3u) != 0) return false;
+			DrawPipe::DrainIfPendingWrite(object + 0x38u, sizeof(o));
+			if (Libs::LibKernel::Memory::IsGpuBufferPending(object + 0x38u, sizeof(o)) || SrtBytesGpuWritten(object + 0x38u, sizeof(o)) ||
+			    !Libs::LibKernel::Memory::TryReadBacking(object + 0x38u, o.data(), sizeof(o))) {
+				return false;
+			}
+			const auto at = [&](uint32_t offset) { return o[(offset - 0x38u) / 4u]; };
+			const auto moved = [&](uint32_t offset) { // s_add_u32, s_addc_u32
+				return object + (uint64_t {at(offset)} | (uint64_t {at(offset + 4u)} << 32u));
+			};
+			const uint64_t starts = moved(0x48u), counters = moved(0x38u);
+			made[0] = {static_cast<uint32_t>(starts), static_cast<uint32_t>(starts >> 32u) | (1u << 18u), at(0x80u) >> 2u, 0x16204u};
+			made[1] = {lo, hi | 0x400000u, at(0x58u), 0x10016204u};
+			made[2] = {lo, hi | 0x80000u, at(0x60u), 0x16204u};
+			made[3] = {lo, hi | 0x400000u, at(0x58u), 0x16204u};
+			made[4] = {user[0], user[1], user[2], user[3]};
+			made[5] = {static_cast<uint32_t>(counters), static_cast<uint32_t>(counters >> 32u) | (1u << 18u), at(0x74u), 0x16204u};
+			made[6] = {lo, hi | 0x1000000u, 1u, 0x16204u};
+			return true;
+		}
+		static bool Is(const ShaderRecompiler::IR::DescriptorValue& value, const V& v) {
+			return value.dword_count == 4u && std::equal(v.begin(), v.end(), value.dwords.begin());
+		}
+		void Fill(ShaderRecompiler::IR::ResourceSnapshot& to, const std::array<V, Made>& made, const Object& object, std::span<const uint32_t> user) const {
+			for (size_t i = 0; i < Flat.size(); i++) to.flattened_srt[i] = object.At(Flat[i]); // w220
+			to.specialization_reads.clear();
+			for (const auto& [offset, size]: reads) to.specialization_reads.emplace_back(object.address + offset, size);
+			for (size_t i = 0; i < slots.size(); i++) std::copy(made[slots[i]].begin(), made[slots[i]].end(), to.buffers[i].dwords.begin());
+			to.user_data.assign(user.begin(), user.end());
+		}
+		// true: the entry holds this dispatch's resources.
+		bool Take(SourceEntry& now, const ShaderRecompiler::IR::SrtRuntime& runtime) {
+			have_expected = false;
+			if (entry != &now || slots.empty() || slots.size() != now.resources.buffers.size() || !now.resources.gpu_fills.empty() ||
+			    !now.resources.srt_verify.empty() || now.resources.flattened_srt.size() != Flat.size()) {
+				return false;
+			}
+			std::array<V, Made> made;
+			Object              object;
+			if (!Make(runtime.user_data, made, object)) {
+				refused++;
+				return false;
+			}
+			if (Mode() == 1) {
+				expected = now.resources;
+				Fill(expected, made, object, runtime.user_data);
+				have_expected = true;
+				return false;
+			}
+			Fill(now.resources, made, object, runtime.user_data);
+			taken++;
+			return true;
+		}
+		void After(SourceEntry& now, const ShaderRecompiler::IR::SrtRuntime& runtime) {
+			const auto&         real = now.resources;
+			std::array<V, Made> made;
+			Object              object;
+			if (have_expected) {
+				have_expected = false;
+				checked++;
+				const char* field = DiffRefresh(expected, now.specialization, real, now.specialization);
+				if (field != nullptr && wrong++ < 24) {
+					std::string text = field;
+					for (size_t i = 0; i < real.flattened_srt.size() && i < expected.flattened_srt.size(); i++) {
+						if (real.flattened_srt[i] != expected.flattened_srt[i]) text += fmt::format(" f{} {:08x} not {:08x}", i, expected.flattened_srt[i], real.flattened_srt[i]);
+					}
+					for (const auto& read: real.specialization_reads) {
+						if (std::ranges::find(expected.specialization_reads, read) == expected.specialization_reads.end()) text += fmt::format(" read {:x}/{} not made", read.first, read.second);
+					}
+					for (const auto& read: expected.specialization_reads) {
+						if (std::ranges::find(real.specialization_reads, read) == real.specialization_reads.end()) text += fmt::format(" read {:x}/{} made", read.first, read.second);
+					}
+					for (size_t i = 0; i < real.buffers.size() && i < expected.buffers.size(); i++) {
+						if (real.buffers[i] == expected.buffers[i]) continue;
+						text += fmt::format(" b{} {:08x} {:08x} {:08x} {:08x} not {:08x} {:08x} {:08x} {:08x}", i, expected.buffers[i].dwords[0],
+						                    expected.buffers[i].dwords[1], expected.buffers[i].dwords[2], expected.buffers[i].dwords[3], real.buffers[i].dwords[0],
+						                    real.buffers[i].dwords[1], real.buffers[i].dwords[2], real.buffers[i].dwords[3]);
+					}
+					for (size_t i = 0; i < real.buffer_write_extents.size() && i < expected.buffer_write_extents.size(); i++) {
+						const auto &a = expected.buffer_write_extents[i], &b = real.buffer_write_extents[i];
+						if (!(a == b)) text += fmt::format(" w{} {}..{} {} not {}..{} {}", i, a.begin, a.end, a.valid, b.begin, b.end, b.valid);
+					}
+					std::fprintf(stderr, "[direct-refresh] WRONG: %s\n", text.c_str());
+				}
+			} else if ((entry != &now || slots.empty()) && Make(runtime.user_data, made, object)) {
+				std::vector<uint32_t> found;
+				for (const auto& value: real.buffers) {
+					const auto which = std::ranges::find_if(made, [&](const V& v) { return Is(value, v); });
+					if (which == made.end()) break;
+					found.push_back(static_cast<uint32_t>(which - made.begin()));
+				}
+				bool flat = real.flattened_srt.size() == Flat.size(); // w220
+				for (size_t i = 0; flat && i < Flat.size(); i++) flat = real.flattened_srt[i] == object.At(Flat[i]);
+				std::vector<std::pair<uint32_t, uint64_t>> relative;
+				for (const auto& [address, size]: real.specialization_reads) {
+					flat = flat && address >= object.address + 0x38u && address + size <= object.address + 0x84u;
+					relative.emplace_back(static_cast<uint32_t>(address - object.address), size);
+				}
+				if (flat && found.size() == real.buffers.size() && real.images.empty() && real.samplers.empty() && real.gpu_fills.empty() &&
+				    real.srt_verify.empty()) {
+					entry = &now;
+					slots = std::move(found);
+					reads = std::move(relative);
+					learned++;
+					std::string text;
+					for (const auto slot: slots) text += fmt::format(" {}", slot);
+					text += " reads";
+					for (const auto& [offset, size]: reads) text += fmt::format(" +{:x}/{}", offset, size);
+					for (const auto& e: real.buffer_write_extents) text += fmt::format(" | {}..{} {}", e.begin, e.end, e.valid);
+					std::fprintf(stderr, "[direct-refresh] mode %d, slots%s, flattened %zu, reads %zu\n", Mode(), text.c_str(),
+					             real.flattened_srt.size(), real.specialization_reads.size());
+				} else if (not_learned++ < 4) {
+					std::fprintf(stderr, "[direct-refresh] buffer %zu of %zu is none of the made ones (images %zu, fills %zu, verify %zu)\n",
+					             found.size(), real.buffers.size(), real.images.size(), real.gpu_fills.size(), real.srt_verify.size());
+					std::string text;
+					for (const auto word: real.flattened_srt) text += fmt::format(" {:08x}", word);
+					text += " | object";
+					for (const auto word: object.words) text += fmt::format(" {:08x}", word);
+					text += " | reads";
+					for (const auto& [offset, size]: relative) text += fmt::format(" {:x}/{}", offset, size);
+					std::fprintf(stderr, "[direct-refresh] flat%s\n", text.c_str());
+				}
+			}
+			Tell();
+		}
+		void Tell() {
+			const auto now = std::chrono::steady_clock::now();
+			if (now - told < std::chrono::seconds(10)) return;
+			told = now;
+			std::fprintf(stderr, "[direct-refresh] so far: %llu direct, %llu refused, %llu checked, %llu wrong | learned %llu, not %llu\n",
+			             static_cast<unsigned long long>(taken), static_cast<unsigned long long>(refused), static_cast<unsigned long long>(checked),
+			             static_cast<unsigned long long>(wrong), static_cast<unsigned long long>(learned), static_cast<unsigned long long>(not_learned));
+		}
+	};
+	DirectRefresh direct_refresh;
 
 	// The first field in which two refreshes differ, or null.
 	static const char* DiffRefresh(const ShaderRecompiler::IR::ResourceSnapshot&       a,
@@ -6507,50 +8055,62 @@ struct PipelineCache::ProgramCache {
 	// from the same program, user data and shader base and its bytes are unchanged and clean.
 	bool TakeScanned(SourceEntry& entry, ShaderType stage,
 	                 const ShaderRecompiler::IR::SrtRuntime& runtime, uint64_t hash) {
+		std::optional<CpuCost::Phase> take_sub_; // v493: sub-phases (KYTY_CPU_COST)
+		take_sub_.emplace("Scan::Take");
+		if (ItemPlan::Build()) ItemPlan::MaybeReport(); // R2
 		auto* result = DrawPrep::Take(static_cast<uint32_t>(stage));
 		if (result == nullptr) {
-			return false;
+			return NoteTake(hash, TakeNone);
 		}
+		take_sub_.emplace("Scan::Inputs");
 		if (result->entry != &entry) {
 			DrawPrep::Add(DrawPrep::Counter::MissEntry);
-			return false;
+			return NoteTake(hash, TakeEntry);
 		}
 		// Verified values only while the shader verifies (it may have reported since the scan).
 		if (!result->resources.srt_verify.empty() &&
 		    !SrtVerifyProgram(entry.resource_plan, stage, hash)) {
 			DrawPrep::Add(DrawPrep::Counter::MissInputs);
-			return false;
+			return NoteTake(hash, TakeInputs);
 		}
 		// Used already by an earlier draw of this packet: the entry must still hold its refresh.
 		const bool again = result->consumed;
 		if (again && entry.prepared_serial != result->serial) {
 			DrawPrep::Add(DrawPrep::Counter::MissNone);
-			return false;
+			return NoteTake(hash, TakeNone);
 		}
 		if (result->shader_base != runtime.shader_base ||
 		    !std::ranges::equal(result->user_data, runtime.user_data) ||
 		    result->gpu_fills != (runtime.gpu_written != nullptr)) {
 			DrawPrep::Add(DrawPrep::Counter::MissInputs);
-			return false;
+			return NoteTake(hash, TakeInputs);
 		}
 		if (stage == ShaderType::Compute &&
 		    (!std::ranges::equal(result->workgroup_counts, runtime.workgroup_counts) ||
 		     result->workgroup_size != runtime.workgroup_size)) {
 			DrawPrep::Add(DrawPrep::Counter::MissInputs);
-			return false;
+			return NoteTake(hash, TakeInputs);
 		}
-		if (!result->reads.Validate()) {
+		take_sub_.reset();
+		const bool reads_valid = result->reads.Validate();
+		if (SegCensus::Enabled()) { // v504/v505 check-only
+			SegCensus::NoteItemBytes(result->reads, reads_valid);
+			SegCensus::NoteItem(result->reads.CensusNewestChange(), result->reads.PageCount(), reads_valid);
+		}
+		if (!reads_valid) {
 			DrawPrep::Add(DrawPrep::Counter::MissReads);
-			return false;
+			return NoteTake(hash, TakeReads);
 		}
+		take_sub_.emplace("Scan::Fills");
 		// A slot left to the GPU must still be GPU-written, or the walk here would read it.
 		for (const auto& fill: (again ? entry.resources : result->resources).gpu_fills) {
 			if (!SrtBytesGpuWritten(fill.address, sizeof(uint32_t))) {
 				DrawPrep::Add(DrawPrep::Counter::MissReads);
-				return false;
+				return NoteTake(hash, TakeFills);
 			}
 		}
 		result->consumed = true;
+		if (ItemPlan::Build() && !again) ItemPlan::Take(&entry.resources, result->plan); // R2
 		// The refresh as it will be used: the result's before the swap, the entry's when again.
 		const auto& used_resources      = again ? entry.resources : result->resources;
 		const auto& used_specialization = again ? entry.specialization : result->specialization;
@@ -6601,16 +8161,17 @@ struct PipelineCache::ProgramCache {
 				}
 			}
 		}
+		take_sub_.emplace("Scan::Swap");
 		if (again) {
 			DrawPrep::Add(DrawPrep::Counter::Reused);
-			return true;
+			return NoteTake(hash, TakeUsed);
 		}
 		// Swapped, not moved: the entry's old buffers go back to the scanner with the result.
 		std::swap(entry.resources, result->resources);
 		std::swap(entry.specialization, result->specialization);
 		entry.prepared_serial = result->serial;
 		DrawPrep::Add(DrawPrep::Counter::Used);
-		return true;
+		return NoteTake(hash, TakeUsed);
 	}
 
 	void SetDeferTranslation(bool value) { defer_translation = value; }
@@ -6695,7 +8256,7 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
 		// KYTY_PIPELINE_THREADS: the driver compiles pipelines in parallel; a new area brings dozens
 		// at once (up to 171 a second at a save load), so a third of the cores, 2 to 8.
 		const auto threads = [] {
-			if (const char* value = std::getenv("KYTY_PIPELINE_THREADS"); value != nullptr) {
+			if (const char* value = KYTY_ENV("KYTY_PIPELINE_THREADS"); value != nullptr) {
 				return std::clamp(static_cast<uint32_t>(std::strtoul(value, nullptr, 10)), 1u, 16u);
 			}
 			return std::clamp(std::thread::hardware_concurrency() / 3u, 2u, 8u);
@@ -6721,7 +8282,7 @@ void PipelineCache::StartPipelinePrecompile() {
 	// tessellation stages per VS/PS pair; fr7's opening had 10 monolithic misses of 5-430 ms).
 	// They are kept in their own file (<title>.mrecipes), so the recipes of sessions before GPL
 	// (v436z zr2 lost the device with those and GPL on) are not built. KYTY_PIPELINE_RECIPES=0: off.
-	const char* value   = std::getenv("KYTY_PIPELINE_RECIPES");
+	const char* value   = KYTY_ENV("KYTY_PIPELINE_RECIPES");
 	const bool  enabled = value == nullptr || value[0] != '0';
 	if (!enabled || m_driver_cache_path.empty()) {
 		return;
@@ -6778,7 +8339,7 @@ void PipelineCache::StartPipelinePrecompile() {
         // store's old copy a pipeline no draw asks for. Both stay in the file (another build or
         // a later carry-over may use them). KYTY_PIPELINE_RECIPE_FILTER=0: build every recipe.
         static const bool filter = [] {
-            const char* value = std::getenv("KYTY_PIPELINE_RECIPE_FILTER");
+            const char* value = KYTY_ENV("KYTY_PIPELINE_RECIPE_FILTER");
             return value == nullptr || value[0] != '0';
         }();
         uint32_t left_duplicate = 0, left_obsolete = 0;
@@ -6806,7 +8367,7 @@ void PipelineCache::StartPipelinePrecompile() {
         progress.pipelines_active.store(true, std::memory_order_release);
         const auto begin   = std::chrono::steady_clock::now();
         const auto threads = [] {
-            if (const char* value = std::getenv("KYTY_PIPELINE_PRECOMPILE_THREADS"); value != nullptr) {
+            if (const char* value = KYTY_ENV("KYTY_PIPELINE_PRECOMPILE_THREADS"); value != nullptr) {
                 return std::clamp(static_cast<uint32_t>(std::strtoul(value, nullptr, 10)), 1u, 16u);
             }
             return 6u;
@@ -7024,7 +8585,7 @@ void PipelineCache::InitializeDriverCache() {
 	// below the per-file limit, and a save writes only the shards that changed.
 	// KYTY_AUX_CACHES=0: everything in the main cache.
 	static const bool aux_enabled = [] {
-		const char* value = std::getenv("KYTY_AUX_CACHES");
+		const char* value = KYTY_ENV("KYTY_AUX_CACHES");
 		return value == nullptr || value[0] != '0';
 	}();
 	bool aux_complete = true;
@@ -7098,7 +8659,7 @@ void PipelineCache::InitializeDriverCache() {
 	}
 	GplWarmSetCachesComplete(aux_complete);
 	static const unsigned long save_s = [] {
-		const char* value = std::getenv("KYTY_PIPELINE_CACHE_SAVE_S");
+		const char* value = KYTY_ENV("KYTY_PIPELINE_CACHE_SAVE_S");
 		return value != nullptr ? std::strtoul(value, nullptr, 10) : 180ul;
 	}();
 	if (save_s != 0) {
@@ -7146,7 +8707,7 @@ void PipelineCache::Save() {
 	// KYTY_GPL_STALE_MISSES (default 8; 0: off).
 	{
 		static const uint64_t limit = [] {
-			const char* value = std::getenv("KYTY_GPL_STALE_MISSES");
+			const char* value = KYTY_ENV("KYTY_GPL_STALE_MISSES");
 			return value != nullptr ? std::strtoull(value, nullptr, 10) : 8ull;
 		}();
 		const auto misses = ZeroCompileCount(ZeroCompileEvent::LibraryMiss);
@@ -7180,7 +8741,7 @@ void PipelineCache::Save() {
 		// a compiled library adds ~80 KB when its key is new). Nothing made now is kept either, so the
 		// shards start over at the next start. KYTY_GPL_REBUILD_MIN (default 1000 compiled; 0: off).
 		static const uint32_t rebuild_min = [] {
-			const char* value = std::getenv("KYTY_GPL_REBUILD_MIN");
+			const char* value = KYTY_ENV("KYTY_GPL_REBUILD_MIN");
 			return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 1000u;
 		}();
 		const uint32_t compiled = g_warm_fresh.load(std::memory_order_relaxed);
@@ -7353,7 +8914,7 @@ bool PipelineCache::WriteDriverCacheFile(vk::PipelineCache cache, const std::fil
 // at once instead; a one-time cost per program, none once the disk caches hold it.
 bool SmallColorTargetDraw(const HW::Context& context) {
 	static const uint32_t limit = [] {
-		const char* value = std::getenv("KYTY_SMALL_TARGET_SYNC");
+		const char* value = KYTY_ENV("KYTY_SMALL_TARGET_SYNC");
 		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 1024u;
 	}();
 	if (limit == 0) {
@@ -7384,7 +8945,7 @@ bool SmallColorTargetDraw(const HW::Context& context) {
 static void ApplyEarlyTestsWithKill(const HW::ShaderRegisters& sh, const HW::Context& context,
                                     uint64_t hash, ShaderPixelInputInfo& pixel_info) {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_EARLY_Z_KILL");
+		const char* value = KYTY_ENV("KYTY_EARLY_Z_KILL");
 		return value == nullptr || value[0] != '0';
 	}();
 	const auto& db = sh.db_shader_control;
@@ -7396,10 +8957,16 @@ static void ApplyEarlyTestsWithKill(const HW::ShaderRegisters& sh, const HW::Con
 	if (!depth.z_enable && !depth.stencil_enable) {
 		return;
 	}
-	if (depth.z_enable && depth.z_write_enable) {
+	// w242, a measurement only: KYTY_EARLY_Z_KILL=2 tests early with depth writes too. The killed
+	// pixels keep the depth they wrote (wrong at cut-out edges); it shows what the lost early test costs.
+	static const bool measure = [] {
+		const char* value = KYTY_ENV("KYTY_EARLY_Z_KILL");
+		return value != nullptr && value[0] == '2';
+	}();
+	if (depth.z_enable && depth.z_write_enable && !measure) {
 		return;
 	}
-	if (depth.stencil_enable) {
+	if (depth.stencil_enable && !measure) {
 		const auto& mask = context.GetStencilMask();
 		if (mask.stencil_writemask != 0 || (depth.backface_enable && mask.stencil_writemask_bf != 0)) {
 			return;
@@ -7410,7 +8977,7 @@ static void ApplyEarlyTestsWithKill(const HW::ShaderRegisters& sh, const HW::Con
 	pixel_info.ps_early_z           = true;
 	pixel_info.ps_pixel_kill_enable = false;
 	static const bool log = [] {
-		const char* value = std::getenv("KYTY_LOG_EARLY_Z_KILL");
+		const char* value = KYTY_ENV("KYTY_LOG_EARLY_Z_KILL");
 		return value != nullptr && value[0] == '1';
 	}();
 	if (log) {
@@ -7435,11 +9002,11 @@ static void ApplyEarlyTestsWithKill(const HW::ShaderRegisters& sh, const HW::Con
 static void ApplyDepthBeforeShader(const HW::ShaderRegisters& sh, uint64_t hash,
                                    ShaderPixelInputInfo& pixel_info) {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_DEPTH_BEFORE_SHADER");
+		const char* value = KYTY_ENV("KYTY_DEPTH_BEFORE_SHADER");
 		return value != nullptr && value[0] == '1';
 	}();
 	static const bool log = [] {
-		const char* value = std::getenv("KYTY_LOG_DEPTH_BEFORE_SHADER");
+		const char* value = KYTY_ENV("KYTY_LOG_DEPTH_BEFORE_SHADER");
 		return value != nullptr && value[0] == '1';
 	}();
 	const auto& db = sh.db_shader_control;
@@ -7646,7 +9213,7 @@ PipelineCache::GraphicsPrograms PipelineCache::GetGraphicsPrograms(
 	// it starts at 0/7, so a module does not depend on its partner (the shipped list needs no
 	// pairing). Tessellation pipelines keep the chain.
 	static const bool anchor_enabled = [] {
-		const char* value = std::getenv("KYTY_PUSH_ANCHOR");
+		const char* value = KYTY_ENV("KYTY_PUSH_ANCHOR");
 		return value == nullptr || value[0] != '0';
 	}();
 	const bool anchored = anchor_enabled && !tess_active;
@@ -7747,7 +9314,7 @@ bool PipelineCache::DrawPrepGraphics(
 
 bool PipelineCache::SrtDeferEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_SRT_DEFER");
+		const char* value = KYTY_ENV("KYTY_SRT_DEFER");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -7788,16 +9355,79 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 	                                         ? *m_async_program_cache
 	                                         : *m_program_cache;
 	const ShaderComputeInputInfo input_before = input_info;
+	// w51: with a ready generation to run, a new one is translated on a worker (t_rt_async_ok).
+	const bool rt_split_shader = RtCallablesFor(params.hash);
+	t_rt_async_ok              = rt_split_shader; // (a new generation, not the first: Get)
 	auto              program          = cache.Get(params, input_info, push_data_cursor);
+	t_rt_async_ok                      = false;
+	// w51: no program while its new generation translates: the last ready generation runs.
+	// w190: the shader has two variants (static states). Once one's pipeline of the newest generation was ready,
+	// the other one, still building, had no fallback (last == newest): no reflections until it was built.
+	// Now the newest generation this variant has a ready pipeline of runs.
+	const auto run_older = [&](uint32_t not_this) {
+		const auto list = m_rt_ready.find(params.hash);
+		if (list == m_rt_ready.end()) return false;
+		for (auto it = list->second.rbegin(); it != list->second.rend(); ++it) {
+			if (*it == not_this) continue;
+			ShaderComputeInputInfo older  = input_before;
+			uint32_t               cursor = 0;
+			t_rt_forced_generation        = *it;
+			auto fallback                 = cache.Get(params, older, cursor);
+			t_rt_forced_generation        = 0;
+			if (!fallback || fallback.rt_callables == nullptr || fallback.rt_callables->generation != *it) continue;
+			const auto built = m_compute_pipelines.find(fallback.id);
+			if (built == m_compute_pipelines.end() ||
+			    (built->second->rt_ready != nullptr && !built->second->rt_ready->load(std::memory_order_acquire))) {
+				continue;
+			}
+			program          = fallback;
+			input_info       = older;
+			push_data_cursor = cursor;
+			return true;
+		}
+		return false;
+	};
+	static const bool per_variant = [] {
+		const char* value = KYTY_ENV("KYTY_RT_VARIANT_FALLBACK");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (!program && rt_split_shader && RtFallbackEnabled() && per_variant) {
+		run_older(0);
+	} else if (!program && rt_split_shader && RtFallbackEnabled()) {
+		if (const uint32_t last = m_rt_last_ready[params.hash]; last != 0) {
+			ShaderComputeInputInfo older  = input_before;
+			uint32_t               cursor = 0;
+			t_rt_forced_generation        = last;
+			auto fallback                 = cache.Get(params, older, cursor);
+			t_rt_forced_generation        = 0;
+			if (fallback && fallback.rt_callables != nullptr && fallback.rt_callables->generation == last) {
+				program          = fallback;
+				input_info       = older;
+				push_data_cursor = cursor;
+			}
+		}
+	}
+	if (!program && rt_split_shader) {
+		// w178: nothing of it can run yet: the other ray-tracing shaders clear the images they share (AnyMissing).
+		Common::RtSwitch::g_unfinished_ms.store(Common::RtSwitch::NowMs(), std::memory_order_relaxed);
+	}
 	// v440 M3: a callable split whose newest generation's pipeline is still being built runs the
 	// last generation whose pipeline is ready (its new call targets call nothing meanwhile).
 	if (program && program.rt_callables != nullptr) {
 		const auto& pipeline = GetComputePipeline(input_info, program);
 		auto&       last     = m_rt_last_ready[params.hash];
 		if (pipeline.rt_ready == nullptr || pipeline.rt_ready->load(std::memory_order_acquire)) {
-			last = program.rt_callables->generation;
+			last       = program.rt_callables->generation;
+			auto& list = m_rt_ready[params.hash];
+			if (std::find(list.begin(), list.end(), last) == list.end()) {
+				list.push_back(last);
+				std::sort(list.begin(), list.end());
+				if (list.size() > 8) list.erase(list.begin());
+			}
+		} else if (RtFallbackEnabled() && per_variant && RtSceneTargetsOn()) {
+			run_older(program.rt_callables->generation);
 		} else if (RtFallbackEnabled() && last != 0 && last != program.rt_callables->generation &&
-		           last >= program.rt_callables->safe_from) {
+		           (RtSceneTargetsOn() || last >= program.rt_callables->safe_from)) { // (w183: RtDisableChangedTargets)
 			ShaderComputeInputInfo older  = input_before;
 			uint32_t               cursor = 0;
 			t_rt_forced_generation        = last;
@@ -8130,7 +9760,7 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
 	// are skipped. KYTY_SLOW_GRAPHICS_TRY=1: build it anyway, without driver optimization
 	// (PrepareGraphicsPipeline), on the worker; its draws wait for it like any other pipeline's.
 	static const bool slow_try = [] {
-		const char* value = std::getenv("KYTY_SLOW_GRAPHICS_TRY");
+		const char* value = KYTY_ENV("KYTY_SLOW_GRAPHICS_TRY");
 		return value != nullptr && value[0] == '1';
 	}();
 	if (!slow_try &&
@@ -8185,7 +9815,7 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
 	// while its pipeline compiles left that data unwritten: the next draws read garbage counts and
 	// faulted (device lost as the title scene first appeared, ~1 run in 4). These compile at once.
 	// KYTY_DEFER_WRITING_DRAWS=1 restores deferring them.
-	static const bool defer_writing = std::getenv("KYTY_DEFER_WRITING_DRAWS") != nullptr;
+	static const bool defer_writing = KYTY_ENV("KYTY_DEFER_WRITING_DRAWS") != nullptr;
 	const auto stage_writes = [](const auto* program) {
 		if (program == nullptr) {
 			return false;
@@ -8213,11 +9843,11 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
 	// 2026-10-20 (VS 0xd1ea70c7117d4d3a, PS 0x85892b3b3d0a61ba), which froze the game for good on
 	// the GPU thread. Past the wait the draw is skipped like a background compile's.
 	static const std::chrono::milliseconds sync_wait = [] {
-		const char* value = std::getenv("KYTY_PIPELINE_SYNC_WAIT_MS");
+		const char* value = KYTY_ENV("KYTY_PIPELINE_SYNC_WAIT_MS");
 		return std::chrono::milliseconds(value != nullptr ? std::strtoul(value, nullptr, 10) : 3000u);
 	}();
 	static const std::chrono::milliseconds write_wait = [] {
-		const char* value = std::getenv("KYTY_PIPELINE_WRITE_WAIT_MS");
+		const char* value = KYTY_ENV("KYTY_PIPELINE_WRITE_WAIT_MS");
 		return std::chrono::milliseconds(value != nullptr ? std::strtoul(value, nullptr, 10) : 10000u);
 	}();
 	const bool background = may_defer && (defer_writing || !writes_memory) &&
@@ -8229,7 +9859,7 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
 	// GPU thread then waits for (0.4-1.2 ms a wait in those runs, ~100 waits in the first second of
 	// an area). KYTY_GPL_INLINE_LINK=0: as before.
 	static const bool inline_link = [] {
-		const char* value = std::getenv("KYTY_GPL_INLINE_LINK");
+		const char* value = KYTY_ENV("KYTY_GPL_INLINE_LINK");
 		return value == nullptr || value[0] != '0';
 	}();
 	const bool link_now = inline_link && build->gpl && GplLibrariesReady(*build);
@@ -8249,7 +9879,7 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
 		cached->pending   = job;
 		Profiler::Add(Profiler::Counter::PipelinesPending);
 		static const bool urgent_first = [] {
-			const char* value = std::getenv("KYTY_PIPELINE_URGENT_FIRST");
+			const char* value = KYTY_ENV("KYTY_PIPELINE_URGENT_FIRST");
 			return value == nullptr || value[0] != '0';
 		}();
 		m_compiler->Submit(job, urgent_first && !background);
@@ -8329,7 +9959,7 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 	// time (its libraries are kept, so later target sets cost less): it is built on a worker, and
 	// the dispatches skip it until it is ready. KYTY_RT_ASYNC=0 builds it here.
 	static const bool rt_async = [] {
-		const char* value = std::getenv("KYTY_RT_ASYNC");
+		const char* value = KYTY_ENV("KYTY_RT_ASYNC");
 		return value == nullptr || value[0] != '0';
 	}();
 	const auto queue_rt_build = [&](Pipeline* target) {
@@ -8351,6 +9981,7 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 			RtBuildsAdd(hash, 1); // (until its build ends or is dropped: the target set waits, rt_key_from_split)
 			if (!m_rt_builder.joinable()) {
 				m_rt_builder = std::thread([this] {
+					Libs::Graphics::HeapOwnThread(); // w258
 					// v443: below the emulator's own threads, like the library compiles it starts.
 					Common::LowerBackgroundThreadPriority();
 					for (;;) {
@@ -8374,6 +10005,21 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 						}
 						CreateRtPipelineInternal(m_graphics, *job.target, job.input_info, job.program, m_driver_cache);
 						job.target->rt_ready->store(true, std::memory_order_release);
+						{
+							// w191: the shader's other variant of this generation has the same libraries (a 4 ms link). It
+							// waited behind the other shaders' builds, 200 s with the reflections hidden: it is next now.
+							std::lock_guard lock(m_rt_mutex);
+							const auto twin = std::find_if(m_rt_jobs.begin(), m_rt_jobs.end(), [&](const RtBuildJob& other) {
+								return !other.superseded && other.shader_hash == job.shader_hash && other.program.rt_callables != nullptr &&
+								       job.program.rt_callables != nullptr &&
+								       other.program.rt_callables->generation == job.program.rt_callables->generation;
+							});
+							if (twin != m_rt_jobs.end() && twin != m_rt_jobs.begin()) {
+								RtBuildJob next = std::move(*twin);
+								m_rt_jobs.erase(twin);
+								m_rt_jobs.push_front(std::move(next));
+							}
+						}
 						RtBuildsAdd(job.shader_hash, -1);
 					}
 				});
@@ -8451,26 +10097,33 @@ void FaultForgetRtTable(uint64_t device, uint64_t tick);
 void PipelineCache::NoteRtDispatch(uint64_t shader_hash, uint32_t generation, uint64_t program_id, uint64_t tick,
                                    const std::function<bool(uint64_t)>& is_free) {
 	static const bool retire = [] {
-		const char* value = std::getenv("KYTY_RT_RETIRE");
+		const char* value = KYTY_ENV("KYTY_RT_RETIRE");
 		return value == nullptr || value[0] != '0';
 	}();
 	if (!retire) {
 		return;
 	}
 	auto& entry = m_rt_used[shader_hash];
-	if (std::ranges::find(entry.used, std::pair {generation, program_id}) == entry.used.end()) {
-		entry.used.emplace_back(generation, program_id);
+	const auto now  = std::chrono::steady_clock::now();
+	const auto used = std::ranges::find_if(entry.used, [&](const auto& use) {
+		return use.generation == generation && use.program_id == program_id;
+	});
+	if (used == entry.used.end()) {
+		entry.used.push_back({generation, program_id, now});
+	} else {
+		used->last = now;
 	}
-	if (generation > entry.newest) {
-		entry.newest = generation;
-		std::erase_if(entry.used, [&](const std::pair<uint32_t, uint64_t>& old) {
-			if (old.first >= generation) {
-				return false;
-			}
-			m_rt_retiring.emplace_back(old.second, tick);
-			return true;
-		});
-	}
+	entry.newest = std::max(entry.newest, generation);
+	// w190: older ones go once nothing dispatched them for 3 min (the other variant may need one after a title or a cinematic).
+	std::erase_if(entry.used, [&](const auto& old) {
+		if (old.generation >= entry.newest || now - old.last < std::chrono::seconds(180)) {
+			return false;
+		}
+		m_rt_retiring.emplace_back(old.program_id, tick);
+		return true;
+	});
+	// (one put on the list and dispatched again meanwhile stays)
+	std::erase_if(m_rt_retiring, [&](const std::pair<uint64_t, uint64_t>& old) { return old.first == program_id; });
 	std::erase_if(m_rt_retiring, [&](const std::pair<uint64_t, uint64_t>& old) {
 		if (!is_free(old.second)) {
 			return false;

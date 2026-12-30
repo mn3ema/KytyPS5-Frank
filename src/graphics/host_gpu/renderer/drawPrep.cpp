@@ -1,4 +1,6 @@
 #include "graphics/host_gpu/renderer/drawPrep.h"
+#include "common/cachedGetenv.h"
+#include "graphics/host_gpu/renderer/drawPipe.h"
 #include "graphics/host_gpu/renderer/syncToggle.h"
 #include "graphics/host_gpu/timeline.h"
 #include "common/fpsLog.h"
@@ -70,7 +72,7 @@ bool Enabled() {
 	static const bool enabled = [] {
 		// On by default since 2026-10-09 (verify: 0 mismatches over the new games of 2026-10-08
 		// and -09; +9 % at the Leap Attack prompt, +13 % in the fight); KYTY_DRAW_PREP=0 turns it off.
-		const char* value = std::getenv("KYTY_DRAW_PREP");
+		const char* value = KYTY_ENV("KYTY_DRAW_PREP");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -78,7 +80,7 @@ bool Enabled() {
 
 int VerifyMode() {
 	static const int mode = [] {
-		const char* value = std::getenv("KYTY_DRAW_PREP_VERIFY");
+		const char* value = KYTY_ENV("KYTY_DRAW_PREP_VERIFY");
 		if (value == nullptr || value[0] == '\0' || value[0] == '0') {
 			return 0;
 		}
@@ -121,28 +123,134 @@ void ReadSet::Add(uint64_t address, const void* data, uint32_t size) {
 	m_ranges.push_back({address, offset, size});
 }
 
+void ReadSet::NotePages(uint64_t address, uint64_t size) {
+	if (size == 0) {
+		return;
+	}
+	const uint64_t first = address >> 12u, last = (address + size - 1) >> 12u;
+	for (uint64_t p = first; p <= last; p++) {
+		const uint64_t page  = p << 12u;
+		bool           known = false;
+		// Reads come in order; a page is usually the last or one of the last few noted.
+		for (size_t i = m_pages.size(); i-- > 0 && i + 8 >= m_pages.size();) {
+			if (m_pages[i].page == page) {
+				known = true;
+				break;
+			}
+		}
+		if (!known) {
+			for (const auto& entry: m_pages) {
+				if (entry.page == page) {
+					known = true;
+					break;
+				}
+			}
+		}
+		if (!known) {
+			m_pages.push_back({page, CleanStamp::Capture(page)});
+		}
+	}
+}
+
+void ReadSet::PoisonPages(uint64_t address, uint64_t size) {
+	if (size == 0) {
+		return;
+	}
+	NotePages(address, size);
+	const uint64_t first = address >> 12u, last = (address + size - 1) >> 12u;
+	for (auto& entry: m_pages) {
+		const uint64_t p = entry.page >> 12u;
+		if (p >= first && p <= last) {
+			entry.poisoned = true;
+		}
+	}
+}
+
+// v495 W4 "stampval" / KYTY_STAMP_VALIDATE=1: pages whose clean stamps are unchanged since the
+// scanner noted them skip the GPU-dirty questions (cleanStamp.h); bytes are compared as always.
+// KYTY_STAMP_VERIFY=1: both ways, the old answer is used, disagreements counted ([stamp-verify]).
+static bool StampValidateOn() {
+	static const bool always = [] {
+		const char* value = KYTY_ENV("KYTY_STAMP_VALIDATE");
+		return value != nullptr && value[0] == '1';
+	}();
+	return always || SyncToggle::StampValidate();
+}
+static bool StampVerify() {
+	static const bool on = [] {
+		const char* value = KYTY_ENV("KYTY_STAMP_VERIFY");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+
 // Page by page: a page that is GPU-clean as a whole is compared straight from its backing bytes
 // (one dirty-range query per page, as the walk's page cache does); otherwise the range's bytes are
 // read with the exact clean read.
 bool ReadSet::Validate() const {
 	const CpuCost::Phase cpu_phase_("DrawPrep::ReadSet::Validate");
 	KYTY_PROFILER_BLOCK("DrawPrep::Validate");
+	const bool stamps = StampValidateOn() && !m_pages.empty() && !DrawPipe::Enabled();
+	if (!StampVerify()) {
+		return ValidateImpl(stamps, nullptr, nullptr);
+	}
+	struct Stats {
+		uint64_t checks = 0, unsafe = 0, lost = 0, fast = 0, slow = 0;
+		std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+	};
+	static thread_local Stats st;
+	const bool fast_answer = ValidateImpl(true, &st.fast, &st.slow);
+	const bool old_answer  = ValidateImpl(false, nullptr, nullptr);
+	st.checks++;
+	if (fast_answer && !old_answer) st.unsafe++;
+	if (!fast_answer && old_answer) st.lost++;
+	if (const auto now = std::chrono::steady_clock::now(); now - st.last >= std::chrono::seconds(10)) {
+		std::fprintf(stderr,
+		             "[stamp-verify] 10 s: validations %llu, stamps said valid but the old check not %llu, "
+		             "the reverse %llu | pages by stamp %llu, asked %llu\n",
+		             static_cast<unsigned long long>(st.checks), static_cast<unsigned long long>(st.unsafe),
+		             static_cast<unsigned long long>(st.lost), static_cast<unsigned long long>(st.fast),
+		             static_cast<unsigned long long>(st.slow));
+		st      = {};
+		st.last = now;
+	}
+	return old_answer;
+}
+
+bool ReadSet::ValidateImpl(bool use_stamps, uint64_t* fast_pages, uint64_t* slow_pages) const {
 	constexpr uint64_t PageSize = 4096;
 	struct Page {
 		uint64_t       page    = UINT64_MAX;
 		const uint8_t* backing = nullptr;
+		bool           stamped = false; // the stamps say: as clean as when the scanner read it
 	};
 	std::array<Page, 8> pages {};
 	size_t              next = 0;
-	const auto map = [&](uint64_t page) {
+	const auto map = [&](uint64_t page) -> const Page& {
 		for (const auto& entry: pages) {
 			if (entry.page == page) {
-				return entry.backing;
+				return entry;
 			}
 		}
 		auto& slot = pages[next++ % pages.size()];
-		slot       = {page, LibKernel::Memory::FindGpuCleanBacking(page, PageSize)};
-		return slot.backing;
+		slot       = {page, nullptr, false};
+		if (use_stamps) {
+			for (const auto& noted: m_pages) {
+				if (noted.page == page) {
+					slot.stamped = !noted.poisoned && noted.stamp == CleanStamp::Capture(page);
+					break;
+				}
+			}
+		}
+		if (slot.stamped) {
+			if (fast_pages != nullptr) (*fast_pages)++;
+			slot.backing = LibKernel::Memory::FindBackingUnchecked(page, PageSize);
+		} else {
+			if (slow_pages != nullptr) (*slow_pages)++;
+			const CpuCost::Phase clean_phase_("Validate::CleanQuery"); // v495 diagnostics
+			slot.backing = LibKernel::Memory::FindGpuCleanBacking(page, PageSize);
+		}
+		return slot;
 	};
 	thread_local std::vector<uint8_t> current;
 	for (const auto& range: m_ranges) {
@@ -152,16 +260,22 @@ bool ReadSet::Validate() const {
 		while (left != 0) {
 			const uint64_t page    = address & ~(PageSize - 1u);
 			const uint64_t in_page = std::min<uint64_t>(left, page + PageSize - address);
-			if (const auto* backing = map(page); backing != nullptr) {
-				if (std::memcmp(backing + (address - page), expected, in_page) != 0) {
+			const auto&    entry   = map(page);
+			if (entry.backing != nullptr) {
+				if (std::memcmp(entry.backing + (address - page), expected, in_page) != 0) {
 					return false;
 				}
 			} else {
 				if (current.size() < in_page) {
 					current.resize(in_page);
 				}
-				if (!LibKernel::Memory::TryReadGpuCleanBacking(address, current.data(), in_page) ||
-				    std::memcmp(current.data(), expected, in_page) != 0) {
+				const CpuCost::Phase exact_phase_("Validate::ExactRead"); // v495 diagnostics
+				// A stamped page: the scanner read this sub-range clean and nothing changed the
+				// page's GPU-dirty state since, so the plain backing read is the clean read.
+				const bool read = entry.stamped
+				                      ? LibKernel::Memory::TryReadBacking(address, current.data(), in_page)
+				                      : LibKernel::Memory::TryReadGpuCleanBacking(address, current.data(), in_page);
+				if (!read || std::memcmp(current.data(), expected, in_page) != 0) {
 					return false;
 				}
 			}
@@ -225,11 +339,36 @@ void Recycle(PacketResult& result) {
 	}
 }
 
+namespace {
+// v493 "takecache": the packet the last Take found for this key. Only this thread pops the pending
+// deque (under the mutex, below), and the scanner's push_back keeps references to elements valid,
+// so the packet stays where it is until this thread pops it.
+thread_local Key           t_cached_key {};
+thread_local PacketResult* t_cached_packet = nullptr;
+
+StageResult* FindStage(PacketResult& packet, uint32_t stage) {
+	for (uint32_t i = 0; i < packet.stage_count; i++) {
+		auto& result = packet.stages[i];
+		if (result.ok && result.stage == stage) {
+			return &result;
+		}
+	}
+	return nullptr;
+}
+} // namespace
+
 StageResult* Take(uint32_t stage) {
 	KYTY_PROFILER_BLOCK("DrawPrep::Take");
 	const auto* key = Current();
 	Add(Counter::Takes);
 	if (key == nullptr) {
+		Add(Counter::MissNone);
+		return nullptr;
+	}
+	if (t_cached_packet != nullptr && t_cached_key == *key && SyncToggle::TakeCache()) {
+		if (auto* result = FindStage(*t_cached_packet, stage); result != nullptr) {
+			return result;
+		}
 		Add(Counter::MissNone);
 		return nullptr;
 	}
@@ -245,6 +384,7 @@ StageResult* Take(uint32_t stage) {
 		popped = true;
 	}
 	if (popped) {
+		t_cached_packet = nullptr; // it may have been one of those popped
 		store.space.notify_one();
 	}
 	if (pending.empty()) {
@@ -257,13 +397,12 @@ StageResult* Take(uint32_t stage) {
 		Add(Counter::MissNone);
 		return nullptr;
 	}
-	for (uint32_t i = 0; i < front.stage_count; i++) {
-		auto& result = front.stages[i];
-		if (result.ok && result.stage == stage) {
-			// The deque keeps references stable across the scanner's push_back; only this thread
-			// pops, so the result stays valid until the next Take.
-			return &result;
-		}
+	t_cached_key    = *key;
+	t_cached_packet = &front;
+	// The deque keeps references stable across the scanner's push_back; only this thread pops, so
+	// the result stays valid until the next Take.
+	if (auto* result = FindStage(front, stage); result != nullptr) {
+		return result;
 	}
 	Add(Counter::MissNone);
 	return nullptr;
@@ -295,7 +434,7 @@ void LogCountersIfDue() {
 	// KYTY_DRAWPREP_STATS=1 prints the line without the full diagnostics, which change the shader
 	// cache key and so the timing being measured.
 	static const bool to_stderr = Common::FpsLogDiagnostics() || [] {
-		const char* env = std::getenv("KYTY_DRAWPREP_STATS");
+		const char* env = KYTY_ENV("KYTY_DRAWPREP_STATS");
 		return env != nullptr && env[0] == '1';
 	}();
 	if (to_stderr) {

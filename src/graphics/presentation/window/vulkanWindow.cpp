@@ -1,4 +1,5 @@
 #include <SDL3/SDL.h>
+#include "common/cachedGetenv.h"
 #include <SDL3/SDL_vulkan.h>
 
 #include "common/assert.h"
@@ -451,7 +452,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	// have finished without waiting behind the graphics queue (BufferCache, copy-queue
 	// readbacks; KYTY_COPY_QUEUE_READBACK=0 keeps one queue).
 	const auto  families            = physical_device.getQueueFamilyProperties();
-	const char* copy_queue_switch   = std::getenv("KYTY_COPY_QUEUE_READBACK");
+	const char* copy_queue_switch   = KYTY_ENV("KYTY_COPY_QUEUE_READBACK");
 	const bool  want_copy_queue     = copy_queue_switch == nullptr || copy_queue_switch[0] != '0';
 	const float queue_priorities[2] = {1.0f, 1.0f};
 	vk::DeviceQueueCreateInfo queue_create_info {};
@@ -468,7 +469,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	// with it, 28.3 without (+17 %; the game threads wait for readbacks).
 	std::array<vk::DeviceQueueCreateInfo, 2> queue_create_infos {queue_create_info, {}};
 	uint32_t                                 queue_create_count = 1;
-	if (const char* dma = std::getenv("KYTY_DMA_READBACK"); dma == nullptr || dma[0] != '0') {
+	if (const char* dma = KYTY_ENV("KYTY_DMA_READBACK"); dma == nullptr || dma[0] != '0') {
 		for (uint32_t family = 0; family < families.size(); family++) {
 			const auto flags = families[family].queueFlags;
 			if (family != queue_family && families[family].queueCount >= 1 &&
@@ -669,6 +670,21 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		features12.shaderStorageImageArrayNonUniformIndexing    = VK_TRUE;
 		features12.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
 	}
+	// w87: a shared callable's descriptor indices come from its shader record and are NonUniform
+	// (spirvEmitterInternal.h, RtRecordNonUniform), its buffer array's too.
+	if (HasExtension(device_extensions, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME)) {
+		if (supported_features12.shaderStorageBufferArrayNonUniformIndexing == VK_TRUE) {
+			features12.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
+		}
+		if (supported_features12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE) {
+			features12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+		}
+		if (supported_features12.shaderStorageImageArrayNonUniformIndexing == VK_TRUE) {
+			features12.shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
+		}
+	}
+	ShaderRecompiler::Spirv::SetStorageBufferNonUniform(features12.shaderStorageBufferArrayNonUniformIndexing ==
+	                                                    VK_TRUE);
 
 	vk::PhysicalDeviceSubgroupSizeControlProperties subgroup_size_control {};
 
@@ -749,7 +765,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	graphics.pipeline_robustness_enabled =
 	    pipeline_robustness_extension && pipeline_robustness_features.pipelineRobustness;
 	// KYTY_GPL_EDS3=0: these stay static pipeline state.
-	const char* eds3_env = std::getenv("KYTY_GPL_EDS3");
+	const char* eds3_env = KYTY_ENV("KYTY_GPL_EDS3");
 	graphics.eds3_raster_enabled = eds3_extension && !(eds3_env != nullptr && eds3_env[0] == '0') &&
 	                               eds3_features.extendedDynamicState3DepthClipEnable &&
 	                               eds3_features.extendedDynamicState3DepthClipNegativeOneToOne &&
@@ -757,7 +773,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	std::printf("Vulkan graphics pipeline library: %s\n",
 	     graphics.graphics_pipeline_library_enabled ? "true" : "false");
 	// KYTY_NO_FEEDBACK=1: attachments sampled while bound stay in the general layout (bisect).
-	const char* no_feedback = std::getenv("KYTY_NO_FEEDBACK");
+	const char* no_feedback = KYTY_ENV("KYTY_NO_FEEDBACK");
 	graphics.attachment_feedback_loop_enabled =
 	    feedback_extensions && feedback_layout.attachmentFeedbackLoopLayout &&
 	    feedback_dynamic.attachmentFeedbackLoopDynamicState &&
@@ -785,7 +801,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	device_features.shaderStorageImageReadWithoutFormat =
 	    supported_features2.features.shaderStorageImageReadWithoutFormat;
 	// KYTY_DRAW_STATS (drawStats.h): per-draw pipeline statistics queries.
-	if (std::getenv("KYTY_DRAW_STATS") != nullptr) {
+	if (KYTY_ENV("KYTY_DRAW_STATS") != nullptr) {
 		device_features.pipelineStatisticsQuery = supported_features2.features.pipelineStatisticsQuery;
 	}
 	// Occlusion queries (occlusionQueries.h) count every passing sample, as the PS5 DB does with
@@ -801,10 +817,10 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	// KYTY_TEX_SPARSE_NVIDIA (Frank default 2: mac6 play, hitches 31.6 -> 4.5 per minute, device
 	// memory flat). Other vendors stay off (untested there).
 	{
-		const char* emulate     = std::getenv("KYTY_EMULATE_NON_NVIDIA");
+		const char* emulate     = KYTY_ENV("KYTY_EMULATE_NON_NVIDIA");
 		const bool  nvidia      = physical_device.getProperties().vendorID == 0x10deu &&
 		                          !(emulate != nullptr && emulate[0] == '1');
-		const char* nv_default  = std::getenv("KYTY_TEX_SPARSE_NVIDIA");
+		const char* nv_default  = KYTY_ENV("KYTY_TEX_SPARSE_NVIDIA");
 		const bool  nv_set      = nv_default != nullptr && (nv_default[0] == '1' || nv_default[0] == '2');
 		SetTexSparseDefault(nvidia && nv_set ? static_cast<uint32_t>(nv_default[0] - '0') : 0u);
 	}
@@ -1008,13 +1024,17 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	}
 	// Shader debug info, resource tracking and shader error reporting cost driver compile and
 	// CPU time. Aftermath needs them; KYTY_NV_DIAGNOSTICS=1 enables them without it.
-	const char* nv_diagnostics_value = std::getenv("KYTY_NV_DIAGNOSTICS");
-	const bool  nv_diagnostics       = std::getenv("KYTY_AFTERMATH_DLL") != nullptr ||
+	const char* nv_diagnostics_value = KYTY_ENV("KYTY_NV_DIAGNOSTICS");
+	const bool  nv_diagnostics       = KYTY_ENV("KYTY_AFTERMATH_DLL") != nullptr ||
 	                            (nv_diagnostics_value != nullptr && nv_diagnostics_value[0] == '1');
 	vk::DeviceDiagnosticsConfigCreateInfoNV       diagnostics_config {};
 	vk::PhysicalDeviceDiagnosticsConfigFeaturesNV diagnostics_features {};
 	// v440 (KYTY_RT_CALLABLES): the ray-tracing pipeline, when its extensions were added.
 	vk::PhysicalDeviceRayTracingPipelineFeaturesKHR ray_tracing_enable {};
+	// w32 KYTY_RT_HW: the acceleration structures the builder makes and the ray queries that use them.
+	vk::PhysicalDeviceAccelerationStructureFeaturesKHR acceleration_structure_enable {};
+	vk::PhysicalDeviceRayQueryFeaturesKHR              ray_query_enable {};
+	vk::PhysicalDeviceRayTracingInvocationReorderFeaturesNV reorder_enable {}; // w150 KYTY_RT_SER
 	if (HasExtension(device_extensions, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME)) {
 		vk::PhysicalDeviceRayTracingPipelineFeaturesKHR supported_rt {};
 		vk::PhysicalDeviceFeatures2                     rt_query {};
@@ -1030,6 +1050,20 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 			graphics.rt_trace_indirect_enabled = supported_rt.rayTracingPipelineTraceRaysIndirect == VK_TRUE;
 			ray_tracing_enable.pNext              = const_cast<void*>(create_info.pNext);
 			create_info.pNext                     = &ray_tracing_enable;
+			if (HasExtension(device_extensions, VK_KHR_RAY_QUERY_EXTENSION_NAME)) { // w32 KYTY_RT_HW
+				acceleration_structure_enable.accelerationStructure = VK_TRUE;
+				acceleration_structure_enable.pNext                 = const_cast<void*>(create_info.pNext);
+				ray_query_enable.rayQuery                           = VK_TRUE;
+				ray_query_enable.pNext                              = &acceleration_structure_enable;
+				create_info.pNext                                   = &ray_query_enable;
+				std::fprintf(stderr, "[rt-hw] device: ray query and acceleration structures on\n");
+			}
+			if (HasExtension(device_extensions, VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME)) { // w150
+				reorder_enable.rayTracingInvocationReorder = VK_TRUE;
+				reorder_enable.pNext                       = const_cast<void*>(create_info.pNext);
+				create_info.pNext                          = &reorder_enable;
+				std::fprintf(stderr, "[rt-ser] device: invocation reorder on\n");
+			}
 			graphics.ray_tracing_pipeline_enabled = true;
 			graphics.rt_group_handle_size         = rt_properties.shaderGroupHandleSize;
 			graphics.rt_group_handle_alignment    = rt_properties.shaderGroupHandleAlignment;
@@ -1127,7 +1161,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		// Not emulated: the FP32 flush-to-zero execution mode (the device has to support it) and
 		// the driver itself.
 		static const bool emulate_non_nvidia = [] {
-			const char* value = std::getenv("KYTY_EMULATE_NON_NVIDIA");
+			const char* value = KYTY_ENV("KYTY_EMULATE_NON_NVIDIA");
 			return value != nullptr && value[0] == '1';
 		}();
 		if (emulate_non_nvidia) {
@@ -1147,7 +1181,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	}
 	// NVIDIA reloads coherent loads without a barrier; AMD's drivers need one (SpirvEmitter.h).
 	{
-		const char* emulate = std::getenv("KYTY_EMULATE_NON_NVIDIA"); // see the bounds choice above
+		const char* emulate = KYTY_ENV("KYTY_EMULATE_NON_NVIDIA"); // see the bounds choice above
 		ShaderRecompiler::Spirv::SetCoherentLoadAcquire((emulate != nullptr && emulate[0] == '1') ||
 		                                                properties2.properties.vendorID != 0x10deu);
 	}
@@ -1396,7 +1430,7 @@ static VKAPI_ATTR vk::Bool32 VKAPI_CALL VulkanDebugMessengerCallback(
 }
 
 static bool AddressBindingReportRequested() {
-	const char* value = std::getenv("KYTY_ADDRESS_BINDING_REPORT");
+	const char* value = KYTY_ENV("KYTY_ADDRESS_BINDING_REPORT");
 	return value != nullptr && value[0] == '1';
 }
 
@@ -1432,7 +1466,7 @@ static VKAPI_ATTR vk::Bool32 VKAPI_CALL VulkanAddressBindingCallback(
 	                      static_cast<bool>(binding->flags &
 	                                        vk::DeviceAddressBindingFlagBitsEXT::eInternalObject));
 	// KYTY_ADDRESS_BINDING_LOG=1: every event as a log line too (large).
-	static const bool log_events = std::getenv("KYTY_ADDRESS_BINDING_LOG") != nullptr;
+	static const bool log_events = KYTY_ENV("KYTY_ADDRESS_BINDING_LOG") != nullptr;
 	if (!log_events) {
 		return VK_FALSE;
 	}
@@ -1689,7 +1723,7 @@ void WindowContext::CreateVulkan() {
 		// running. KYTY_NV_CHECKPOINTS=0 leaves them out (they may keep the GPU from overlapping
 		// back-to-back dispatches).
 		static const bool checkpoints = [] {
-			const char* value = std::getenv("KYTY_NV_CHECKPOINTS");
+			const char* value = KYTY_ENV("KYTY_NV_CHECKPOINTS");
 			return value == nullptr || value[0] != '0';
 		}();
 		if (checkpoints &&
@@ -1744,7 +1778,7 @@ void WindowContext::CreateVulkan() {
 		}
 		// v440: KYTY_RT_CALLABLES=<hash,...> (ray-tracing shaders on the ray-tracing pipeline):
 		// only when asked for.
-		if (const char* rt = std::getenv("KYTY_RT_CALLABLES");
+		if (const char* rt = KYTY_ENV("KYTY_RT_CALLABLES");
 		    rt != nullptr && rt[0] != '\0' && rt[0] != '0' &&
 		    HasExtension(available_extensions, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME) &&
 		    HasExtension(available_extensions, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
@@ -1753,11 +1787,24 @@ void WindowContext::CreateVulkan() {
 			device_extensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
 			device_extensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
 		}
+		// w32 KYTY_RT_HW=1 (hardware RT, docs/hw_rt_plan.md): ray queries against host-built acceleration structures.
+		if (const char* hw = KYTY_ENV("KYTY_RT_HW");
+		    hw != nullptr && hw[0] == '1' && HasExtension(device_extensions, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+		    HasExtension(available_extensions, VK_KHR_RAY_QUERY_EXTENSION_NAME)) {
+			device_extensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+		}
+		// w150 KYTY_RT_SER=<1|2>: the ray generation regroups its lanes by material before the call.
+		if (const char* ser = KYTY_ENV("KYTY_RT_SER");
+		    ser != nullptr && ser[0] != '0' && ser[0] != '\0' &&
+		    HasExtension(device_extensions, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME) &&
+		    HasExtension(available_extensions, VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME)) {
+			device_extensions.push_back(VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME);
+		}
 		// v441a: ...with maximal reconvergence (guest wave code after a callable call assumes the
 		// lanes are back together). v443g: off unless KYTY_RT_RECONVERGE=1. With it, NVIDIA's driver
 		// (RTX 5090 Laptop) left lanes inside a callable without a loop until the device was lost
 		// (g443e/g443g); with it off the same traces ran a whole session (g443f).
-		if (const char* rc = std::getenv("KYTY_RT_RECONVERGE");
+		if (const char* rc = KYTY_ENV("KYTY_RT_RECONVERGE");
 		    rc != nullptr && rc[0] == '1' &&
 		    HasExtension(device_extensions, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME) &&
 		    HasExtension(available_extensions, VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME) &&
@@ -1772,7 +1819,7 @@ void WindowContext::CreateVulkan() {
 			device_extensions.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
 		}
 		// KYTY_GPL=1 (zero-compile plan, graphics pipeline libraries): only when asked for.
-		if (const char* gpl = std::getenv("KYTY_GPL");
+		if (const char* gpl = KYTY_ENV("KYTY_GPL");
 		    gpl != nullptr && gpl[0] == '1' &&
 		    HasExtension(available_extensions, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
 		    HasExtension(available_extensions, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {

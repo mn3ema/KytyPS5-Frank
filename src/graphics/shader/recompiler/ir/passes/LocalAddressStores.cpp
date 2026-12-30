@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -290,6 +291,78 @@ uint32_t SimplifyLocalAddressStores(Program& program) {
 		}
 	}
 	return removed;
+}
+
+uint32_t PackLaneSlots(Program& program, uint32_t& slots) {
+	slots = 0;
+	if (program.stage != ShaderType::Pixel && program.stage != ShaderType::Vertex) {
+		return 0;
+	}
+	// offset + lane * 4, the offset below 64 KB: the offset, else nothing.
+	const auto lane_offset = [](Value address) -> std::optional<uint32_t> {
+		const auto scaled = [](Value value) {
+			const auto* shift = Op(value, ValueOpcode::ShiftLeftLogical32);
+			return shift != nullptr && Is(shift->Arg(1), 2) && Op(shift->Arg(0), ValueOpcode::LaneId) != nullptr;
+		};
+		if (scaled(address)) {
+			return 0u;
+		}
+		const auto* add = Op(address, ValueOpcode::IAdd32);
+		if (add == nullptr) {
+			return std::nullopt;
+		}
+		for (size_t side = 0; side < 2; side++) {
+			const auto constant = add->Arg(side).Resolve();
+			if (constant.IsImmediate() && constant.GetType() == Type::U32 && constant.U32() < 0xff00u &&
+			    (constant.U32() & 3u) == 0 && scaled(add->Arg(side ^ 1u))) {
+				return constant.U32();
+			}
+		}
+		return std::nullopt;
+	};
+	std::vector<std::pair<Inst*, uint32_t>> accesses;
+	std::vector<uint32_t>                   offsets;
+	for (auto* block: program.blocks) {
+		for (auto& inst: *block) {
+			if (AddressOpcodeInfoOf(inst.GetOpcode()).access != AddressAccess::None) {
+				const auto flags = inst.Flags<MemoryFlags>();
+				if (flags.index >= program.memory_info.size() ||
+				    program.memory_info[flags.index].kind == ResourceKind::FlatLocal) {
+					return 0;
+				}
+			}
+			if (SharedAccessOf(inst.GetOpcode()) == SharedAccess::None) {
+				continue;
+			}
+			const auto flags = inst.Flags<MemoryFlags>();
+			if (flags.index >= program.memory_info.size()) {
+				return 0;
+			}
+			const auto& memory = program.memory_info[flags.index];
+			if (memory.kind == ResourceKind::Gds) {
+				continue;
+			}
+			const bool plain = inst.GetOpcode() == ValueOpcode::LoadSharedU32 ||
+			                   inst.GetOpcode() == ValueOpcode::WriteSharedU32;
+			if (!plain || memory.kind != ResourceKind::Lds || memory.offset != 0 || memory.secondary_offset != 0) {
+				return 0;
+			}
+			const auto offset = lane_offset(inst.Arg(0));
+			if (!offset) {
+				return 0;
+			}
+			accesses.emplace_back(&inst, *offset);
+			offsets.push_back(*offset);
+		}
+	}
+	std::ranges::sort(offsets);
+	offsets.erase(std::ranges::unique(offsets).begin(), offsets.end());
+	for (const auto& [inst, offset]: accesses) {
+		const auto slot = static_cast<uint32_t>(std::ranges::lower_bound(offsets, offset) - offsets.begin());
+		inst->SetArg(0, Value(slot * 4u));
+	}
+	slots = static_cast<uint32_t>(offsets.size());
+	return static_cast<uint32_t>(accesses.size());
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
+#include "common/cachedGetenv.h"
 
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
@@ -1238,7 +1239,7 @@ Value EmitLaneBitUncached(LaneFold& fold, Value word, uint32_t part, Block& bloc
 // KYTY_FOLD_LANE_MASKS=0 turns this off, for comparisons.
 uint32_t FoldLaneMasks(Program& program) {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_FOLD_LANE_MASKS");
+		const char* value = KYTY_ENV("KYTY_FOLD_LANE_MASKS");
 		return value == nullptr || value[0] != '0';
 	}();
 	// A hull shader's LaneId is its invocation id, not its subgroup lane.

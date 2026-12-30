@@ -123,6 +123,9 @@ public:
 	[[nodiscard]] std::pair<uint8_t*, uint64_t> Map(uint64_t size, uint64_t alignment = 0,
 	                                                bool allow_wait = true);
 	void                                        Commit();
+	// w10: a watch at the current tick up to the current offset (memory committed under an earlier tick
+	// that a later command buffer uses stays reserved until that one completes).
+	void                                        ExtendWatch();
 	[[nodiscard]] uint64_t Copy(const void* source, uint64_t size, uint64_t alignment = 0);
 
 private:

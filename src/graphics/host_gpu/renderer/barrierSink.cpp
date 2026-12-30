@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/barrierSink.h"
+#include "common/cachedGetenv.h"
 #include "common/fpsLog.h"
 
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -389,7 +390,7 @@ struct Hook<Id, K, R(VKAPI_PTR*)(VkCommandBuffer, A...)> {
 
 bool BarrierSinkEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_BARRIER_SINK");
+		const char* value = KYTY_ENV("KYTY_BARRIER_SINK");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;

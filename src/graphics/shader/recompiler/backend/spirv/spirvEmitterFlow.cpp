@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
+#include "common/cachedGetenv.h"
 
 #include "common/logging/log.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
@@ -6,6 +7,7 @@
 #include "graphics/shader/recompiler/ir/passes/ReadLaneElimination.h"
 
 #include <algorithm>
+#include <optional>
 #include <cstdlib>
 #include <fmt/format.h>
 #include <string>
@@ -157,7 +159,7 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 uint32_t EmitDppWriteCondition(ValueEmitContext& ctx, const IR::DppMoveFlags& flags,
                                uint32_t exec) {
 	auto&      state      = ctx.state;
-	const auto lane       = EmitSubgroupLocalInvocationId(state);
+	const auto lane       = EmitHostLane(state);
 	const auto bank_shift = state.builder.AllocateId();
 	const auto row_shift  = state.builder.AllocateId();
 	const auto bank       = state.builder.AllocateId();
@@ -203,6 +205,70 @@ uint32_t EmitDppWriteCondition(ValueEmitContext& ctx, const IR::DppMoveFlags& fl
 	return result;
 }
 
+// Interpolates a pixel input channel to f32. A half (0 low, 1 high) selects one f16 of a packed
+// FP16_INTERP_MODE dword before blending; smooth inputs read by halves are always per-vertex.
+uint32_t EmitPixelAttribute(EmitterState& state, const InputBinding& input, uint32_t attr,
+                            uint32_t chan, std::optional<uint32_t> half) {
+	const auto select = [&](uint32_t value) {
+		if (!half) {
+			return value;
+		}
+		const auto bits     = state.builder.AllocateId();
+		const auto unpacked = state.builder.AllocateId();
+		const auto word     = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpBitcast, TypeU32(state), bits, value);
+		state.builder.AddFunction(spv::OpExtInst, TypeF32Vector(state, 2), unpacked,
+		                          GlslStd450(state), GLSLstd450UnpackHalf2x16, bits);
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), word, unpacked, *half);
+		return word;
+	};
+	const auto load_per_vertex = [&](uint32_t vertex) {
+		const auto pointer = state.builder.AllocateId();
+		const auto value   = state.builder.AllocateId();
+		state.builder.AddFunction(
+		    spv::OpAccessChain, TypePointer(state, spv::StorageClassInput, TypeF32(state)), pointer,
+		    input.variable_id, ConstantU32(state, vertex), ConstantU32(state, chan & 3u));
+		state.builder.AddFunction(spv::OpLoad, TypeF32(state), value, pointer);
+		return value;
+	};
+	if (!input.per_vertex) {
+		const auto vector    = state.builder.AllocateId();
+		const auto component = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeF32Vector(state, 4), vector, input.variable_id);
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), component, vector,
+		                          chan & 3u);
+		return select(component);
+	}
+	if (half && PixelParameterIsFlat(state, attr)) {
+		// Flat inputs read by halves are per-vertex only through an alias; take vertex 0.
+		return select(load_per_vertex(0));
+	}
+	const auto barycentric_kind = state.input_info.pixel->ps_no_perspective
+	                                  ? IR::StageInputKind::BaryCoordNoPerspective
+	                                  : IR::StageInputKind::BaryCoordSmooth;
+	const auto barycentric      = InputVariableForKind(state, barycentric_kind);
+	uint32_t   sum              = 0;
+	for (uint32_t vertex = 0; vertex < 3u; vertex++) {
+		const auto pointer = state.builder.AllocateId();
+		const auto weight  = state.builder.AllocateId();
+		const auto product = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain,
+		                          TypePointer(state, spv::StorageClassInput, TypeF32(state)),
+		                          pointer, barycentric, ConstantU32(state, vertex));
+		state.builder.AddFunction(spv::OpLoad, TypeF32(state), weight, pointer);
+		state.builder.AddFunction(spv::OpFMul, TypeF32(state), product,
+		                          select(load_per_vertex(vertex)), weight);
+		if (vertex == 0u) {
+			sum = product;
+		} else {
+			const auto next = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpFAdd, TypeF32(state), next, sum, product);
+			sum = next;
+		}
+	}
+	return sum;
+}
+
 uint32_t EmitAttribute(EmitterState& state, uint32_t attr, uint32_t chan) {
 	const auto* input = InputBindingForParameter(state, attr);
 	if (input == nullptr || input->variable_id == 0) {
@@ -211,50 +277,9 @@ uint32_t EmitAttribute(EmitterState& state, uint32_t attr, uint32_t chan) {
 	if (state.program.stage == ShaderType::Vertex || state.program.stage == ShaderType::Local) {
 		return EmitVertexParameterComponentU32(state, *input, chan & 3u);
 	}
-	const auto load_per_vertex = [&](uint32_t vertex) {
-		const auto pointer = state.builder.AllocateId();
-		const auto value   = state.builder.AllocateId();
-		state.builder.AddFunction(
-		    spv::OpAccessChain, TypePointer(state, spv::StorageClassInput, TypeF32(state)), pointer,
-		    input->variable_id, ConstantU32(state, vertex), ConstantU32(state, chan & 3u));
-		state.builder.AddFunction(spv::OpLoad, TypeF32(state), value, pointer);
-		return value;
-	};
-	if (input->per_vertex) {
-		const auto barycentric_kind = state.input_info.pixel->ps_no_perspective
-		                                  ? IR::StageInputKind::BaryCoordNoPerspective
-		                                  : IR::StageInputKind::BaryCoordSmooth;
-		const auto barycentric      = InputVariableForKind(state, barycentric_kind);
-		uint32_t   sum              = 0;
-		for (uint32_t vertex = 0; vertex < 3u; vertex++) {
-			const auto pointer = state.builder.AllocateId();
-			const auto weight  = state.builder.AllocateId();
-			const auto product = state.builder.AllocateId();
-			state.builder.AddFunction(spv::OpAccessChain,
-			                          TypePointer(state, spv::StorageClassInput, TypeF32(state)),
-			                          pointer, barycentric, ConstantU32(state, vertex));
-			state.builder.AddFunction(spv::OpLoad, TypeF32(state), weight, pointer);
-			state.builder.AddFunction(spv::OpFMul, TypeF32(state), product, load_per_vertex(vertex),
-			                          weight);
-			if (vertex == 0u) {
-				sum = product;
-			} else {
-				const auto next = state.builder.AllocateId();
-				state.builder.AddFunction(spv::OpFAdd, TypeF32(state), next, sum, product);
-				sum = next;
-			}
-		}
-		const auto bits = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpBitcast, TypeU32(state), bits, sum);
-		return bits;
-	}
-	const auto vector    = state.builder.AllocateId();
-	const auto component = state.builder.AllocateId();
-	const auto bits      = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpLoad, TypeF32Vector(state, 4), vector, input->variable_id);
-	state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), component, vector,
-	                          chan & 3u);
-	state.builder.AddFunction(spv::OpBitcast, TypeU32(state), bits, component);
+	const auto value = EmitPixelAttribute(state, *input, attr, chan, std::nullopt);
+	const auto bits  = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpBitcast, TypeU32(state), bits, value);
 	return bits;
 }
 
@@ -538,8 +563,8 @@ static void EmitProbeRectStore(EmitterState& state, uint32_t value) {
 	};
 	static const Rect rect = [] {
 		Rect        result;
-		const char* probe = std::getenv("KYTY_PROBE_PC");
-		const char* value = std::getenv("KYTY_PROBE_RECT");
+		const char* probe = KYTY_ENV("KYTY_PROBE_PC");
+		const char* value = KYTY_ENV("KYTY_PROBE_RECT");
 		if (probe == nullptr || value == nullptr) {
 			return result;
 		}
@@ -822,7 +847,7 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 		// KYTY_DEBUG_MAGENTA_PS=<hash>: that pixel shader's float MRT0 export becomes magenta,
 		// to see where its draws land (diagnostic).
 		if (static const std::string magenta = [] {
-			    const char* env = std::getenv("KYTY_DEBUG_MAGENTA_PS");
+			    const char* env = KYTY_ENV("KYTY_DEBUG_MAGENTA_PS");
 			    return env != nullptr ? std::string(env) : std::string();
 		    }();
 		    !magenta.empty() && mrt && !uint_output && !sint_output &&
@@ -858,7 +883,7 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 		// written magenta instead, and (in shaders with the bindless feedback buffer) leaves the
 		// shader's hash in BindlessNanExportWord, to find which pass produces a NaN.
 		if (static const bool nan_magenta = [] {
-			    const char* env = std::getenv("KYTY_NAN_MAGENTA");
+			    const char* env = KYTY_ENV("KYTY_NAN_MAGENTA");
 			    return env != nullptr && env[0] == '1';
 		    }();
 		    nan_magenta && mrt && !uint_output && !sint_output) {
@@ -1024,7 +1049,7 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 				// with such a vertex. Host GPUs give no such guarantee (NVIDIA drew long slivers
 				// across Wolverine's water). KYTY_NAN_POSITION_KILL=0: zero positions only.
 				static const bool nan_kill = [] {
-					const char* env = std::getenv("KYTY_NAN_POSITION_KILL");
+					const char* env = KYTY_ENV("KYTY_NAN_POSITION_KILL");
 					return env == nullptr || env[0] != '0';
 				}();
 				if (nan_kill) {
@@ -1181,15 +1206,25 @@ uint32_t EmitUndefU1(EmitterState& state, const IR::Inst& inst) {
 	return result;
 }
 
+// w151: what still reads other lanes in a ray generation whose lanes are waves of their own.
+static void RtCrossLaneNote(const EmitterState& state, const char* what) {
+	static std::atomic<int> told {0};
+	if (RtRaygenAlone(state) && told.fetch_add(1) < 24) {
+		std::fprintf(stderr, "[rt-raygen-alone] %016llx still has a %s\n",
+		             static_cast<unsigned long long>(state.program.shader_hash), what);
+	}
+}
+
 uint32_t EmitDppMoveU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state    = ctx.state;
 	const auto flags    = inst.Flags<IR::DppMoveFlags>();
+	RtCrossLaneNote(state, "dpp");
 	const auto target   = EmitDppTargetLane(state, flags);
 	const auto shuffled = ctx.Shuffle(inst, 0, target.lane);
 	if (flags.fetch_inactive) {
 		return shuffled;
 	}
-	const auto ballot        = ctx.Ballot(inst.Arg(1));
+	const auto ballot        = ctx.SubgroupBallot(inst.Arg(1));
 	const auto source_active = EmitBallotLaneActiveBool(state, ballot, target.lane);
 	const auto can_fetch     = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLogicalAnd, TypeBool(state), can_fetch, target.valid,
@@ -1206,7 +1241,7 @@ uint32_t EmitDppUpdateU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 		// receiving lane keeps its value (PS5 ISA, DPP options); so does a lane the host subgroup
 		// lacks. EmitDppMoveU32 read zero from it.
 		const auto target        = EmitDppTargetLane(ctx.state, flags);
-		const auto source_active = EmitBallotLaneActiveBool(ctx.state, ctx.Ballot(inst.Arg(2)),
+		const auto source_active = EmitBallotLaneActiveBool(ctx.state, ctx.SubgroupBallot(inst.Arg(2)),
 		                                                    target.lane);
 		write = Binary(ctx.state, spv::OpLogicalAnd, TypeBool(ctx.state), write, source_active);
 	}
@@ -1271,7 +1306,7 @@ static uint32_t EmitNativeWaveCondition(ValueEmitContext& ctx, const IR::Inst& i
 // KYTY_WAVE_UNIFORM_BRANCHES=2 brings the per-lane planning back.
 static uint32_t WaveUniformBranchMode() {
 	static const uint32_t mode = [] {
-		const char* value = std::getenv("KYTY_WAVE_UNIFORM_BRANCHES");
+		const char* value = KYTY_ENV("KYTY_WAVE_UNIFORM_BRANCHES");
 		if (value == nullptr || value[0] == '\0') {
 			return 1u;
 		}
@@ -1287,7 +1322,7 @@ static uint32_t WaveUniformBranchMode() {
 // and 032d821b 58 -> 42/38 us kept their gains). 0: every region.
 static uint32_t WavePerLaneMinInstructions() {
 	static const uint32_t value = [] {
-		const char* text = std::getenv("KYTY_WAVE_PERLANE_MIN");
+		const char* text = KYTY_ENV("KYTY_WAVE_PERLANE_MIN");
 		return text == nullptr ? 1000u : static_cast<uint32_t>(std::strtoul(text, nullptr, 0));
 	}();
 	return value;
@@ -1296,7 +1331,7 @@ static uint32_t WavePerLaneMinInstructions() {
 // KYTY_WAVE_UNIFORM_HASHES=<hash,...>: those programs keep wave-uniform branches (diagnostics).
 static bool WaveUniformListed(uint64_t hash) {
 	static const std::string list = [] {
-		const char* text = std::getenv("KYTY_WAVE_UNIFORM_HASHES");
+		const char* text = KYTY_ENV("KYTY_WAVE_UNIFORM_HASHES");
 		return text == nullptr ? std::string() : std::string(text);
 	}();
 	if (list.empty()) {
@@ -1343,7 +1378,7 @@ static const char* LaneSensitiveOp(const EmitterState& state, const IR::Block& b
 static void PlanWaveUniformBranches(EmitterState& state) {
 	const auto& program = state.program;
 	const auto  mode    = WaveUniformBranchMode();
-	static const bool log = std::getenv("KYTY_WAVE_UNIFORM_LOG") != nullptr;
+	static const bool log = KYTY_ENV("KYTY_WAVE_UNIFORM_LOG") != nullptr;
 	state.wave_uniform_ready = true;
 	if (mode != 2u) {
 		state.wave_per_lane_all = mode == 0u;
@@ -1377,8 +1412,22 @@ static void PlanWaveUniformBranches(EmitterState& state) {
 	if ((program.exec_widens_lanes && !any_widening) || program.layout_blocks != nullptr) {
 		bool other = program.exec_widens_lanes;
 		const auto& all = program.layout_blocks != nullptr ? *program.layout_blocks : blocks;
-		for (const auto* block: all) {
-			other = other || LaneSensitiveOp(state, *block) != nullptr;
+		auto* answers = program.layout_blocks != nullptr ? program.layout_answers : nullptr;
+		if (answers != nullptr && answers->lane_sensitive >= 0 && answers->lane_scope == state.wave_lds_scope) {
+			other = other || answers->lane_sensitive != 0; // w56: once for all the modules
+		} else {
+			bool sensitive = false;
+			for (const auto* block: all) {
+				if (LaneSensitiveOp(state, *block) != nullptr) {
+					sensitive = true;
+					break;
+				}
+			}
+			if (answers != nullptr) {
+				answers->lane_sensitive = sensitive ? 1 : 0;
+				answers->lane_scope     = state.wave_lds_scope;
+			}
+			other = other || sensitive;
 		}
 		state.wave_per_lane_all = !other;
 		if (log) {
@@ -1534,6 +1583,11 @@ static bool WaveUniformBranch(EmitterState& state, const IR::Inst& inst) {
 }
 
 uint32_t EmitConditionRef(ValueEmitContext& ctx, const IR::Inst& inst) {
+	if (RtLaneAlone(ctx.state)) { // w135
+		// w136: EXEC branches too, in every callable: a lane that is off skips the region, as its own wave
+		// would, and a DPP move reads 0 from a neighbour that is off, as the hardware does.
+		return ctx.Arg(inst, 0);
+	}
 	if (ctx.other_half == nullptr) {
 		const auto* workgroup = ShaderWorkgroupInput(ctx.state.program.stage, ctx.state.input_info);
 		if (workgroup != nullptr && ctx.state.program.wave_size == workgroup->host_subgroup_size &&
@@ -1568,12 +1622,107 @@ uint32_t EmitBallot(ValueEmitContext& ctx, IR::Value predicate) {
 	return ctx.Ballot(predicate);
 }
 
+// w135: the guest calls a material with the lanes of one material record (its loop around the call sorts
+// them), and the material then takes record-dependent values from its first lane (V_READFIRSTLANE of the
+// mesh and material words, wave branches on them). The host's driver may run lanes of different records,
+// or of different turns of that loop, in one callable subgroup: the whole group then took the first
+// lane's material (the red dashes on the black bin in the lab floor; ray distances were right). A guest
+// wave with a single lane is always valid, so in a callable each lane is its own wave: first-lane reads,
+// EXEC/VCC ballots, wave branches and whole-wave reductions see this lane only. DPP moves (quad
+// derivatives) still read their neighbours. KYTY_RT_LANE_ALONE=0: as before.
+bool RtLaneAlone(const EmitterState& state) {
+	static const bool enabled = [] {
+		const char* value = KYTY_ENV("KYTY_RT_LANE_ALONE");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled && (state.program.rt_role == IR::RtRole::Callable || RtRaygenAlone(state)) &&
+	       state.program.wave_size == 32u && state.lane_count == 1;
+}
+
+// w151, KYTY_RT_RAYGEN_ALONE=1: the ray generation's lanes are waves of their own too. Its walks and its
+// loop around the material call then end per lane, not when the group's last lane is done, and the host may
+// regroup the lanes at the call (KYTY_RT_SER).
+bool RtRaygenAlone(const EmitterState& state) {
+	static const bool enabled = [] {
+		const char* value = KYTY_ENV("KYTY_RT_RAYGEN_ALONE");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled && state.program.rt_role == IR::RtRole::Raygen && state.program.wave_size == 32u &&
+	       state.lane_count == 1;
+}
+
+// w142: the ray generation's loop around its material call takes the first lane's record, calls that
+// record's material for the lanes that share it, and goes round again for the others: a wave whose rays
+// hit five records waited for five calls, one after the other. Each lane has its own call index and
+// payload and is its own wave in the callable (w135), so every lane can call its own material in one
+// turn: the read that picks the record (the one the call target is computed from, in the call's block)
+// returns the lane's own value. KYTY_RT_CALL_ALL=0: as before.
+static bool RtCallSortRead(EmitterState& state, const IR::Inst& inst) {
+	static const bool enabled = [] {
+		const char* value = KYTY_ENV("KYTY_RT_CALL_ALL");
+		const char* alone = KYTY_ENV("KYTY_RT_LANE_ALONE");
+		return (value == nullptr || value[0] != '0') && (alone == nullptr || alone[0] != '0');
+	}();
+	if (!enabled || state.program.rt_role != IR::RtRole::Raygen || state.program.wave_size != 32u ||
+	    state.lane_count != 1) {
+		return false;
+	}
+	if (!state.rt_sort_reads_known) {
+		state.rt_sort_reads_known = true;
+		uint32_t calls = 0;
+		for (const auto* block: state.program.blocks) {
+			std::vector<const IR::Inst*> here;
+			const IR::Inst*              target = nullptr;
+			for (const auto& entry: *block) {
+				here.push_back(&entry);
+				if (entry.GetOpcode() == IR::ValueOpcode::RtCallableIndex) {
+					target = &entry;
+				}
+			}
+			if (target == nullptr) {
+				continue;
+			}
+			calls++;
+			std::vector<const IR::Inst*> work {target}, seen {target};
+			while (!work.empty()) {
+				const auto* at = work.back();
+				work.pop_back();
+				if (at->GetOpcode() == IR::ValueOpcode::ReadFirstLane) {
+					state.rt_sort_reads.push_back(at);
+					continue;
+				}
+				for (size_t i = 0; i < at->NumArgs(); i++) {
+					const auto arg = at->Arg(i);
+					if (arg.IsEmpty() || arg.IsImmediate() || arg.IsPhi()) {
+						continue;
+					}
+					const IR::Inst* from = arg.Instruction();
+					if (std::ranges::find(here, from) != here.end() && std::ranges::find(seen, from) == seen.end()) {
+						seen.push_back(from);
+						work.push_back(from);
+					}
+				}
+			}
+		}
+		std::fprintf(stderr, "[rt-call-all] %016llx: %u call block(s), %zu record read(s) made per lane\n",
+		             static_cast<unsigned long long>(state.program.shader_hash), calls, state.rt_sort_reads.size());
+	}
+	return std::ranges::find(state.rt_sort_reads, &inst) != state.rt_sort_reads.end();
+}
+
 uint32_t EmitReadFirstLane(ValueEmitContext& ctx, const IR::Inst& inst) {
+	if (RtLaneAlone(ctx.state) || RtCallSortRead(ctx.state, inst)) {
+		// w136: a lane EXEC disables takes the first active lane's value, as before w135: its own register
+		// holds anything, and the texture lookups made from it (they are not under EXEC) asked the host for
+		// textures at junk addresses, whose loading pushed real ones out (bursts of wrong colours).
+		const auto first = ctx.Shuffle(inst, 0, ctx.FirstLane(ctx.SubgroupBallot(inst.Arg(1))));
+		return Select(ctx.state, TypeId(ctx.state, inst.Arg(0).GetType()), ctx.Arg(inst, 1), ctx.Def(inst.Arg(0)), first);
+	}
 	// KYTY_RFL_IDENTITY_HASHES=<hash,...>: in those shaders each lane keeps its own value, for
 	// values the game expects to be wave-uniform that the host's lane packing makes divergent
 	// (experiment).
 	if (static const std::string identity = [] {
-		    const char* env = std::getenv("KYTY_RFL_IDENTITY_HASHES");
+		    const char* env = KYTY_ENV("KYTY_RFL_IDENTITY_HASHES");
 		    return env != nullptr ? std::string(env) : std::string();
 	    }();
 	    !identity.empty() &&
@@ -1603,6 +1752,9 @@ static uint32_t EmitLaneReduction(ValueEmitContext& ctx, const IR::LaneReduction
 	const auto contribution =
 	    Select(state, TypeU32(state), in_range, lane.Def(reduction.source),
 	           ConstantU32(state, IR::ReductionIdentity(reduction.operation)));
+	if (RtLaneAlone(state)) { // w135
+		return contribution;
+	}
 	spv::Op operation = spv::OpGroupNonUniformIAdd;
 	switch (reduction.operation) {
 		case IR::ValueOpcode::UMax32: operation = spv::OpGroupNonUniformUMax; break;
@@ -1625,6 +1777,7 @@ uint32_t EmitReadLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (const auto reduction = IR::MatchLaneReduction(inst, ctx.state.program.wave_size)) {
 		return EmitLaneReduction(ctx, *reduction);
 	}
+	RtCrossLaneNote(ctx.state, "readlane");
 	return ctx.Shuffle(inst, 0, ctx.Arg(inst, 1));
 }
 
@@ -1632,7 +1785,7 @@ uint32_t EmitWriteLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state = ctx.state;
 	const auto hit   = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpIEqual, TypeBool(state), hit,
-	                          EmitSubgroupLocalInvocationId(state), ctx.Arg(inst, 2));
+	                          EmitHostLane(state), ctx.Arg(inst, 2));
 	return EmitNative<spv::OpSelect, IR::Type::U32>(ctx.state, hit, ctx.Arg(inst, 1),
 	                                                ctx.Arg(inst, 0));
 }
@@ -1640,7 +1793,8 @@ uint32_t EmitWriteLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 uint32_t EmitPermlane16U32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state     = ctx.state;
 	const auto flags     = inst.Flags<IR::PermlaneFlags>();
-	const auto subid     = EmitSubgroupLocalInvocationId(state);
+	RtCrossLaneNote(state, "permlane");
+	const auto subid     = EmitHostLane(state);
 	const auto row       = state.builder.AllocateId();
 	const auto row_value = state.builder.AllocateId();
 	const auto lane      = state.builder.AllocateId();
@@ -1686,6 +1840,15 @@ uint32_t EmitPermlane16U32(ValueEmitContext& ctx, const IR::Inst& inst) {
 
 uint32_t EmitGetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 	return EmitAttribute(ctx.state, inst.Arg(0).U32(), inst.Arg(1).U32());
+}
+
+uint32_t EmitGetAttributeF16(ValueEmitContext& ctx, const IR::Inst& inst) {
+	const auto  attr  = inst.Arg(0).U32();
+	const auto* input = InputBindingForParameter(ctx.state, attr);
+	if (input == nullptr || input->variable_id == 0) {
+		return ConstantF32(ctx.state, 0u);
+	}
+	return EmitPixelAttribute(ctx.state, *input, attr, inst.Arg(1).U32(), inst.Arg(2).U32());
 }
 
 uint32_t EmitGetInterpolationParameter(ValueEmitContext& ctx, const IR::Inst& inst) {

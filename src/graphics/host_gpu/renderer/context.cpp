@@ -1,8 +1,10 @@
+#include "graphics/host_gpu/renderer/segRun.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/profiler.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/applyStats.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/debug.h"
@@ -22,8 +24,12 @@ CommandBuffer::CommandBuffer(CommandScheduler& scheduler)
     : m_context(scheduler.Context()), m_graphics(scheduler.Graphics()), m_scheduler(scheduler) {}
 
 bool CommandBuffer::IsInvalid() const {
-	return !m_open;
+	return !m_open && !CommandScheduler::InWorkerSegment(); // w12b: a worker segment is always open
 }
+
+namespace {
+thread_local RenderState t_async_render_state {}; // w12b: the async thread's own pass (stream mode)
+} // namespace
 
 vk::CommandBuffer CommandBuffer::Handle() const {
 	EXIT_IF(IsInvalid());
@@ -88,7 +94,11 @@ void CommandBuffer::SetDebugInfo(uint32_t op, uint64_t submit_id, uint32_t arg0,
 }
 
 void CommandBuffer::BeginRendering(const RenderState& state) const {
-	if (m_rendering && m_render_state == state) {
+	const bool   own           = AsyncStream::OnThisThread(); // w12b
+	bool&        rendering     = own ? AsyncStream::t_rendering : m_rendering;
+	RenderState& render_state  = own ? t_async_render_state : m_render_state;
+	if (rendering && render_state == state) {
+		ApplyStats::Note(ApplyStats::RenderingKept);
 		return;
 	}
 	EXIT_IF(state.width == 0 || state.height == 0 || state.num_layers == 0 ||
@@ -123,31 +133,42 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	stencil.storeOp                         = vk::AttachmentStoreOp::eStore;
 	stencil.clearValue.depthStencil.stencil = depth_stencil.clear_value[1];
 
-	vk::RenderingInfo rendering {};
-	rendering.renderArea.extent    = {state.width, state.height};
-	rendering.layerCount           = state.num_layers;
-	rendering.colorAttachmentCount = state.num_color_attachments;
-	rendering.pColorAttachments    = colors.data();
-	rendering.pDepthAttachment     = depth_stencil.has_depth ? &depth : nullptr;
-	rendering.pStencilAttachment   = depth_stencil.has_stencil ? &stencil : nullptr;
-	Recorder().beginRendering(rendering);
+	vk::RenderingInfo rendering_info {};
+	rendering_info.renderArea.extent    = {state.width, state.height};
+	rendering_info.layerCount           = state.num_layers;
+	rendering_info.colorAttachmentCount = state.num_color_attachments;
+	rendering_info.pColorAttachments    = colors.data();
+	rendering_info.pDepthAttachment     = depth_stencil.has_depth ? &depth : nullptr;
+	rendering_info.pStencilAttachment   = depth_stencil.has_stencil ? &stencil : nullptr;
+	Recorder().beginRendering(rendering_info);
 	if (RenderStats::Enabled()) {
 		RenderStats::NoteBegin(this, state);
 	}
-	m_render_state = state;
-	m_rendering    = true;
+	render_state = state;
+	rendering    = true;
 }
 
 void CommandBuffer::EndRendering(std::source_location site) const {
-	if (!m_rendering) {
+	// w12: the graphics thread's pass is not the async thread's to end; w12b: its own pass is.
+	const bool   own          = AsyncStream::OnThisThread() && !AsyncStream::t_bypass;
+	bool&        rendering    = own ? AsyncStream::t_rendering : m_rendering;
+	RenderState& render_state = own ? t_async_render_state : m_render_state;
+	if (!rendering) {
 		return;
 	}
-	Recorder().endRendering(site);
-	if (RenderStats::Enabled()) {
-		RenderStats::NoteEnd(this, m_render_state, site);
+	if (!own && CommandScheduler::InWorkerSegment()) {
+		return; // w10b: a worker segment never ends a pass; its owner ends it before the splice
 	}
-	m_rendering    = false;
-	m_render_state = {};
+	Recorder().endRendering(site);
+	++SegRun::t_render_ends; // KYTY_SEG_RUN (w09)
+	if (RenderStats::Enabled()) {
+		RenderStats::NoteEnd(this, render_state, site);
+	}
+	rendering    = false;
+	render_state = {};
+	if (!AsyncStream::OnThisThread() && m_scheduler.HasAsyncPending()) {
+		m_scheduler.SplicePendingAsync(); // w12: the pass is closed: the async segments go in now
+	}
 }
 
 } // namespace Libs::Graphics

@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/staleHooks.h"
+#include "common/cachedGetenv.h"
 
 #include "common/sampler.h"
 
@@ -1234,7 +1235,7 @@ void Install(Fn& slot, Fn& original, Fn hook) {
 
 bool StaleHooksEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_STALE_HOOKS");
+		const char* value = KYTY_ENV("KYTY_STALE_HOOKS");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -1303,7 +1304,7 @@ void InstallStaleHooks(vk::Device device) {
 	// KYTY_STALE_HOOKS_MASK: 1 images, views, descriptors, rendering, image commands; 2 command
 	// buffer and submission tracking (in-flight checks); 4 buffer lifetimes (descriptor buffers
 	// checked by 1); 8 buffer commands (vertex, index, indirect, copies). Default 15.
-	if (const char* mask = std::getenv("KYTY_STALE_HOOKS_MASK"); mask != nullptr) {
+	if (const char* mask = KYTY_ENV("KYTY_STALE_HOOKS_MASK"); mask != nullptr) {
 		g_mask = static_cast<uint32_t>(std::strtoul(mask, nullptr, 0));
 	}
 	auto& d  = VULKAN_HPP_DEFAULT_DISPATCHER;

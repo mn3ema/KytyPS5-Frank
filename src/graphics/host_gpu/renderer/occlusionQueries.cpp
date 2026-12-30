@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/occlusionQueries.h"
+#include "common/cachedGetenv.h"
 
 #include "common/fpsLog.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -87,12 +88,12 @@ State& GetState() {
 // KYTY_OCCLUSION_LOG=1: the [occl-real] stats every 5 s even with KYTY_FPS_ONLY, and the first
 // 400 query results ([occl-query]: begin/end dump addresses, samples, draws between them).
 bool LogEnabled() {
-	static const bool enabled = Common::FpsLogDiagnostics() || std::getenv("KYTY_OCCLUSION_LOG") != nullptr;
+	static const bool enabled = Common::FpsLogDiagnostics() || KYTY_ENV("KYTY_OCCLUSION_LOG") != nullptr;
 	return enabled;
 }
 
 bool QueryLogEnabled() {
-	static const bool enabled = std::getenv("KYTY_OCCLUSION_LOG") != nullptr;
+	static const bool enabled = KYTY_ENV("KYTY_OCCLUSION_LOG") != nullptr;
 	return enabled;
 }
 
@@ -229,7 +230,7 @@ bool CountsDraw(const CommandBuffer& buffer) {
 
 bool Enabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_OCCLUSION_REAL");
+		const char* value = KYTY_ENV("KYTY_OCCLUSION_REAL");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;

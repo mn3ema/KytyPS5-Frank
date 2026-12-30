@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PAINTDRAWS_H_
 
 #include <array>
+#include "common/cachedGetenv.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -17,7 +18,7 @@ namespace Libs::Graphics::PaintDraws {
 
 inline const std::string& List() {
 	static const std::string list = [] {
-		const char* value = std::getenv("KYTY_PAINT_PS");
+		const char* value = KYTY_ENV("KYTY_PAINT_PS");
 		return value != nullptr ? std::string(value) : std::string();
 	}();
 	return list;
@@ -46,7 +47,7 @@ inline int Index(uint64_t hash) {
 // (their raw RGB output replaces the target): shows what colour a transparent effect computes.
 inline bool Opaque() {
 	static const bool opaque = [] {
-		const char* value = std::getenv("KYTY_PAINT_MODE");
+		const char* value = KYTY_ENV("KYTY_PAINT_MODE");
 		return value != nullptr && std::string(value) == "opaque";
 	}();
 	return opaque;
@@ -54,7 +55,7 @@ inline bool Opaque() {
 
 inline std::array<float, 4> Color(int index) {
 	static const float gain = [] {
-		const char* value = std::getenv("KYTY_PAINT_GAIN");
+		const char* value = KYTY_ENV("KYTY_PAINT_GAIN");
 		return value != nullptr ? static_cast<float>(std::atof(value)) : 4.0f;
 	}();
 	static constexpr float palette[8][3] = {{1, 0, 1}, {0, 1, 0}, {0, 1, 1}, {1, 1, 0},

@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/fsr3.h"
+#include "common/cachedGetenv.h"
 
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/pssr.h"
@@ -98,7 +99,7 @@ void Warn(std::string_view text, FfxErrorCode error) {
 
 bool Enabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_FSR3");
+		const char* value = KYTY_ENV("KYTY_FSR3");
 		return value == nullptr || std::string_view(value) != "0";
 	}();
 	return enabled;

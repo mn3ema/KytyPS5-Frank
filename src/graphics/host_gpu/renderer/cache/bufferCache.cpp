@@ -1,4 +1,12 @@
+#include "common/virtualMemory.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "common/cachedGetenv.h"
+#include "graphics/host_gpu/renderer/markJournal.h"
+#include "graphics/host_gpu/renderer/bookStats.h"
+#include "graphics/host_gpu/renderer/cleanStamp.h"
+#include "graphics/host_gpu/renderer/segCensus.h"
+#include "graphics/host_gpu/renderer/cache/bufferPeek.h"
+#include "graphics/host_gpu/renderer/emptySkip.h"
 #include "graphics/host_gpu/renderer/reuseProbe.h"
 #include "common/floorStats.h"
 #include "common/fpsLog.h"
@@ -28,14 +36,29 @@
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "kernel/guestWait.h"
 #include "kernel/memory.h"
+#include "kernel/pthread.h"
+#include "graphics/host_gpu/renderer/bigTouch.h"
+#include "graphics/host_gpu/renderer/hotRead.h"
+#include "graphics/host_gpu/renderer/sliceDiag.h"
+#include "graphics/host_gpu/renderer/indirectGate.h"
+#include "graphics/host_gpu/renderer/hazardDiag.h"
+#include "graphics/host_gpu/renderer/rbSplit.h"
+#include "graphics/host_gpu/renderer/applyShadow.h"
+#include "graphics/host_gpu/renderer/cache/touchReads.h"
+#include "graphics/host_gpu/renderer/drawPrep.h"
+#include "graphics/host_gpu/renderer/lockstep.h"
+#include "graphics/host_gpu/renderer/rbLat.h"
 
 #include <algorithm>
+#include <optional>
 #include <array>
 #include <map>
 #include <memory>
 #include <string>
 #include <bit>
 #include <chrono>
+#include <xxhash.h>
+#include <deque>
 #include <fmt/format.h>
 #include <unordered_map>
 #include <atomic>
@@ -54,6 +77,20 @@
 #include <vector>
 
 namespace Libs::Graphics {
+
+namespace {
+// v480 P1 [apply-shadow]: the current draw/dispatch (DrawPrep key) for ApplyShadow.
+template <typename F>
+inline void WithShadowKey(F&& f) {
+	if (!ApplyShadow::On()) return;
+	const auto* key = DrawPrep::Current();
+	if (key != nullptr) {
+		f(true, key->queue, key->seq, key->ordinal);
+	} else {
+		f(false, 0u, 0ull, 0u);
+	}
+}
+} // namespace
 
 // Bumped when a buffer is registered: SynchronizeBuffer's memo keys on the Buffer object, whose
 // address a new buffer may reuse.
@@ -95,7 +132,7 @@ BdaShadow& Shadow() {
 }
 bool BdaShadowEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_FAULT_MAP");
+		const char* value = KYTY_ENV("KYTY_FAULT_MAP");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -124,7 +161,7 @@ BdaVerifyState& VerifyState() {
 }
 bool BdaVerifyEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_BDA_VERIFY");
+		const char* value = KYTY_ENV("KYTY_BDA_VERIFY");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -244,7 +281,7 @@ BdaAuditState& AuditState() {
 }
 bool BdaAuditEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_BDA_AUDIT");
+		const char* value = KYTY_ENV("KYTY_BDA_AUDIT");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -433,7 +470,7 @@ void BufferCache::ClearBdaPageTableOnce() {
 	}
 	m_bda_pagetable_cleared = true;
 	static const bool clear = [] {
-		const char* value = std::getenv("KYTY_BDA_TABLE_CLEAR");
+		const char* value = KYTY_ENV("KYTY_BDA_TABLE_CLEAR");
 		return value == nullptr || value[0] != '0';
 	}();
 	if (!clear) {
@@ -527,6 +564,8 @@ bool BufferCache::PrepareTableRead(uint64_t vaddr, uint64_t size, BufferId id) {
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
 	buffer.last_use_tick = m_scheduler.CurrentTick();
+	BigTouch::NoteBound(buffer.CpuAddress(), buffer.Size(), vaddr, size, s_diag_shader_hash); // v472/v473
+	WithShadowKey([&](bool k, uint32_t q, uint64_t sq, uint32_t o) { ApplyShadow::NoteObtain(k, q, sq, o, vaddr, size); }); // v480
 	if (buffer.lazy_resident) {
 		(void)EnsureResident(buffer, vaddr, size);
 	}
@@ -534,7 +573,7 @@ bool BufferCache::PrepareTableRead(uint64_t vaddr, uint64_t size, BufferId id) {
 	// of relying on the PrepareBda walk. A G6 hang that goes away with it is a gap in the walk; one
 	// that stays is on the GPU side (the address or bounds the shader computes from its V#).
 	static const bool table_sync = [] {
-		const char* value = std::getenv("KYTY_G6_TABLE_SYNC");
+		const char* value = KYTY_ENV("KYTY_G6_TABLE_SYNC");
 		return value != nullptr && value[0] == '1';
 	}();
 	if (table_sync) {
@@ -563,6 +602,16 @@ void BufferCache::ChangeRegister(BufferId id) {
 			m_page_table[page] = id;
 		} else {
 			m_page_table[page] = {};
+		}
+	}
+	static_assert(BufferPeek::Detail::PageBits == CACHING_PAGEBITS);
+	if (BufferPeek::Enabled()) { // R1 (KYTY_BUFFER_PEEK): the thread-safe lookup
+		if constexpr (insert) {
+			BufferPeek::Publish({buffer.CpuAddress(), buffer.Size(),
+			                     static_cast<uint64_t>(reinterpret_cast<uintptr_t>(static_cast<VkBuffer>(buffer.Handle()))),
+			                     buffer.BufferDeviceAddress(), id.index, id.generation});
+		} else {
+			BufferPeek::Retire(buffer.CpuAddress(), buffer.Size(), id.index);
 		}
 	}
 	const auto size_pages = pages.last_exclusive - pages.first;
@@ -676,6 +725,7 @@ void BufferCache::DeleteBuffer(BufferId id) {
 			}
 			m_shared_write_ticks.erase(found);
 			std::unique_lock lock(m_dirty_ranges_mutex);
+			m_mark_epoch.fetch_add(1, std::memory_order_seq_cst); // v486
 			m_gpu_modified_ranges.Subtract(buffer.CpuAddress(), buffer.Size());
 		}
 		m_shared_ranges.Subtract(buffer.CpuAddress(), buffer.Size());
@@ -698,21 +748,21 @@ namespace {
 // buffers it takes and KYTY_SHARED_BUFFER_VOTES (default 16) the game-thread readbacks first.
 bool SharedBuffersEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_SHARED_BUFFERS");
+		const char* value = KYTY_ENV("KYTY_SHARED_BUFFERS");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
 }
 uint64_t SharedBufferMaxBytes() {
 	static const uint64_t bytes = [] {
-		const char* value = std::getenv("KYTY_SHARED_BUFFER_MAX_KB");
+		const char* value = KYTY_ENV("KYTY_SHARED_BUFFER_MAX_KB");
 		return (value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {256}) * 1024u;
 	}();
 	return bytes;
 }
 uint32_t SharedBufferVotes() {
 	static const uint32_t votes = [] {
-		const char* value = std::getenv("KYTY_SHARED_BUFFER_VOTES");
+		const char* value = KYTY_ENV("KYTY_SHARED_BUFFER_VOTES");
 		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 16u;
 	}();
 	return votes;
@@ -799,21 +849,21 @@ namespace {
 // would pay PCIe bandwidth for every read.
 bool ShareWrittenEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_SHARE_WRITTEN");
+		const char* value = KYTY_ENV("KYTY_SHARE_WRITTEN");
 		return value != nullptr && value[0] == '1' && SharedBuffersEnabled();
 	}();
 	return enabled;
 }
 uint32_t ShareWrittenFrames() {
 	static const uint32_t frames = [] {
-		const char* value = std::getenv("KYTY_SHARE_WRITTEN_FRAMES");
+		const char* value = KYTY_ENV("KYTY_SHARE_WRITTEN_FRAMES");
 		return value != nullptr ? std::max(2u, static_cast<uint32_t>(std::strtoul(value, nullptr, 10))) : 8u;
 	}();
 	return frames;
 }
 uint64_t ShareWrittenMaxBytes() {
 	static const uint64_t bytes = [] {
-		const char* value = std::getenv("KYTY_SHARE_WRITTEN_MAX_KB");
+		const char* value = KYTY_ENV("KYTY_SHARE_WRITTEN_MAX_KB");
 		return (value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {4096}) * 1024u;
 	}();
 	return bytes;
@@ -905,7 +955,7 @@ void BufferCache::ShareRewrittenBuffers() {
 namespace {
 bool HostZonesEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_HOST_ZONES");
+		const char* value = KYTY_ENV("KYTY_HOST_ZONES");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -926,7 +976,7 @@ bool HostZonesEnabled() {
 // KYTY_HOST_ZONES_IN_WINDOWS=0 restores v368: with KYTY_BUFFER_WINDOW_MB the zones are off.
 bool BufferCache::HostZonesInWindows() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_HOST_ZONES_IN_WINDOWS");
+		const char* value = KYTY_ENV("KYTY_HOST_ZONES_IN_WINDOWS");
 		return HostZonesEnabled() && (value == nullptr || value[0] != '0');
 	}();
 	return enabled;
@@ -937,7 +987,7 @@ BufferCache::HostZone* BufferCache::FindHostZone(uint64_t vaddr, uint64_t size) 
 		return nullptr;
 	}
 	if (m_host_zones.empty()) {
-		const char* value = std::getenv("KYTY_HOST_ZONE_RANGES");
+		const char* value = KYTY_ENV("KYTY_HOST_ZONE_RANGES");
 		if (value == nullptr) {
 			value = "10a0000000+800000,11e0000000+400000,11e0400000+400000,11e0800000+400000,"
 			        "11e0c00000+400000";
@@ -991,12 +1041,22 @@ struct ObtainPath {
 // normal buffer's upload is) and every read inside the zone keeps the zone.
 bool ZoneCrossSnapshot() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_ZONE_CROSS_SNAPSHOT");
+		const char* value = KYTY_ENV("KYTY_ZONE_CROSS_SNAPSHOT");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
 }
 } // namespace
+
+// w22 KYTY_ZONE_SNAPSHOT_FORMATTED (default on, with KYTY_ZONE_CROSS_SNAPSHOT=1): formatted reads that cross a zone
+// get the snapshot too (they are bound as storage buffers), unless an image holds texels in the range.
+bool BufferCache::ZoneSnapshotFormatted() {
+	static const bool on = [] {
+		const char* value = KYTY_ENV("KYTY_ZONE_SNAPSHOT_FORMATTED");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on;
+}
 
 bool BufferCache::CrossesHostZone(uint64_t vaddr, uint64_t size) {
 	if (m_host_zones.empty() || !ZoneCrossSnapshot()) {
@@ -1211,14 +1271,14 @@ void BufferCache::ReleaseBuffer(BufferId id) {
 // off windows too).
 static bool ExactRangesEnv() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_EXACT_WRITE_RANGES");
+		const char* value = KYTY_ENV("KYTY_EXACT_WRITE_RANGES");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
 }
 static bool ExactRangesVerify() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_EXACT_WRITE_RANGES_VERIFY");
+		const char* value = KYTY_ENV("KYTY_EXACT_WRITE_RANGES_VERIFY");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -1236,14 +1296,14 @@ static bool ExactRangesActive() {
 }
 static bool BitmapCleanEnv() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_BITMAP_CLEAN_LIFT");
+		const char* value = KYTY_ENV("KYTY_BITMAP_CLEAN_LIFT");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
 }
 static bool BitmapCleanVerify() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_BITMAP_CLEAN_VERIFY");
+		const char* value = KYTY_ENV("KYTY_BITMAP_CLEAN_VERIFY");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -1384,6 +1444,7 @@ bool BufferCache::DownloadBufferWindow(Buffer& buffer, uint64_t vaddr, uint64_t 
 			    m_downloading_list.emplace_back(start, end - start);
 		    });
 		    NoteDownloading();
+		    m_mark_epoch.fetch_add(1, std::memory_order_seq_cst); // v486
 		    m_gpu_modified_ranges.Subtract(address, bytes);
 		    ClearWriteBits(address, bytes);
 	    });
@@ -1513,7 +1574,7 @@ void BufferCache::DownloadBufferCopies(Buffer& buffer, std::vector<vk::BufferCop
 // KYTY_STAGING_BUFFER_MB / KYTY_STREAM_BUFFER_MB: the upload rings' sizes (default 512 / 64). A ring
 // that wraps before the GPU has finished with its oldest part waits for it ([ring-wait]).
 static uint64_t RingMiB(const char* name, uint64_t fallback) {
-	const char* value = std::getenv(name);
+	const char* value = Common::CachedGetenv(name);
 	const auto  mib   = value != nullptr ? std::strtoull(value, nullptr, 10) : fallback;
 	return (mib >= 16 && mib <= 4096 ? mib : fallback) << 20u;
 }
@@ -1532,6 +1593,12 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_texture_cache(texture_cache) {
 	if (DirtyFilterConfigured()) {
 		m_gpu_modified_ranges.EnableFilter();
+	}
+	// v495 W4: every change of GPU-dirty or downloading state bumps the clean stamps (cleanStamp.h).
+	m_gpu_modified_ranges.SetChangeHook(&CleanStamp::Bump);
+	m_downloading_ranges.SetChangeHook(&CleanStamp::Bump);
+	if (MarkJournal::Enabled()) {
+		m_gpu_modified_ranges.SetReadHook(&MarkJournal::NoteQuery); // v502 check-only
 	}
 	std::memset(m_gds_buffer.Mapped().data(), 0, static_cast<size_t>(m_gds_buffer.Size()));
 	m_gds_buffer.Flush(0, m_gds_buffer.Size());
@@ -1556,7 +1623,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	// KYTY_BUFFER_CACHE_MB: an upper bound whatever the card's size (default 6 GiB; 0 = none), as
 	// KYTY_TEXTURE_CACHE_MB for images: on a 32 GB card buffers of scenes the game had left stayed
 	// until ~26 GB.
-	const char* value = std::getenv("KYTY_BUFFER_CACHE_MB");
+	const char* value = KYTY_ENV("KYTY_BUFFER_CACHE_MB");
 	// Unset: the larger of 6 GiB and 60 % of the budget (as KYTY_TEXTURE_CACHE_MB).
 	// With KYTY_BUFFER_WINDOW_MB the buffers are whole windows: let them use most of the card
 	// before the collector starts evicting (and re-creating) them.
@@ -1630,6 +1697,46 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	});
 }
 
+// w240: InvalidateMemory(vaddr, 1) for a game thread's write trap, with the pages after it in its 64 KB
+// block (KYTY_FAULT_AHEAD). Never waits for more than the trapped page would.
+void BufferCache::HandleWriteTrap(uint64_t vaddr) {
+	const auto page  = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	const auto block = Common::AlignDown(vaddr, uint64_t {0x10000}) + 0x10000;
+	uint64_t   ahead = std::min<uint64_t>((block - page) / TRACKER_PAGE_SIZE - 1, FaultAheadPages());
+	if (static const bool ab = SyncToggle::AbNamed("ahead"); ab && !SyncToggle::State().load(std::memory_order_relaxed)) {
+		ahead = 0; // w244
+	}
+	auto&      stats = g_fault_ahead_stats;
+	// The longest start of the pages ahead without GPU-written bytes or a download on its way. The
+	// page bits are asked under the region's lock (AheadPages); these sets have a lock of their own.
+	if (ahead != 0 && !IsCleanForConcurrentRead(page + TRACKER_PAGE_SIZE, ahead * TRACKER_PAGE_SIZE)) {
+		stats.stop_unclean.fetch_add(1, std::memory_order_relaxed);
+		uint64_t clean = 0, unclean = ahead;
+		while (unclean - clean > 1) {
+			const auto half = (clean + unclean) / 2;
+			(IsCleanForConcurrentRead(page + TRACKER_PAGE_SIZE, half * TRACKER_PAGE_SIZE) ? clean : unclean) = half;
+		}
+		ahead = clean;
+	}
+	const auto n = stats.traps.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (FaultAheadCounts() && (n & 0xffffu) == 0) {
+		std::fprintf(stderr,
+		             "[fault-ahead] traps %llu opened %llu | stopped by gpu page %llu, other watcher %llu, gpu bytes %llu | "
+		             "pages uploaded %llu | checked %llu wrong %llu\n",
+		             static_cast<unsigned long long>(n), static_cast<unsigned long long>(stats.opened.load()),
+		             static_cast<unsigned long long>(stats.stop_gpu.load()), static_cast<unsigned long long>(stats.stop_watch.load()),
+		             static_cast<unsigned long long>(stats.stop_unclean.load()), static_cast<unsigned long long>(stats.uploaded.load()),
+		             static_cast<unsigned long long>(stats.checked.load()), static_cast<unsigned long long>(stats.wrong.load()));
+	}
+	m_memory_tracker.InvalidateRegion(
+	    vaddr, 1,
+	    [this, vaddr] {
+		    KYTY_PROFILER_BLOCK("ReadMemory: CPU write over GPU-written bytes");
+		    ReadMemory(vaddr, 1, true);
+	    },
+	    ahead);
+}
+
 // KYTY_FAULT_BENCH (faultBench.cpp).
 void BufferCache::FaultBenchArm(uint64_t vaddr, uint64_t size) {
 	m_memory_tracker.ForEachUploadRange(
@@ -1658,6 +1765,7 @@ bool BufferCache::WriteClean(uint64_t vaddr, const void* data, uint64_t size) {
 	if (HasGpuDirtyBytes(vaddr, size)) {
 		// Overwritten in full: guest memory holds the value the GPU copy will have.
 		std::unique_lock lock(m_dirty_ranges_mutex);
+		m_mark_epoch.fetch_add(1, std::memory_order_seq_cst); // v486
 		m_gpu_modified_ranges.Subtract(vaddr, size);
 		ClearWriteBits(vaddr, size);
 	}
@@ -1671,7 +1779,7 @@ bool BufferCache::WriteClean(uint64_t vaddr, const void* data, uint64_t size) {
 // GPU-written bytes left and their protection is lifted). KYTY_ASYNC_READBACK=0 waits on the GPU
 // thread as before.
 static const bool g_async_readback = [] {
-	const char* value = std::getenv("KYTY_ASYNC_READBACK");
+	const char* value = KYTY_ENV("KYTY_ASYNC_READBACK");
 	return value == nullptr || value[0] != '0';
 }();
 
@@ -1681,7 +1789,7 @@ static const bool g_async_readback = [] {
 // decides by window, overriding the default.
 static bool FastFinishEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_FAST_FINISH");
+		const char* value = KYTY_ENV("KYTY_FAST_FINISH");
 		return value == nullptr || value[0] != '0';
 	}();
 	static const bool toggled = SyncToggle::PeriodSeconds() != 0 && (SyncToggle::ModeMask() & SyncToggle::ModeFastFinish) != 0;
@@ -1694,7 +1802,7 @@ static bool FastFinishEnabled() {
 // less); KYTY_LAZY_READBACK_RELEASE=0 turns it off.
 static bool LazyReadbackRelease() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_LAZY_READBACK_RELEASE");
+		const char* value = KYTY_ENV("KYTY_LAZY_READBACK_RELEASE");
 		return value == nullptr || value[0] != '0';
 	}();
 	if (SyncToggle::LazyReadbackConfigured()) {
@@ -1714,14 +1822,14 @@ static std::atomic<uint64_t> g_fast_finish_fallbacks {0};
 // two are compared ([fastfinish-verify]).
 static bool FastFinishVerify() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_FAST_FINISH_VERIFY");
+		const char* value = KYTY_ENV("KYTY_FAST_FINISH_VERIFY");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
 }
 static bool FastFinishCleanReadEnv() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_FAST_FINISH_CLEANREAD");
+		const char* value = KYTY_ENV("KYTY_FAST_FINISH_CLEANREAD");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -1732,7 +1840,7 @@ bool BufferCache::FastFinishCleanReadEnabled() {
 // KYTY_READBACK_CAUSE=1: [readback-cause], what a game thread's main-queue readback waits for.
 static bool ReadbackCauseEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_READBACK_CAUSE");
+		const char* value = KYTY_ENV("KYTY_READBACK_CAUSE");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -2108,6 +2216,11 @@ static void ReportFastFinishDiag(std::chrono::steady_clock::time_point now) {
 }
 
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
+	BigTouch::NoteAddress(vaddr, size, BigTouch::Readback); // v472
+	if (HotRead::Enabled() && !GuestGpu::IsGpuThread()) { // v474
+		auto& master = m_scheduler.GetMasterSemaphore();
+		HotRead::NoteRead(vaddr, size, [&master](uint64_t tick) { return master.IsFree(tick); });
+	}
 	KYTY_PROFILER_FUNCTION();
 	if (!GuestGpu::IsGpuThread() && CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported buffer readback from an asynchronous GPU completion, "
@@ -2194,7 +2307,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			}
 		}
 	};
-	static const bool readback_stats = std::getenv("KYTY_READBACK_STATS") != nullptr;
+	static const bool readback_stats = KYTY_ENV("KYTY_READBACK_STATS") != nullptr;
 	ReadbackTimer timer {readback_stats, from_gpu_thread ? 2 : (is_write ? 1 : 0), vaddr,
 	                     readback_stats ? std::chrono::steady_clock::now()
 	                                    : std::chrono::steady_clock::time_point {}};
@@ -2227,7 +2340,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 				return;
 			}
 			static const uint32_t budget = [] {
-				const char* value = std::getenv("KYTY_READBACK_SLOW_BUDGET");
+				const char* value = KYTY_ENV("KYTY_READBACK_SLOW_BUDGET");
 				return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 20u;
 			}();
 			if (budget == 0) return;
@@ -2269,17 +2382,25 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		verify_from_clean_read = verify_step;
 	}
 	ReadbackCauseSample cause;
+	const bool          rb_on = RbLat::Enabled() && !from_gpu_thread; // v466 (KYTY_RB_LAT)
 	for (;;) {
 		uint64_t wait_tick = 0;
 		int      rm_reason = 0;
+		uint64_t rb_writer = 0;
+		RbLat::Detail::WLookup rb_wclass;
 		rm_iters++;
 		const auto step_begin = std::chrono::steady_clock::now();
 		std::chrono::steady_clock::time_point exec_begin;
 		m_scheduler.Context().GetGpu().SendCommandSync(
 		    [this, vaddr, size, is_write, from_gpu_thread, async, &wait_tick, &rm_reason,
-		     &exec_begin, &cause, cause_on, verify_step, verify_from_clean_read] {
+		     &exec_begin, &cause, cause_on, verify_step, verify_from_clean_read, rb_on, &rb_writer, &rb_wclass] {
 			    exec_begin  = std::chrono::steady_clock::now();
 			    t_rm_reason = 0;
+			    if (rb_on) {
+				    rb_writer = LatestGpuWriteTick(Common::AlignDown(vaddr, uint64_t {4096}),
+				                                   Common::AlignUp(vaddr + std::max<uint64_t>(size, 1), uint64_t {4096}));
+				    rb_wclass = RbLat::ClassifyRead(vaddr, vaddr + std::max<uint64_t>(size, 1)); // v467
+			    }
 			    if (!v445s_report) [[likely]] {
 				    wait_tick = ReadMemoryStep(vaddr, size, is_write, from_gpu_thread, async);
 				    rm_reason = t_rm_reason;
@@ -2363,6 +2484,10 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		const auto wait_begin = std::chrono::steady_clock::now();
 		if ((wait_tick & CopyReadbackMarker) != 0) {
 			const bool current_copy = CompleteCopyReadback(wait_tick);
+			if (rb_on) {
+				RbLat::NoteGuestCopyWait(static_cast<uint64_t>(
+				    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wait_begin).count()));
+			}
 			if (guest_wait) {
 				LibKernel::GuestWait::AddTime(
 				    LibKernel::GuestWait::Prim::ReadbackCopy,
@@ -2400,13 +2525,51 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		// through the GPU thread again, ~500k times a second on the title screen. Wait for the
 		// host GPU to reach the tick first (KYTY_READBACK_SPIN_FIX=0: as before).
 		static const bool spin_fix = [] {
-			const char* value = std::getenv("KYTY_READBACK_SPIN_FIX");
+			const char* value = KYTY_ENV("KYTY_READBACK_SPIN_FIX");
 			return value == nullptr || value[0] != '0';
 		}();
-		if (spin_fix && wait_tick < m_scheduler.CurrentTick() && !m_scheduler.IsFree(wait_tick)) {
-			m_scheduler.GetMasterSemaphore().Wait(wait_tick);
+		uint64_t rb_known = 0, rb_submitted = 0;
+		if (rb_on) {
+			m_scheduler.GetMasterSemaphore().Refresh();
+			rb_known     = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+			rb_submitted = m_scheduler.VkSubmittedTick();
+		}
+		const bool rb_blocks = spin_fix && wait_tick < m_scheduler.CurrentTick() && !m_scheduler.IsFree(wait_tick);
+		if (rb_blocks) {
+			if (RbSplit::Enabled() && !from_gpu_thread) { // v475
+				using Clock          = std::chrono::steady_clock;
+				const auto t0        = Clock::now();
+				const bool submitted = m_scheduler.VkSubmittedTick() >= wait_tick;
+				m_scheduler.GetMasterSemaphore().Refresh();
+				const uint64_t known = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+				while (m_scheduler.VkSubmittedTick() < wait_tick && !m_scheduler.IsFree(wait_tick)) {
+					std::this_thread::yield();
+				}
+				const auto t1 = Clock::now();
+				m_scheduler.GetMasterSemaphore().Wait(wait_tick);
+				const auto t2 = Clock::now();
+				RbSplit::Note(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()),
+				              static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count()),
+				              wait_tick > known ? wait_tick - known : 0, submitted,
+				              m_graphics.presented_frames.load(std::memory_order_relaxed));
+			} else {
+				m_scheduler.GetMasterSemaphore().Wait(wait_tick);
+			}
 		}
 		m_scheduler.WaitPriorityOperations(wait_tick);
+		if (rb_on && rb_blocks) {
+			char name[32] = {};
+			if (auto* rb_self = LibKernel::PthreadSelfOrNull(); rb_self != nullptr) {
+				(void)LibKernel::PthreadGetname(rb_self, name);
+			} else {
+				std::snprintf(name, sizeof(name), "host");
+			}
+			RbLat::NoteGuestWait(vaddr, size, wait_tick, rb_known, rb_submitted, rb_writer,
+			                     static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                                               std::chrono::steady_clock::now() - wait_begin)
+			                                               .count()),
+			                     name, rb_wclass.cls, rb_wclass.hash);
+		}
 		if (guest_wait) {
 			LibKernel::GuestWait::AddTime(
 			    LibKernel::GuestWait::Prim::ReadbackTick,
@@ -2498,7 +2661,7 @@ uint32_t BufferCache::PeekDword(uint64_t vaddr) {
 // downloading behind the whole GPU backlog). Off: no measurable change in the jungle (2026-10-18).
 static bool SrtNarrowReadback() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_SRT_NARROW_READBACK");
+		const char* value = KYTY_ENV("KYTY_SRT_NARROW_READBACK");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -2529,6 +2692,7 @@ uint64_t BufferCache::StartSrtReadback(uint64_t vaddr, uint64_t size) {
 		}
 		return 0;
 	}
+	const ObtainPath path_("StartSrtReadback"); // w21
 	const auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
 	if (buffer.IsShared()) {
 		// Its bytes live in guest memory: they are current once the writes recorded so far land.
@@ -2543,6 +2707,9 @@ uint64_t BufferCache::StartSrtReadback(uint64_t vaddr, uint64_t size) {
 	m_srt_readback  = false;
 	if (tick == 0) {
 		return 0;
+	}
+	if (RbLat::Enabled() && (tick & CopyReadbackMarker) == 0) { // v466: the download's writer tick
+		RbLat::NoteSrtDownload(tick, LatestGpuWriteTick(vaddr, vaddr + size));
 	}
 	if ((tick & CopyReadbackMarker) != 0) {
 		// The writers had finished: the copy queue's readback waits for nothing else.
@@ -2561,7 +2728,7 @@ uint64_t BufferCache::StartSrtReadback(uint64_t vaddr, uint64_t size) {
 // 32 MB 22.5 / 15.9 (slower in the fight).
 static uint64_t ReadbackWindow() {
 	static const uint64_t window = [] {
-		const char* value = std::getenv("KYTY_READBACK_WINDOW_KB");
+		const char* value = KYTY_ENV("KYTY_READBACK_WINDOW_KB");
 		return (value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {4096}) * 1024u;
 	}();
 	return window;
@@ -2569,7 +2736,7 @@ static uint64_t ReadbackWindow() {
 
 static bool ReadbackRetick() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_READBACK_RETICK");
+		const char* value = KYTY_ENV("KYTY_READBACK_RETICK");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -2585,7 +2752,7 @@ uint64_t BufferCache::ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_writ
 	// GPU-written pages see guest memory as it is, without any readback, to bound what the
 	// readback waits cost. The bytes stay GPU-written for the GPU thread.
 	if (static const bool no_wait = [] {
-		    const char* value = std::getenv("KYTY_TEST_NO_READBACK_WAIT");
+		    const char* value = KYTY_ENV("KYTY_TEST_NO_READBACK_WAIT");
 		    return value != nullptr && value[0] == '1';
 	    }();
 	    (no_wait || SyncToggle::NoReadbackWaitWindow()) && !is_write && !from_gpu_thread) {
@@ -2595,6 +2762,7 @@ uint64_t BufferCache::ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_writ
 		t_rm_path = RmPathNoWaitTest;
 		return 0;
 	}
+	const ObtainPath path_("ReadMemoryStep"); // w21
 	if (!from_gpu_thread && SharedBuffersEnabled()) {
 		if (const auto id = FindBuffer(vaddr, size); VoteShared(id)) {
 			t_rm_path = RmPathVote;
@@ -2615,6 +2783,7 @@ uint64_t BufferCache::ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_writ
 			if (from_gpu_thread || m_scheduler.IsFree(tick)) {
 				m_shared_write_ticks.erase(begin);
 				std::unique_lock lock(m_dirty_ranges_mutex);
+				m_mark_epoch.fetch_add(1, std::memory_order_seq_cst); // v486
 				m_gpu_modified_ranges.Subtract(begin, bytes);
 			}
 		}
@@ -2628,7 +2797,7 @@ uint64_t BufferCache::ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_writ
 	// Shared guest memory groundwork (KYTY_SHARED_MEMORY_PROBE=1): whether the driver can import
 	// this guest memory as a GPU buffer (VK_EXT_external_memory_host), and which cache buffers
 	// the game threads read back most, i.e. the candidates for sharing.
-	if (static const bool probe = std::getenv("KYTY_SHARED_MEMORY_PROBE") != nullptr; probe) {
+	if (static const bool probe = KYTY_ENV("KYTY_SHARED_MEMORY_PROBE") != nullptr; probe) {
 		auto& graphics = m_scheduler.Context().GetGraphics();
 		static bool probed = false;
 		if (!probed) {
@@ -2708,7 +2877,7 @@ uint64_t BufferCache::ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_writ
 		(dirty ? exact : shared)++;
 		static uint32_t logged = 0;
 		static uint32_t shared_seen = 0;
-		static const bool shared_stats = std::getenv("KYTY_READBACK_STATS") != nullptr;
+		static const bool shared_stats = KYTY_ENV("KYTY_READBACK_STATS") != nullptr;
 		if (!dirty && shared_stats && !from_gpu_thread && (shared_seen++ % 256) == 0 &&
 		    shared_seen < 256u * 120u) {
 			std::string dirty_ranges;
@@ -2752,7 +2921,7 @@ uint64_t BufferCache::ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_writ
 		if ((exact + shared) % 1024 == 0) {
 			LOGF("ReadMemory faults: gpu_written=%" PRIu64 " false_sharing=%" PRIu64 "\n", exact,
 			     shared);
-			if (static const bool stats = std::getenv("KYTY_READBACK_STATS") != nullptr; stats) {
+			if (static const bool stats = KYTY_ENV("KYTY_READBACK_STATS") != nullptr; stats) {
 				std::fprintf(stderr, "[readback] faults: bytes GPU-written %llu, page shared %llu\n",
 				             static_cast<unsigned long long>(exact),
 				             static_cast<unsigned long long>(shared));
@@ -2760,7 +2929,7 @@ uint64_t BufferCache::ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_writ
 		}
 		// KYTY_READBACK_STATS: the bytes of the page that count as GPU-written, for game reads of
 		// GPU-written bytes, the first 48.
-		if (static const bool stats = std::getenv("KYTY_READBACK_STATS") != nullptr;
+		if (static const bool stats = KYTY_ENV("KYTY_READBACK_STATS") != nullptr;
 		    stats && dirty && !from_gpu_thread) {
 			static std::atomic<uint32_t> seen_reads {0};
 			static std::atomic<uint32_t> shown {0};
@@ -2906,7 +3075,7 @@ uint64_t BufferCache::ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_writ
 				// same pages in the same order, under the same lock.
 				// KYTY_WINDOW_SCAN_VERIFY=1 computes both and stops on a difference.
 				static const bool scan_verify = [] {
-					const char* value = std::getenv("KYTY_WINDOW_SCAN_VERIFY");
+					const char* value = KYTY_ENV("KYTY_WINDOW_SCAN_VERIFY");
 					return value != nullptr && value[0] == '1';
 				}();
 				constexpr uint64_t ScanPages = 2048; // a 4 MiB window that starts inside a page has 1,025
@@ -3078,7 +3247,7 @@ uint64_t BufferCache::ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_writ
 	// main queue behind all the work recorded so far (~7 ms a read for the BVH headers the game
 	// reads each frame).
 	static const int snapshot_mode = [] {
-		const char* value = std::getenv("KYTY_READ_SNAPSHOT");
+		const char* value = KYTY_ENV("KYTY_READ_SNAPSHOT");
 		return value != nullptr ? std::atoi(value) : 0;
 	}();
 	if (const bool snapshots = snapshot_mode != 0; snapshots && async && !is_write && !from_gpu_thread) {
@@ -3158,7 +3327,7 @@ uint64_t BufferCache::ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_writ
 		// block has no running writer, copy just that block on the copy engine; the rest of the
 		// window keeps its protection and downloads when it is read.
 		static const bool narrow_env = [] {
-			const char* value = std::getenv("KYTY_NARROW_COPY");
+			const char* value = KYTY_ENV("KYTY_NARROW_COPY");
 			return value != nullptr && value[0] == '1';
 		}();
 		if (narrow_env || SyncToggle::NarrowCopyWindow()) {
@@ -3185,7 +3354,9 @@ uint64_t BufferCache::ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_writ
 		// v445t (KYTY_EXACT_WRITE_RANGES_VERIFY): this download's publication compares its bytes
 		// with the early copy of the narrowed window.
 		m_exact_verify_pending = std::move(exact_verify);
+		m_scheduler.AsyncFlushForRead(); // w12: the async thread's writes go in before the download
 		const bool downloaded  = DownloadBufferMemory<true>(buffer, window_begin, window_end - window_begin);
+		if (downloaded && RbLat::Enabled()) RbLat::NoteDownload(window_begin, window_end); // v466
 		m_exact_verify_pending.reset();
 		if (downloaded) {
 			// The tick of the last copy, not of the first: a download ring that wraps within this
@@ -3204,7 +3375,7 @@ uint64_t BufferCache::ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_writ
 			}
 			{ t_rm_reason = 5; return tick; }
 		}
-	} else if (DownloadBufferMemory<false>(buffer, window_begin, window_end - window_begin)) {
+	} else if (m_scheduler.AsyncFlushForRead(), DownloadBufferMemory<false>(buffer, window_begin, window_end - window_begin)) {
 		m_memory_tracker.UnmarkRegionAsGpuModified(window_begin, window_end - window_begin);
 	}
 	if (is_write) {
@@ -3226,9 +3397,11 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 	if (owner != nullptr && *owner) {
 		auto& buffer = m_slot_buffers[*owner];
 		if (buffer.IsInBounds(vaddr, size)) {
+			BufferPeek::Check::Compare(vaddr, size, true, owner->index, owner->generation, buffer.CpuAddress(), buffer.Size()); // R1 check
 			return *owner;
 		}
 	}
+	BufferPeek::Check::Compare(vaddr, size, false, 0, 0); // R1 check
 	return CreateBuffer(vaddr, size);
 }
 
@@ -3297,6 +3470,7 @@ BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t
 }
 
 void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumulate_stream_score) {
+	SegCensus::NoteTopo(SegCensus::Topo::BufferJoin); // v504
 	auto& new_buffer = m_slot_buffers[new_id];
 	auto& overlap    = m_slot_buffers[overlap_id];
 	if (accumulate_stream_score) {
@@ -3311,15 +3485,20 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 // windows instead of the request's size; host zones are off under it. 0/unset: as before.
 uint64_t BufferCache::BufferWindowBytes() {
 	static const uint64_t bytes = [] {
-		const char* value = std::getenv("KYTY_BUFFER_WINDOW_MB");
+		const char* value = KYTY_ENV("KYTY_BUFFER_WINDOW_MB");
 		const auto  mb    = value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
 		return mb != 0 && (mb & (mb - 1)) == 0 ? (mb << 20u) : 0ull;
 	}();
 	return bytes;
 }
 
+namespace {
+void NoteBufferCreated(uint64_t begin, uint64_t size, uint64_t frame); // w200, below
+} // namespace
 BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	const CpuCost::Phase cpu_phase_("Buffer::Create");
+	SegCensus::NoteTopo(SegCensus::Topo::BufferCreate); // v504
+	CpuCost::ApplyTrace::NoteEvent('c', vaddr, size);
 	KYTY_PROFILER_FUNCTION();
 	m_gc_stats.created++;
 	if (ReuseProbe::Enabled()) {
@@ -3410,6 +3589,7 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 			DropHostZone(*zone, "a buffer crosses the zone");
 		}
 	}
+	NoteBufferCreated(vaddr, size, LruClock()); // w200
 	const auto overlap = ResolveOverlaps(vaddr, size);
 
 	// A mirror far larger than the request means the merge, not a descriptor, chose this
@@ -3445,7 +3625,7 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	// for every page, as before v344). Shaders that read buffers through the table
 	// (KYTY_GPU_RESOURCES) then find every page of a window without a first-touch fault.
 	static const bool lazy_windows = [] {
-		const char* value = std::getenv("KYTY_LAZY_RESIDENT");
+		const char* value = KYTY_ENV("KYTY_LAZY_RESIDENT");
 		return value == nullptr || value[0] != '0';
 	}();
 	if (BufferWindowBytes() != 0 && lazy_windows) {
@@ -3612,7 +3792,7 @@ SyncSite*        g_sync_sites  = nullptr;
 
 bool SyncSitesEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_SYNC_SITES");
+		const char* value = KYTY_ENV("KYTY_SYNC_SITES");
 		const bool  on    = value != nullptr && value[0] == '1';
 		if (on) {
 			g_sync_sites = new SyncSite[SyncSiteCount];
@@ -3720,6 +3900,8 @@ void ReportSyncSites() {
 }
 } // namespace
 
+// w232 (diagnostics): inside a timed touched-buffer walk, the parts of a sync are phases of their own.
+static thread_local bool t_touched_sync = false;
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer) {
 	KYTY_PROFILER_FUNCTION();
@@ -3743,13 +3925,13 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	// skip the tracker walk. The title syncs ~500,000 buffer ranges a second, most of them
 	// repeats within a submission (the per-record dispatch chains bind the same buffers).
 	static const bool skip_repeats = [] {
-		const char* value = std::getenv("KYTY_SYNC_SKIP");
+		const char* value = KYTY_ENV("KYTY_SYNC_SKIP");
 		return value != nullptr && value[0] == '1';
 	}();
 	// KYTY_SYNC_SKIP_REGION=1: for ranges of at most 64 tracker regions (256 MB), the memo compares the
 	// range's own region versions instead of the global epochs, which any page anywhere moves.
 	static const bool skip_region = [] {
-		const char* value = std::getenv("KYTY_SYNC_SKIP_REGION");
+		const char* value = KYTY_ENV("KYTY_SYNC_SKIP_REGION");
 		return value != nullptr && value[0] == '1';
 	}();
 	struct SyncMemo {
@@ -3772,7 +3954,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	// KYTY_SYNC_MEMO_ENTRIES (default 4096): the memo's size. A frame binds ~10,000 distinct
 	// (buffer, range) pairs, so at 4,096 entries repeats evict each other before they come back.
 	static std::vector<SyncMemo> memo = [] {
-		const char* value   = std::getenv("KYTY_SYNC_MEMO_ENTRIES");
+		const char* value   = KYTY_ENV("KYTY_SYNC_MEMO_ENTRIES");
 		const auto  entries = value != nullptr ? std::strtoull(value, nullptr, 10) : 4096ull;
 		return std::vector<SyncMemo>(static_cast<size_t>(std::clamp<unsigned long long>(entries, 256ull, 1ull << 20u)));
 	}();
@@ -3818,7 +4000,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	} memo_store {slot, &buffer, vaddr, size, is_written, key_a, key_b, per_region};
 	// Timing every call cost ~2 % of the GPU thread (two performance-counter reads); SyncStats
 	// times the tracker walk only with KYTY_SYNC_STATS=1.
-	static const bool timed = std::getenv("KYTY_SYNC_STATS") != nullptr;
+	static const bool timed = KYTY_ENV("KYTY_SYNC_STATS") != nullptr;
 	Common::Timer               walk_timer;
 	if (timed) {
 		walk_timer.Start();
@@ -3830,6 +4012,8 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	                                        : std::chrono::steady_clock::time_point {};
 	{
 		KYTY_PROFILER_BLOCK("Sync::Tracker");
+		std::optional<CpuCost::Phase> part_;
+		if (t_touched_sync) part_.emplace("Touched::Tracker");
 	ProtectReasonScope protect_reason_sync {"sync"};
 		m_memory_tracker.ForEachUploadRange(
 		    vaddr, size, is_written,
@@ -3896,7 +4080,10 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	NoteCpuUpload(buffer, static_cast<bool>(source), is_written);
 	if (source) {
 		KYTY_PROFILER_BLOCK("Sync::Copy");
+		std::optional<CpuCost::Phase> part_;
+		if (t_touched_sync) part_.emplace("Touched::Record");
 		auto& command = m_scheduler.Current();
+		SegCensus::NoteCopy(command.IsRendering()); // v504
 		command.EndRendering();
 		const auto native = command.Recorder();
 		vk::BufferMemoryBarrier before {};
@@ -3909,12 +4096,10 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		before.buffer              = buffer.Handle();
 		before.offset              = 0;
 		before.size                = buffer.Size();
-		// KYTY_UPLOAD_BARRIER_BOUNDED=1 (experiment, off by default): the two barriers cover only
-		// the bytes the copies write instead of the whole buffer.
-		static const bool bounded = [] {
-			const char* value = std::getenv("KYTY_UPLOAD_BARRIER_BOUNDED");
-			return value != nullptr && value[0] == '1';
-		}();
+		// KYTY_UPLOAD_BARRIER_BOUNDED=1 (experiment, off by default) or the sync toggle's "upbound"
+		// windows (v464): the two barriers cover only the bytes the copies write instead of the
+		// whole buffer.
+		const bool bounded = SyncToggle::UpBound();
 		if (bounded && !copies.empty()) {
 			uint64_t first = UINT64_MAX;
 			uint64_t last  = 0;
@@ -3930,6 +4115,61 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 1, &before, 0, nullptr);
 		native.copyBuffer(source, buffer.Handle(), static_cast<uint32_t>(copies.size()),
 		                  copies.data());
+		if (GpuTiming::Detail::UploadStats()) {
+			// v462 (W1): upload copies, and those with no guest draw/dispatch recorded since the
+			// previous upload copy in the same command buffer (could share its barriers).
+			struct UploadStatsState {
+				std::mutex                            mutex;
+				std::chrono::steady_clock::time_point last   = std::chrono::steady_clock::now();
+				uint64_t                              frames = 0;
+				uint64_t calls = 0, regions = 0, bytes = 0, chained = 0, chained_same = 0, whole = 0;
+				uint64_t prev_cmds = UINT64_MAX, prev_serial = UINT64_MAX;
+				VkBuffer prev_buffer = VK_NULL_HANDLE;
+			};
+			static UploadStatsState us;
+			std::lock_guard        lock(us.mutex);
+			const uint64_t cmds   = GpuTiming::Detail::g_guest_cmds.load(std::memory_order_relaxed);
+			const uint64_t serial = m_scheduler.CommandSerial();
+			const auto     handle = static_cast<VkBuffer>(buffer.Handle());
+			us.calls++;
+			us.regions += copies.size();
+			for (const auto& copy: copies) us.bytes += copy.size;
+			if (cmds == us.prev_cmds && serial == us.prev_serial) {
+				us.chained++;
+				if (handle == us.prev_buffer) us.chained_same++;
+			}
+			if (before.offset == 0 && before.size == buffer.Size()) us.whole++;
+			us.prev_cmds   = cmds;
+			us.prev_serial = serial;
+			us.prev_buffer = handle;
+			const auto now = std::chrono::steady_clock::now();
+			if (now - us.last >= std::chrono::seconds(5)) {
+				const uint64_t frames = GpuTiming::Detail::g_frames.load(std::memory_order_relaxed);
+				const double   f      = frames > us.frames ? static_cast<double>(frames - us.frames) : 1.0;
+				std::fprintf(stderr,
+				             "[upload-stats] 5 s: %.0f frames, upload copies %.1f/f (regions %.1f/f, %.1f KB/f), "
+				             "barrier over the whole buffer %.1f/f, following another upload copy with no guest "
+				             "command between %.1f/f (same buffer %.1f/f)\n",
+				             f, static_cast<double>(us.calls) / f, static_cast<double>(us.regions) / f,
+				             static_cast<double>(us.bytes) / 1024.0 / f, static_cast<double>(us.whole) / f,
+				             static_cast<double>(us.chained) / f, static_cast<double>(us.chained_same) / f);
+				us.last   = now;
+				us.frames = frames;
+				us.calls = us.regions = us.bytes = us.chained = us.chained_same = us.whole = 0;
+			}
+		}
+		if (ApplyStats::Enabled()) {
+			// [apply-rewrites]: hash only the bytes the copies took (the rest of the range can hold
+			// pages the tracker keeps unreadable).
+			uint64_t copied_hash = 0x9e3779b97f4a7c15ull;
+			for (const auto& copy: copies) {
+				copied_hash = (copied_hash ^ ApplyStats::Detail::HashGuest(buffer.CpuAddress() + copy.dstOffset,
+				                                                           copy.size)) *
+				              0x100000001b3ull;
+			}
+			ApplyStats::NoteUpload(vaddr, size, false, copied_hash | 1u); // KYTY_APPLY_STATS
+		}
+		CpuCost::ApplyTrace::NoteEvent('u', vaddr, size);
 		auto after          = before;
 		after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
 		after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
@@ -3948,6 +4188,8 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 // maps streaming textures in blocks, and a texture upload once read one byte past the end of the
 // block it had mapped. Such bytes read as zero, like ObtainBufferForImage's direct path.
 static void ReadGuestForUpload(uint8_t* destination, uint64_t address, uint64_t size) {
+	std::optional<CpuCost::Phase> part_;
+	if (t_touched_sync) part_.emplace("Touched::Read");
 	if (!Libs::LibKernel::Memory::TryReadBacking(address, destination, size) &&
 	    !Libs::LibKernel::Memory::TryReadSparseBacking(address, destination, size)) {
 		static std::atomic<uint32_t> reported {0};
@@ -3958,6 +4200,28 @@ static void ReadGuestForUpload(uint8_t* destination, uint64_t address, uint64_t 
 		}
 		std::memset(destination, 0, static_cast<size_t>(size));
 	}
+}
+
+// w237: the helpers of the walk in progress on this thread, null outside one.
+static thread_local TouchReads* t_touch_reads = nullptr;
+static TouchReads*              TouchReadsHelpers() {
+	static TouchReads* const reads = TouchReads::Threads() != 0 ? new TouchReads(ReadGuestForUpload, TouchReads::Threads()) : nullptr; // lives until the process ends
+	return reads;
+}
+// The check: the staged bytes against guest memory now. A page the game wrote since is CPU-dirty again and will be uploaded again.
+static bool CheckTouchRead(const uint8_t* destination, uint64_t address, uint64_t size, void* cache) {
+	thread_local std::vector<uint8_t> now;
+	now.resize(size);
+	ReadGuestForUpload(now.data(), address, size);
+	if (std::memcmp(now.data(), destination, size) == 0) return true;
+	for (uint64_t at = 0; at < size; at += 4096u) {
+		const auto bytes = std::min<uint64_t>(4096u, size - at);
+		if (std::memcmp(now.data() + at, destination + at, bytes) != 0 && !static_cast<BufferCache*>(cache)->IsRegionCpuModified(address + at, bytes)) return false;
+	}
+	return true;
+}
+void WaitTouchReads() {
+	if (t_touch_reads != nullptr) t_touch_reads->Wait();
 }
 
 // KYTY_UPLOAD_WORKER=1 (after Revivedx c3bf5829): the guest-memory reads of staging uploads run
@@ -3971,7 +4235,7 @@ class UploadWorker {
 public:
 	static bool Enabled() {
 		static const bool enabled = [] {
-			const char* value = std::getenv("KYTY_UPLOAD_WORKER");
+			const char* value = KYTY_ENV("KYTY_UPLOAD_WORKER");
 			return value != nullptr && value[0] == '1';
 		}();
 		return enabled;
@@ -4057,7 +4321,7 @@ private:
 // calling thread (unmapped holes read as zero there).
 static uint64_t ParallelUploadBytes() {
 	static const uint64_t bytes = [] {
-		const char* value = std::getenv("KYTY_PARALLEL_UPLOAD_MB");
+		const char* value = KYTY_ENV("KYTY_PARALLEL_UPLOAD_MB");
 		return value != nullptr ? std::strtoull(value, nullptr, 10) << 20u : uint64_t {0};
 	}();
 	return bytes;
@@ -4136,10 +4400,107 @@ void WaitUploadWorker(uint64_t upto) {
 	}
 }
 
+// v464 (X2a), KYTY_UPLOAD_SAME=1 (diagnostic): the staged bytes of each upload copy region, hashed;
+// a region whose hash equals the previous upload of the same (address, size) carried nothing new.
+// Per 5 s ([upload-same]): bytes per frame uploaded, identical, and the top 10 ranges by identical
+// bytes. staged == nullptr: the bytes are not in staging yet (upload worker), counted apart.
+static void NoteUploadSame(uint64_t address, uint64_t size, const uint8_t* staged) {
+	static const bool enabled = [] {
+		const char* value = KYTY_ENV("KYTY_UPLOAD_SAME");
+		return value != nullptr && value[0] == '1';
+	}();
+	if (!enabled) return;
+	struct Entry {
+		uint64_t hash = 0;
+	};
+	struct Window {
+		uint64_t same = 0, uploads = 0, size = 0;
+	};
+	struct State {
+		std::mutex                                     mutex;
+		std::unordered_map<uint64_t, Entry>            last;  // key: address ^ size << 48
+		std::deque<uint64_t>                           order; // insertion order, for eviction
+		std::unordered_map<uint64_t, Window>           window; // per range this window
+		std::unordered_map<uint64_t, uint64_t>         window_address;
+		std::chrono::steady_clock::time_point          started = std::chrono::steady_clock::now();
+		uint64_t                                       frames  = 0;
+		uint64_t bytes = 0, same_bytes = 0, regions = 0, same_regions = 0, unstaged = 0, unstaged_bytes = 0;
+	};
+	static State s;
+	const uint64_t key = address ^ (size << 48u);
+	std::lock_guard lock(s.mutex);
+	s.regions++;
+	s.bytes += size;
+	if (staged == nullptr) {
+		s.unstaged++;
+		s.unstaged_bytes += size;
+	} else {
+		const uint64_t hash = XXH3_64bits(staged, size);
+		auto           it   = s.last.find(key);
+		bool           same = false;
+		if (it != s.last.end()) {
+			same            = it->second.hash == hash;
+			it->second.hash = hash;
+		} else {
+			s.last.emplace(key, Entry {hash});
+			s.order.push_back(key);
+			if (s.order.size() > 65536u) {
+				s.last.erase(s.order.front());
+				s.order.pop_front();
+			}
+		}
+		if (same) {
+			s.same_regions++;
+			s.same_bytes += size;
+		}
+		if (s.window.size() < 65536u || s.window.count(key) != 0) {
+			auto& w = s.window[key];
+			w.uploads++;
+			w.size = size;
+			if (same) w.same += size;
+			s.window_address[key] = address;
+		}
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now - s.started < std::chrono::seconds(5)) return;
+	const uint64_t frames_now = GpuTiming::Detail::g_frames.load(std::memory_order_relaxed);
+	const double   f          = frames_now > s.frames ? static_cast<double>(frames_now - s.frames) : 1.0;
+	std::fprintf(stderr,
+	             "[upload-same] 5 s: %.0f frames, uploaded %.1f KB/f in %.1f regions/f, identical to the previous "
+	             "upload of the same region %.1f KB/f (%.1f %%) in %.1f regions/f; not staged yet (worker) %.1f KB/f\n",
+	             f, static_cast<double>(s.bytes) / 1024.0 / f, static_cast<double>(s.regions) / f,
+	             static_cast<double>(s.same_bytes) / 1024.0 / f,
+	             s.bytes != 0 ? 100.0 * static_cast<double>(s.same_bytes) / static_cast<double>(s.bytes) : 0.0,
+	             static_cast<double>(s.same_regions) / f, static_cast<double>(s.unstaged_bytes) / 1024.0 / f);
+	std::vector<std::pair<uint64_t, Window>> top(s.window.begin(), s.window.end());
+	std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.second.same > b.second.same; });
+	for (size_t i = 0; i < top.size() && i < 10u && top[i].second.same != 0; i++) {
+		std::fprintf(stderr, "[upload-same]   0x%012llx +%llu: identical %.1f KB/f, uploads %.2f/f\n",
+		             static_cast<unsigned long long>(s.window_address[top[i].first]),
+		             static_cast<unsigned long long>(top[i].second.size),
+		             static_cast<double>(top[i].second.same) / 1024.0 / f, static_cast<double>(top[i].second.uploads) / f);
+	}
+	s.window.clear();
+	s.window_address.clear();
+	s.started = now;
+	s.frames  = frames_now;
+	s.bytes = s.same_bytes = s.regions = s.same_regions = s.unstaged = s.unstaged_bytes = 0;
+}
+
 vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> copies,
                                      uint64_t total_size) {
 	if (copies.empty()) {
 		return nullptr;
+	}
+	if (ApplyShadow::On()) { // v480
+		for (const auto& c: copies) {
+			WithShadowKey([&](bool k, uint32_t q, uint64_t sq, uint32_t o) {
+				ApplyShadow::NoteUpload(k, q, sq, o, buffer.CpuAddress() + c.dstOffset, c.size);
+			});
+		}
+	}
+	if (BigTouch::Enabled() && buffer.Size() >= (1ull << 30u)) { // v472
+		for (const auto& c: copies) BigTouch::NoteAddress(buffer.CpuAddress() + c.dstOffset, c.size, BigTouch::Uploaded);
 	}
 	Profiler::Add(Profiler::Counter::UploadBytes, static_cast<int64_t>(total_size));
 
@@ -4155,7 +4516,7 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 		// and writes that bypass tracking land in the upload (two strict cache tests fail).
 		// KYTY_UPLOAD_READS_ON_RECORD_THREAD=1 turns it on.
 		static const bool deferred = [] {
-			const char* value = std::getenv("KYTY_UPLOAD_READS_ON_RECORD_THREAD");
+			const char* value = KYTY_ENV("KYTY_UPLOAD_READS_ON_RECORD_THREAD");
 			return value != nullptr && value[0] == '1';
 		}();
 		if (deferred && m_staging_buffer.IsCoherent() && m_scheduler.Current().Recorder().Threaded()) {
@@ -4179,8 +4540,13 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 		                       GuestGpu::IsGpuThread();
 		for (auto& copy: copies) {
 			const auto address = buffer.CpuAddress() + copy.dstOffset;
-			if (!to_worker || !UploadWorker::Get().Push(mapped + copy.srcOffset, address, copy.size)) {
+			if (t_touch_reads != nullptr && m_staging_buffer.IsCoherent() && t_touch_reads->Push(mapped + copy.srcOffset, address, copy.size)) { // w237
+				NoteUploadSame(address, copy.size, nullptr);
+			} else if (!to_worker || !UploadWorker::Get().Push(mapped + copy.srcOffset, address, copy.size)) {
 				ReadGuestForUpload(mapped + copy.srcOffset, address, copy.size);
+				NoteUploadSame(address, copy.size, mapped + copy.srcOffset); // KYTY_UPLOAD_SAME
+			} else {
+				NoteUploadSame(address, copy.size, nullptr); // read later by the worker: not staged yet
 			}
 			copy.srcOffset += base_offset;
 		}
@@ -4199,6 +4565,9 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 			ReadGuestForUpload(temporary->Mapped().data() + copy.srcOffset, address, copy.size);
 		}
 	}
+	for (const auto& copy: copies) { // KYTY_UPLOAD_SAME
+		NoteUploadSame(buffer.CpuAddress() + copy.dstOffset, copy.size, temporary->Mapped().data() + copy.srcOffset);
+	}
 	temporary->Flush(0, total_size);
 	const auto handle = temporary->Handle();
 	m_scheduler.DeferOperation([owner = std::move(temporary)]() mutable { owner.reset(); });
@@ -4212,7 +4581,7 @@ namespace {
 // CopyBuffer already arrange. KYTY_BUFFER_WRITE_REFRESHES_IMAGES=0 turns it off (diagnostics).
 bool BufferWriteRefreshesImages() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_BUFFER_WRITE_REFRESHES_IMAGES");
+		const char* value = KYTY_ENV("KYTY_BUFFER_WRITE_REFRESHES_IMAGES");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -4223,7 +4592,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
                                                        bool is_written, bool is_texel_buffer,
                                                        BufferId id, bool needs_device_address) {
 	const CpuCost::Phase cpu_phase_("ObtainBuffer");
+	SegCensus::NoteObtain(); // v504
+	if (!is_written) HazardDiag::NoteRead(vaddr, size); // v491
 	QueueShare::NoteBuffer(vaddr, size, is_written); // KYTY_QUEUE_STATS, [queue-share]
+	CpuCost::ApplyTrace::NoteRange(vaddr, size, is_written);
 	auto& command = m_scheduler.Current();
 	if (command.IsInvalid() || !GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: buffer request requires a recording command buffer\n");
@@ -4269,6 +4641,69 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		}
 	}
 
+	// KYTY_OBTAIN_MEMO2 / toggle "obtainmemo2" (v450): the same memo keyed on what can change this
+	// range's answer only: its own tracker regions' versions (a page of them became CPU-dirty or
+	// stopped being GPU-dirty), the buffer set (g_buffer_epoch, m_unregister_epoch). The recording
+	// tick is not in the key: a hit touches the buffer and sets its last-use tick as the full
+	// path does, and the sync it skips has nothing to upload while the versions hold.
+	// [obtain-memo2] reports hits and why the others missed.
+	struct ObtainMemo2Entry {
+		uint64_t vaddr = 0, size = 0, version = 0, buffers = 0, unregister = 0, offset = 0;
+		BufferId id {};
+		bool     device_address = false;
+		bool     valid          = false;
+	};
+	ObtainMemo2Entry* memo2_slot = nullptr;
+	ObtainMemo2Entry  memo2_key {};
+	static uint64_t   memo2_stream = 0;
+	if (!is_written && !is_texel_buffer && SyncToggle::ObtainMemo2()) {
+		thread_local std::vector<ObtainMemo2Entry> memo2(16384);
+		static uint64_t calls = 0, hits = 0, no_version = 0, other_range = 0, version_moved = 0,
+		                buffers_moved = 0, invalid_id = 0;
+		calls++;
+		uint64_t version = 0;
+		if (m_memory_tracker.RangeVersion(vaddr, size, 64, version)) {
+			memo2_key = {vaddr, size, version, g_buffer_epoch.load(std::memory_order_acquire),
+			             m_unregister_epoch, 0, {}, needs_device_address, true};
+			memo2_slot = &memo2[((vaddr >> 4u) ^ (size * 0x9e3779b97f4a7c15ull)) % memo2.size()];
+			const auto& e = *memo2_slot;
+			if (!e.valid || e.vaddr != vaddr || e.size != size ||
+			    e.device_address != needs_device_address) {
+				other_range++;
+			} else if (e.version != version) {
+				version_moved++;
+			} else if (e.buffers != memo2_key.buffers || e.unregister != memo2_key.unregister) {
+				buffers_moved++;
+			} else if (IsBufferInvalid(e.id)) {
+				invalid_id++;
+			} else {
+				hits++;
+				auto& hit = m_slot_buffers[e.id];
+				TouchBuffer(hit);
+				hit.last_use_tick = m_scheduler.CurrentTick();
+				BigTouch::NoteBound(hit.CpuAddress(), hit.Size(), vaddr, size, s_diag_shader_hash); // v472/v473
+				WithShadowKey([&](bool k, uint32_t q, uint64_t sq, uint32_t o) { ApplyShadow::NoteObtain(k, q, sq, o, vaddr, size); }); // v480
+				return {&hit, e.offset};
+			}
+		} else {
+			no_version++;
+		}
+		if ((calls & ((1u << 19u) - 1u)) == 0) {
+			std::fprintf(stderr,
+			             "[obtain-memo2] calls %llu hits %llu | misses: other range %llu, version moved "
+			             "%llu, buffer set moved %llu, invalid id %llu, no version %llu | stream path %llu\n",
+			             static_cast<unsigned long long>(calls), static_cast<unsigned long long>(hits),
+			             static_cast<unsigned long long>(other_range),
+			             static_cast<unsigned long long>(version_moved),
+			             static_cast<unsigned long long>(buffers_moved),
+			             static_cast<unsigned long long>(invalid_id),
+			             static_cast<unsigned long long>(no_version),
+			             static_cast<unsigned long long>(memo2_stream));
+			calls = hits = no_version = other_range = version_moved = buffers_moved = invalid_id = 0;
+			memo2_stream = 0;
+		}
+	}
+
 	if (!is_written && size <= CACHING_PAGESIZE && !IsShared(vaddr, size) &&
 	    (!needs_device_address || m_stream_buffer.HasDeviceAddress()) &&
 	    !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
@@ -4279,12 +4714,18 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		if (mapped != nullptr) {
 			std::memcpy(mapped, reinterpret_cast<const void*>(vaddr), size);
 			m_stream_buffer.Commit();
+			ApplyStats::NoteUpload(vaddr, size, true); // KYTY_APPLY_STATS
+			CpuCost::ApplyTrace::NoteEvent('s', vaddr, size);
+			SegCensus::NoteStream(); // v504
+			if (memo2_slot != nullptr) memo2_stream++;
 			return {&m_stream_buffer, offset};
 		}
 	}
 
 	if (IsBufferInvalid(id) || !m_slot_buffers[id].IsInBounds(vaddr, size)) {
-		if (!is_written && !is_texel_buffer && !m_host_zones.empty()) {
+		if (!is_written && !m_host_zones.empty() &&
+		    (!is_texel_buffer ||
+		     (ZoneSnapshotFormatted() && !m_texture_cache.FindImageFromRange(vaddr, size)))) { // w22
 			if (auto snap = SnapshotZoneCrossing(vaddr, size, needs_device_address); snap.first != nullptr) {
 				return snap;
 			}
@@ -4295,6 +4736,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
 	buffer.last_use_tick = m_scheduler.CurrentTick();
+	BigTouch::NoteBound(buffer.CpuAddress(), buffer.Size(), vaddr, size, s_diag_shader_hash); // v472/v473
+	WithShadowKey([&](bool k, uint32_t q, uint64_t sq, uint32_t o) { ApplyShadow::NoteObtain(k, q, sq, o, vaddr, size); }); // v480
 	if (is_written) {
 		{
 			std::lock_guard write_lock(m_gpu_write_state_mutex);
@@ -4302,6 +4745,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			MarkGpuWritten(vaddr, size);
 		}
 		if (BufferWriteRefreshesImages()) {
+			WriteBackGpuImagesBeforeWrite(buffer, vaddr); // w92
 			m_texture_cache.NoteShaderBufferWrite(vaddr);
 		}
 	} else {
@@ -4311,6 +4755,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			memo_key.id     = id;
 			memo_key.offset = buffer.Offset(vaddr);
 			*memo_slot      = memo_key;
+		}
+		if (memo2_slot != nullptr) {
+			// Stored under the versions read before the work: a change during it voids the entry.
+			memo2_key.id     = id;
+			memo2_key.offset = buffer.Offset(vaddr);
+			*memo2_slot      = memo2_key;
 		}
 	}
 	return {&buffer, buffer.Offset(vaddr)};
@@ -4328,11 +4778,15 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferWritten(uint64_t vaddr, ui
 	// KYTY_QUEUE_STATS, [queue-share]: the binding is read whole, its written part written.
 	QueueShare::NoteBuffer(vaddr, size, false);
 	QueueShare::NoteBuffer(written_vaddr, written_size, true);
+	CpuCost::ApplyTrace::NoteRange(vaddr, size, false);
+	if (written_size != 0) CpuCost::ApplyTrace::NoteRange(written_vaddr, written_size, true);
 	if (IsBufferInvalid(id) || !m_slot_buffers[id].IsInBounds(vaddr, size)) {
 		id = FindBuffer(vaddr, size);
 	}
 	auto& buffer = m_slot_buffers[id];
 	buffer.last_use_tick = m_scheduler.CurrentTick();
+	BigTouch::NoteBound(buffer.CpuAddress(), buffer.Size(), vaddr, size, s_diag_shader_hash); // v472/v473
+	WithShadowKey([&](bool k, uint32_t q, uint64_t sq, uint32_t o) { ApplyShadow::NoteObtain(k, q, sq, o, vaddr, size); }); // v480
 	TouchBuffer(buffer);
 	// The whole binding is current on the GPU, as for a written buffer; only the bytes the
 	// stores can reach become GPU-written.
@@ -4342,6 +4796,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferWritten(uint64_t vaddr, ui
 	}
 	if (written_size != 0) {
 		const CpuCost::Phase written_phase_("Written::SyncWritten");
+		BookStats::NoteWrittenSync(); // v500
 		{
 			std::lock_guard write_lock(m_gpu_write_state_mutex);
 			(void)SynchronizeBuffer(buffer, written_vaddr, written_size, true, false);
@@ -4349,6 +4804,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferWritten(uint64_t vaddr, ui
 		}
 		if (BufferWriteRefreshesImages()) {
 			// Images are matched by their start address: the binding's and the written range's.
+			WriteBackGpuImagesBeforeWrite(buffer, vaddr); // w92
+			if (written_vaddr != vaddr) {
+				WriteBackGpuImagesBeforeWrite(buffer, written_vaddr);
+			}
 			m_texture_cache.NoteShaderBufferWrite(vaddr);
 			if (written_vaddr != vaddr) {
 				m_texture_cache.NoteShaderBufferWrite(written_vaddr);
@@ -4356,6 +4815,96 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferWritten(uint64_t vaddr, ui
 		}
 	}
 	return {&buffer, buffer.Offset(vaddr)};
+}
+
+void BufferCache::ObtainBuffersWritten(std::span<WrittenRequest> requests) {
+	static const int mode = [] {
+		const char* value = KYTY_ENV("KYTY_RUN_MERGE_MARKS");
+		return value != nullptr ? std::atoi(value) : 1;
+	}();
+	if (mode == 0) {
+		for (auto& r: requests) {
+			const auto [buffer, offset] = ObtainBufferWritten(r.vaddr, r.size, r.written_vaddr, r.written_size);
+			r.device                    = buffer->HasDeviceAddress() ? buffer->BufferDeviceAddress() + offset : 0;
+		}
+		return;
+	}
+	const ObtainPath     path_("ObtainBuffersWritten");
+	const CpuCost::Phase cpu_phase_("ObtainBuffersWritten");
+	if (m_scheduler.Current().IsInvalid()) EXIT("BufferCache: written-range requests without a command buffer\n");
+	auto& order = m_written_order;
+	order.resize(requests.size());
+	for (uint32_t i = 0; i < order.size(); i++) order[i] = i;
+	std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return requests[a].written_vaddr < requests[b].written_vaddr; });
+	// The buffers first: finding one can join others, which makes the ones found before stale.
+	auto& buffers = m_written_buffers;
+	for (uint32_t attempt = 0;; attempt++) {
+		const auto epoch = m_unregister_epoch;
+		Buffer*    last  = nullptr;
+		buffers.clear();
+		for (const auto i: order) {
+			const auto& r = requests[i];
+			if (!GuestRange {r.vaddr, r.size}.Valid() || r.written_vaddr < r.vaddr || r.written_size > r.size ||
+			    r.written_vaddr - r.vaddr > r.size - r.written_size) {
+				EXIT("BufferCache: invalid written-range request in a list\n");
+			}
+			if (last == nullptr || epoch != m_unregister_epoch || !last->IsInBounds(r.vaddr, r.size)) last = &m_slot_buffers[FindBuffer(r.vaddr, r.size)];
+			buffers.push_back(last);
+		}
+		if (epoch == m_unregister_epoch) break;
+		if (attempt > 64) EXIT("BufferCache: a list's buffers do not settle\n");
+	}
+	const auto tick = m_scheduler.CurrentTick();
+	for (size_t begin = 0; begin < order.size();) {
+		auto&  buffer = *buffers[begin];
+		size_t end    = begin;
+		while (end < order.size() && buffers[end] == &buffer) end++;
+		buffer.last_use_tick = tick;
+		TouchBuffer(buffer);
+		m_written_ranges.clear();
+		uint64_t synced = 0, synced_size = 0;
+		for (size_t k = begin; k < end; k++) {
+			auto& r = requests[order[k]];
+			QueueShare::NoteBuffer(r.vaddr, r.size, false);
+			QueueShare::NoteBuffer(r.written_vaddr, r.written_size, true);
+			CpuCost::ApplyTrace::NoteRange(r.vaddr, r.size, false);
+			if (r.written_size != 0) CpuCost::ApplyTrace::NoteRange(r.written_vaddr, r.written_size, true);
+			BigTouch::NoteBound(buffer.CpuAddress(), buffer.Size(), r.vaddr, r.size, s_diag_shader_hash);
+			WithShadowKey([&](bool key, uint32_t q, uint64_t sq, uint32_t o) { ApplyShadow::NoteObtain(key, q, sq, o, r.vaddr, r.size); });
+			if (synced != r.vaddr || synced_size != r.size) (void)SynchronizeBuffer(buffer, r.vaddr, r.size, false, false);
+			synced      = r.vaddr;
+			synced_size = r.size;
+			r.device    = buffer.HasDeviceAddress() ? buffer.BufferDeviceAddress() + buffer.Offset(r.vaddr) : 0;
+			if (r.written_size == 0) continue;
+			BookStats::NoteWrittenSync();
+			if (static uint32_t left = 0; mode == 3 && (++left & 63u) == 0) continue;
+			const auto last = r.written_vaddr + r.written_size;
+			if (!m_written_ranges.empty() && r.written_vaddr <= m_written_ranges.back().second) {
+				m_written_ranges.back().second = std::max(m_written_ranges.back().second, last);
+			} else {
+				m_written_ranges.emplace_back(r.written_vaddr, last);
+			}
+		}
+		if (!m_written_ranges.empty()) SynchronizeAndMarkWritten(buffer, m_written_ranges, false);
+		if (BufferWriteRefreshesImages()) {
+			for (size_t k = begin; k < end; k++) {
+				const auto& r = requests[order[k]];
+				if (r.written_size == 0) continue;
+				WriteBackGpuImagesBeforeWrite(buffer, r.vaddr);
+				if (r.written_vaddr != r.vaddr) WriteBackGpuImagesBeforeWrite(buffer, r.written_vaddr);
+				m_texture_cache.NoteShaderBufferWrite(r.vaddr);
+				if (r.written_vaddr != r.vaddr) m_texture_cache.NoteShaderBufferWrite(r.written_vaddr);
+			}
+		}
+		begin = end;
+	}
+	if (mode >= 2) {
+		m_written_ranges.clear();
+		for (const auto& r: requests) {
+			if (r.written_size != 0) m_written_ranges.emplace_back(r.written_vaddr, r.written_vaddr + r.written_size);
+		}
+		CheckWritten(m_written_ranges);
+	}
 }
 
 namespace {
@@ -4367,7 +4916,7 @@ constexpr uint64_t WriteBitmapRegionBits = 22; // ticks per 4 MiB: a multiple of
 
 bool BitmapRangeTicks() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_BITMAP_RANGE_TICKS");
+		const char* value = KYTY_ENV("KYTY_BITMAP_RANGE_TICKS");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -4377,7 +4926,7 @@ bool BitmapRangeTicks() {
 // whole, as before; the bitmap pays off where a binding spans much more than it writes.
 uint64_t WriteBitmapMinBytes() {
 	static const uint64_t bytes = [] {
-		const char* value = std::getenv("KYTY_WRITE_BITMAP_MIN_KB");
+		const char* value = KYTY_ENV("KYTY_WRITE_BITMAP_MIN_KB");
 		return (value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {1024}) * 1024u;
 	}();
 	return bytes;
@@ -4385,7 +4934,7 @@ uint64_t WriteBitmapMinBytes() {
 
 bool ProtectCoalesceEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_PROTECT_COALESCE");
+		const char* value = KYTY_ENV("KYTY_PROTECT_COALESCE");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled || SyncToggle::ProtectCoalesceWindow();
@@ -4555,7 +5104,7 @@ void BufferCache::LoadWrittenWords(uint64_t word_begin, uint64_t word_end,
 
 bool BufferCache::PredictWrites() const {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_WRITE_PREDICT");
+		const char* value = KYTY_ENV("KYTY_WRITE_PREDICT");
 		return value == nullptr || value[0] != '0';
 	}();
 	// The first eras mark whole bindings, as without prediction, while the set is learnt.
@@ -4573,6 +5122,7 @@ void BufferCache::AdvanceWriteBitmapEra() {
 				regions.push_back(region);
 			}
 		}
+		m_mark_epoch.fetch_add(1, std::memory_order_seq_cst); // v486
 		m_bitmap_era = era + 1; // marks recorded from here on belong to the next era
 	}
 	std::sort(regions.begin(), regions.end());
@@ -4687,64 +5237,15 @@ void BufferCache::ProcessBitmapCopy(BitmapCopy& copy) {
 		std::unique_lock lock(m_dirty_ranges_mutex);
 		// The pages the era wrote: written and not synced since (a sync recorded after them
 		// would have found them GPU-written and taken them out of m_bitmap_written).
+		std::optional<CpuCost::Phase> walk_phase_(std::in_place, "BM::Walk"); // w228
 		for (size_t i = 0; words != nullptr && i < copy.spans.size(); i++) {
 			const auto [word_begin, word_end] = copy.spans[i];
-			const auto* span_words            = words + copy.offsets[i];
-			for (uint64_t k = 0; k < word_end - word_begin; k++) {
-				// Runs of written pages: the title writes ~33,000 pages an era, mostly whole words
-				// (32 pages), and page by page the set operations below were ~5 ms of the command
-				// thread an era. A whole word is one predicted block and one range operation.
-				uint32_t bits = span_words[k];
-				while (bits != 0) {
-					const uint32_t first = static_cast<uint32_t>(std::countr_zero(bits));
-					const uint32_t rest  = first + 1u < 32u ? (~bits >> (first + 1u)) : 0u;
-					uint32_t       count = 1u;
-					if (first + 1u < 32u) {
-						count += rest == 0u ? 31u - first
-						                    : static_cast<uint32_t>(std::countr_zero(rest));
-					}
-					count = std::min(count, 32u - first);
-					bits &= count == 32u ? 0u : ~(((1u << count) - 1u) << first);
-					const auto run_begin = (((word_begin + k) << 5u) + first) << WriteBitmapPageBits;
-					const auto run_bytes = uint64_t {count} << WriteBitmapPageBits;
-					written += count;
-					if (count == 32u) {
-						if (const auto [it, inserted] = m_predict_seen_blocks.try_emplace(run_begin, copy.era);
-						    inserted) {
-							m_predicted.Add(run_begin, run_bytes);
-							NotePredictedChange(run_begin, run_bytes);
-							fresh += 32u;
-						} else {
-							it->second = copy.era;
-						}
-					} else {
-						for (uint32_t i = 0; i < count; i++) {
-							const auto page = run_begin + (uint64_t {i} << WriteBitmapPageBits);
-							if (const auto [it, inserted] = m_predict_seen.try_emplace(page, copy.era);
-							    inserted) {
-								m_predicted.Add(page, WriteBitmapPage);
-								NotePredictedChange(page, WriteBitmapPage);
-								fresh++;
-							} else {
-								it->second = copy.era;
-							}
-						}
-					}
-					if (m_gpu_modified_ranges.Contains(run_begin, run_bytes)) {
-						m_bitmap_written.Add(run_begin, run_bytes);
-					} else {
-						for (uint32_t i = 0; i < count; i++) {
-							const auto page = run_begin + (uint64_t {i} << WriteBitmapPageBits);
-							if (m_gpu_modified_ranges.Intersects(page, WriteBitmapPage)) {
-								m_bitmap_written.Add(page, WriteBitmapPage);
-							} else {
-								protect.push_back(page); // marked below, outside the lock
-							}
-						}
-					}
-				}
-			}
+			WriteBitmapWalk::Written(words + copy.offsets[i], word_begin, word_end - word_begin, copy.era, m_predict_seen,
+			                         m_predict_seen_blocks, m_predicted,
+			                         [this](uint64_t begin, uint64_t bytes) { NotePredictedChange(begin, bytes); },
+			                         m_gpu_modified_ranges, m_bitmap_written, protect, written, fresh);
 		}
+		walk_phase_.emplace("BM::Release");
 		// Regions whose marks have all run and been accounted for: their tracked pages the GPU
 		// did not write stop counting as GPU-written.
 		std::vector<uint64_t> done;
@@ -4766,33 +5267,12 @@ void BufferCache::ProcessBitmapCopy(BitmapCopy& copy) {
 			const auto begin = done[first] << WriteBitmapRegionBits;
 			const auto end   = (done[last - 1] + 1) << WriteBitmapRegionBits;
 			first            = last;
-			RangeSet   candidates;
-			m_gpu_modified_ranges.ForEachInRange(begin, end - begin, [&](uint64_t from, uint64_t to) {
-				m_bitmap_tracked.ForEachInRange(from, to - from, [&](uint64_t tb, uint64_t te) {
-					const auto pb = Common::AlignUp(tb, WriteBitmapPage);
-					const auto pe = Common::AlignDown(te, WriteBitmapPage);
-					if (pb < pe) {
-						candidates.Add(pb, pe - pb);
-					}
-				});
-			});
-			if (candidates.Empty()) {
-				continue;
-			}
-			std::vector<std::pair<uint64_t, uint64_t>> keep;
-			m_bitmap_written.ForEachInRange(begin, end - begin,
-			                                [&](uint64_t from, uint64_t to) { keep.emplace_back(from, to); });
-			// A download of these bytes in flight publishes them itself.
-			m_downloading_ranges.ForEachInRange(begin, end - begin, [&](uint64_t from, uint64_t to) {
-				keep.emplace_back(Common::AlignDown(from, WriteBitmapPage),
-				                  Common::AlignUp(to, WriteBitmapPage));
-			});
-			for (const auto [from, to]: keep) {
-				candidates.Subtract(from, to - from);
-			}
-			candidates.ForEach([&](uint64_t from, uint64_t to) { release.emplace_back(from, to); });
+			// Written pages stay; a download of these bytes in flight publishes them itself.
+			WriteBitmapWalk::Release(begin, end, m_gpu_modified_ranges, m_bitmap_tracked, m_bitmap_written, m_downloading_ranges,
+			                         m_release_lists, release);
 		}
 		for (const auto [from, to]: release) {
+			m_mark_epoch.fetch_add(1, std::memory_order_seq_cst); // v486
 			m_gpu_modified_ranges.Subtract(from, to - from);
 			released += (to - from) >> WriteBitmapPageBits;
 		}
@@ -4806,17 +5286,13 @@ void BufferCache::ProcessBitmapCopy(BitmapCopy& copy) {
 					++it;
 				}
 			}
-			for (auto it = m_predict_seen.begin(); it != m_predict_seen.end();) {
-				if (it->second + PredictKeepEras < copy.era) {
-					m_predicted.Subtract(it->first, WriteBitmapPage);
-					NotePredictedChange(it->first, WriteBitmapPage);
-					it = m_predict_seen.erase(it);
-				} else {
-					++it;
-				}
-			}
+			m_predict_seen.Expire(copy.era, PredictKeepEras, [this](uint64_t begin, uint64_t bytes) {
+				m_predicted.Subtract(begin, bytes);
+				NotePredictedChange(begin, bytes);
+			});
 		}
 	}
+	const CpuCost::Phase protect_phase_w228_("BM::Protect");
 	const auto computed = std::chrono::steady_clock::now();
 	// Writes the prediction did not protect: GPU-written from now on, as if marked (a game access
 	// between the write and here saw the old bytes). Pages the CPU wrote since stay CPU-dirty.
@@ -4833,6 +5309,7 @@ void BufferCache::ProcessBitmapCopy(BitmapCopy& copy) {
 			for (const auto page: marked) {
 				m_gpu_modified_ranges.Add(page, WriteBitmapPage);
 				m_bitmap_written.Add(page, WriteBitmapPage);
+				m_mark_epoch.fetch_add(1, std::memory_order_seq_cst); // v486
 				m_bitmap_tracked.Add(page, WriteBitmapPage);
 			}
 			missed += marked.size();
@@ -4857,7 +5334,7 @@ void BufferCache::ProcessBitmapCopy(BitmapCopy& copy) {
 	s_released += released;
 	s_compute_ms += std::chrono::duration<double, std::milli>(computed - start).count();
 	s_protect_ms += std::chrono::duration<double, std::milli>(done_at - computed).count();
-	if (static const bool log = std::getenv("KYTY_READBACK_STATS") != nullptr;
+	if (static const bool log = KYTY_ENV("KYTY_READBACK_STATS") != nullptr;
 	    log && copy.era % 64 == 63) {
 		std::fprintf(stderr,
 		             "[write-bitmap] eras %llu-%llu: %llu pages written (%llu missed by the "
@@ -4899,20 +5376,20 @@ namespace {
 // KYTY_QUEUE_STATS: [tracked-obtain] every 5 s, with the memo off too (what it would skip).
 bool TrackedRangeMemo() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_TRACKED_RANGE_MEMO");
+		const char* value = KYTY_ENV("KYTY_TRACKED_RANGE_MEMO");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
 }
 bool TrackedRangeMemoVerify() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_TRACKED_RANGE_MEMO_VERIFY");
+		const char* value = KYTY_ENV("KYTY_TRACKED_RANGE_MEMO_VERIFY");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
 }
 bool TrackedRangeStats() {
-	static const bool enabled = std::getenv("KYTY_QUEUE_STATS") != nullptr;
+	static const bool enabled = KYTY_ENV("KYTY_QUEUE_STATS") != nullptr;
 	return enabled;
 }
 bool TrackedRangeLog() {
@@ -4997,6 +5474,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferTracked(uint64_t vaddr, ui
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
 	buffer.last_use_tick = m_scheduler.CurrentTick();
+	BigTouch::NoteBound(buffer.CpuAddress(), buffer.Size(), vaddr, size, s_diag_shader_hash); // v472/v473
+	WithShadowKey([&](bool k, uint32_t q, uint64_t sq, uint32_t o) { ApplyShadow::NoteObtain(k, q, sq, o, vaddr, size); }); // v480
 	m_tracked_serial++;
 	if (PredictWrites() && !buffer.IsShared()) {
 		// Only the pages the GPU wrote in recent eras become GPU-written (protected); the
@@ -5119,7 +5598,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferTracked(uint64_t vaddr, ui
 		                                   : ranges.size() > 16 ? "Tracked::Ranges17-64"
 		                                                        : "Tracked::Ranges");
 		static const bool tracked_batch = [] {
-			const char* value = std::getenv("KYTY_TRACKED_BATCH");
+			const char* value = KYTY_ENV("KYTY_TRACKED_BATCH");
 			return value != nullptr && value[0] == '1';
 		}();
 		if ((tracked_batch || SyncToggle::TrackedBatchWindow()) && !ranges.empty()) {
@@ -5200,7 +5679,7 @@ bool BufferCache::RefineWithWriteBitmap(const Buffer& buffer, uint64_t vaddr, ui
 				m_narrow_window = true;
 				window_tick     = 0;
 				s_page_narrowed++;
-			} else if (static const bool log = std::getenv("KYTY_READBACK_STATS") != nullptr; log) {
+			} else if (static const bool log = KYTY_ENV("KYTY_READBACK_STATS") != nullptr; log) {
 				static std::atomic<uint32_t> logged {0};
 				if (logged++ < 32) {
 					std::fprintf(stderr,
@@ -5213,7 +5692,7 @@ bool BufferCache::RefineWithWriteBitmap(const Buffer& buffer, uint64_t vaddr, ui
 			}
 		}
 		(window_tick == 0 ? s_range_narrowed : s_range_kept)++;
-		if (static const bool log = std::getenv("KYTY_READBACK_STATS") != nullptr; log) {
+		if (static const bool log = KYTY_ENV("KYTY_READBACK_STATS") != nullptr; log) {
 			static std::atomic<uint32_t> logged {0};
 			if ((s_range_narrowed + s_range_kept) % 64 == 1 && logged++ < 64) {
 				std::fprintf(stderr,
@@ -5233,7 +5712,7 @@ bool BufferCache::RefineWithWriteBitmap(const Buffer& buffer, uint64_t vaddr, ui
 	}
 	static std::atomic<uint64_t> s_refines {0}, s_refine_waits {0}, s_refine_gpu {0},
 	    s_refine_written {0}, s_refine_dropped {0};
-	if (static const bool log = std::getenv("KYTY_READBACK_STATS") != nullptr;
+	if (static const bool log = KYTY_ENV("KYTY_READBACK_STATS") != nullptr;
 	    log && ++s_refines % 1024 == 0) {
 		std::fprintf(stderr,
 		             "[write-bitmap] refine: 1024 calls: %llu wait for a pending write, %llu on "
@@ -5311,6 +5790,7 @@ bool BufferCache::RefineWithWriteBitmap(const Buffer& buffer, uint64_t vaddr, ui
 		});
 	}
 	for (const auto [from, to]: unwritten) {
+		m_mark_epoch.fetch_add(1, std::memory_order_seq_cst); // v486
 		m_gpu_modified_ranges.Subtract(from, to - from);
 	}
 	s_refine_dropped += dropped;
@@ -5485,7 +5965,7 @@ void BufferCache::ResolveReadbackCause(const ReadbackCauseSample& sample) {
 
 static void ReportReadbackCause(double seconds) {
 	static const uint32_t top = [] {
-		const char* value = std::getenv("KYTY_READBACK_CAUSE_TOP");
+		const char* value = KYTY_ENV("KYTY_READBACK_CAUSE_TOP");
 		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 8u;
 	}();
 	std::lock_guard lock(g_cause.mutex);
@@ -5570,7 +6050,7 @@ void BufferCache::SettleWriteBitmap(uint64_t completed_tick) {
 	KYTY_PROFILER_BLOCK("BufferCache::SettleWriteBitmap");
 	static uint64_t s_settle_pieces = 0, s_settle_tracked = 0;
 	// Which tracked pages the GPU really writes, and how often a page is written for the first time
-	static const bool                   s_log_written = std::getenv("KYTY_READBACK_STATS") != nullptr;
+	static const bool                   s_log_written = KYTY_ENV("KYTY_READBACK_STATS") != nullptr;
 	static uint64_t                     s_written = 0, s_new_written = 0;
 	static std::unordered_set<uint64_t> s_ever_written;
 	static std::vector<uint64_t>        s_new_samples;
@@ -5684,6 +6164,7 @@ void BufferCache::SettleWriteBitmap(uint64_t completed_tick) {
 			return m_downloading_ranges.Intersects(run.first, run.second - run.first);
 		});
 		for (const auto [from, to]: unwritten) {
+			m_mark_epoch.fetch_add(1, std::memory_order_seq_cst); // v486
 			m_gpu_modified_ranges.Subtract(from, to - from);
 		}
 		m_bitmap_dropped_pages += dropped;
@@ -5705,7 +6186,7 @@ void BufferCache::SettleWriteBitmap(uint64_t completed_tick) {
 	const auto      done = std::chrono::steady_clock::now();
 	compute_ms += std::chrono::duration<double, std::milli>(computed - settle_start).count();
 	unmark_ms += std::chrono::duration<double, std::milli>(done - computed).count();
-	if (static const bool log = std::getenv("KYTY_READBACK_STATS") != nullptr;
+	if (static const bool log = KYTY_ENV("KYTY_READBACK_STATS") != nullptr;
 	    log && ++settles % 64 == 1) {
 		std::fprintf(stderr,
 		             "[write-bitmap] settle #%llu: %llu pages released (%zu runs), total %llu; "
@@ -5746,7 +6227,7 @@ static void WatchGpuWriteDiag(uint64_t vaddr, uint64_t size, bool shared) {
 	// (range, shader), with a host stack when no shader is being bound (copies, fills).
 	static const std::vector<std::pair<uint64_t, uint64_t>> watches = [] {
 		std::vector<std::pair<uint64_t, uint64_t>> result;
-		const char*                                value = std::getenv("KYTY_WATCH_GPU_WRITE");
+		const char*                                value = KYTY_ENV("KYTY_WATCH_GPU_WRITE");
 		while (value != nullptr && *value != '\0') {
 			char*      end   = nullptr;
 			const auto begin = std::strtoull(value, &end, 16);
@@ -5784,10 +6265,10 @@ static void WatchGpuWriteDiag(uint64_t vaddr, uint64_t size, bool shared) {
 }
 
 void BufferCache::SynchronizeAndMarkWritten(
-    Buffer& buffer, std::span<const std::pair<uint64_t, uint64_t>> ranges) {
+    Buffer& buffer, std::span<const std::pair<uint64_t, uint64_t>> ranges, bool tracked) {
 	std::lock_guard write_lock(m_gpu_write_state_mutex);
 	if (buffer.IsShared()) {
-		for (const auto [from, to]: ranges) MarkGpuWritten(from, to - from, true);
+		for (const auto [from, to]: ranges) MarkGpuWritten(from, to - from, tracked);
 		return;
 	}
 	std::vector<vk::BufferCopy> copies;
@@ -5804,7 +6285,7 @@ void BufferCache::SynchronizeAndMarkWritten(
 		// v445j: KYTY_UPLOAD_PROTECT_BATCH=1: one protection pass per tracker region for all the
 		// spans (default off for now; KYTY_SYNC_TOGGLE_MODE=uploadprotect: on in the on windows).
 		static const bool upload_protect_batch = [] {
-			const char* value = std::getenv("KYTY_UPLOAD_PROTECT_BATCH");
+			const char* value = KYTY_ENV("KYTY_UPLOAD_PROTECT_BATCH");
 			return value != nullptr && value[0] == '1';
 		}();
 		const bool batch_protect =
@@ -5835,7 +6316,7 @@ void BufferCache::SynchronizeAndMarkWritten(
 		before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		before.buffer = buffer.Handle(); before.offset = 0; before.size = buffer.Size();
 		static const bool bounded = [] {
-			const char* value = std::getenv("KYTY_UPLOAD_BARRIER_BOUNDED");
+			const char* value = KYTY_ENV("KYTY_UPLOAD_BARRIER_BOUNDED");
 			return value != nullptr && value[0] == '1';
 		}();
 		if (bounded && !copies.empty()) {
@@ -5860,6 +6341,21 @@ void BufferCache::SynchronizeAndMarkWritten(
 	{
 		const CpuCost::Phase mark_phase_("TBatch::MarkRanges");
 		std::unique_lock lock(m_dirty_ranges_mutex);
+		if (!tracked) { // w236: as MarkGpuWritten does for plain writes
+			if (!m_bitmap_tracked.Empty()) {
+				m_written_pages.clear();
+				for (const auto [vaddr, end]: ranges) {
+					const auto first = Common::AlignDown(vaddr, WriteBitmapPage), last = Common::AlignUp(end, WriteBitmapPage);
+					if (!m_written_pages.empty() && first <= m_written_pages.back().second) {
+						m_written_pages.back().second = std::max(m_written_pages.back().second, last);
+					} else {
+						m_written_pages.emplace_back(first, last);
+					}
+				}
+				m_bitmap_tracked.SubtractSorted(m_written_pages);
+			}
+			m_gpu_modified_ranges.AddSorted(ranges);
+		} else
 		for (const auto [vaddr, end]: ranges) {
 			const auto size = end - vaddr;
 			const auto first = Common::AlignDown(vaddr, WriteBitmapPage);
@@ -5880,6 +6376,7 @@ void BufferCache::SynchronizeAndMarkWritten(
 						add.Subtract(pb, Common::AlignUp(ue, WriteBitmapPage) - pb);
 					});
 				}
+				m_mark_epoch.fetch_add(1, std::memory_order_seq_cst); // v486
 				add.ForEach([&](uint64_t b, uint64_t e) { m_bitmap_tracked.Add(b, e - b); });
 			}
 			const auto tick = m_scheduler.CurrentTick();
@@ -5901,13 +6398,16 @@ void BufferCache::SynchronizeAndMarkWritten(
 	const CpuCost::Phase notes_phase_("TBatch::Notes");
 	for (const auto [vaddr, end]: ranges) {
 		const auto size = end - vaddr;
+		SliceDiag::NoteWrite(vaddr, size); // v488
+	IndirectGate::NoteWrite(vaddr, size); // v490
+	HazardDiag::NoteWrite(vaddr, size); // v491
 		NoteGpuWriteTick(vaddr, size); NoteEagerWrite(vaddr, size);
 		if (ReadbackCauseEnabled() && size != 0) {
 			std::lock_guard cause_lock(g_cause.mutex);
 			NoteCauseWrite(g_cause.writes, vaddr, end, m_scheduler.CurrentTick(),
-			               m_scheduler.GetMasterSemaphore().KnownGpuTick(), m_bitmap_era, true, 0);
+			               m_scheduler.GetMasterSemaphore().KnownGpuTick(), m_bitmap_era, tracked, 0);
 		}
-		if (static const bool huge_log = std::getenv("KYTY_LOG_HUGE_WRITES") != nullptr;
+		if (static const bool huge_log = KYTY_ENV("KYTY_LOG_HUGE_WRITES") != nullptr;
 		    huge_log && size >= (64ull << 20u)) {
 			static std::mutex huge_mutex;
 			static std::unordered_map<uint64_t, uint64_t> huge;
@@ -5924,8 +6424,42 @@ void BufferCache::SynchronizeAndMarkWritten(
 	}
 }
 
+// w236 (KYTY_RUN_MERGE_MARKS=2): what a plain MarkGpuWritten and a written sync leave behind, for each range.
+void BufferCache::CheckWritten(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
+	static uint64_t checked = 0, wrong[4] {}, lists = 0;
+	const auto      tick = m_scheduler.CurrentTick();
+	for (const auto [begin, end]: ranges) {
+		const auto* owner = m_page_table.Find(begin >> PageTable::kPageBits);
+		if (owner == nullptr || !*owner || m_slot_buffers[*owner].IsShared()) continue;
+		checked++;
+		const auto first = Common::AlignDown(begin, WriteBitmapPage), last = Common::AlignUp(end, WriteBitmapPage);
+		{
+			std::shared_lock lock(m_dirty_ranges_mutex);
+			if (!m_gpu_modified_ranges.Contains(begin, end - begin)) wrong[0]++;
+			if (m_bitmap_tracked.Intersects(first, last - first)) wrong[1]++;
+		}
+		if (!m_memory_tracker.IsRegionGpuModified(begin, end - begin)) wrong[2]++;
+		if (((end - 1) >> 20u) - (begin >> 20u) < 64 && LatestGpuWriteTick(begin, end) != tick) wrong[3]++;
+	}
+	static auto told = std::chrono::steady_clock::now();
+	lists++;
+	if (std::chrono::steady_clock::now() - told < std::chrono::seconds(10)) return;
+	told = std::chrono::steady_clock::now();
+	std::fprintf(stderr, "[run-marks] %llu lists, %llu ranges checked: %llu not GPU-written, %llu still tracked, %llu unknown to the tracker, %llu with another tick\n",
+	             static_cast<unsigned long long>(lists), static_cast<unsigned long long>(checked), static_cast<unsigned long long>(wrong[0]),
+	             static_cast<unsigned long long>(wrong[1]), static_cast<unsigned long long>(wrong[2]), static_cast<unsigned long long>(wrong[3]));
+}
+
 void BufferCache::MarkGpuWritten(uint64_t vaddr, uint64_t size, bool tracked) {
 	const CpuCost::Phase cpu_phase_("MarkGpuWritten");
+	const BookStats::Timer book_timer_(0); // v500
+	BookStats::NoteMark(vaddr, size);
+	const MarkJournal::MarkScope mark_journal_(vaddr, size); // v502
+	SegCensus::NoteMark(vaddr, size); // v505
+	SliceDiag::NoteWrite(vaddr, size); // v488
+	IndirectGate::NoteWrite(vaddr, size); // v490
+	HazardDiag::NoteWrite(vaddr, size); // v491
+	CpuCost::ApplyTrace::NoteEvent('m', vaddr, size);
 	KYTY_PROFILER_BLOCK("Obtain::MarkWritten");
 	ProtectReasonScope protect_reason_mark_written {"mark-written"};
 	if (IsShared(vaddr, size) && m_shared_ranges.Contains(vaddr, size)) {
@@ -5951,11 +6485,72 @@ void BufferCache::MarkGpuWritten(uint64_t vaddr, uint64_t size, bool tracked) {
 				}
 				m_shared_write_ticks.erase(found);
 				std::unique_lock lock(m_dirty_ranges_mutex);
+				m_mark_epoch.fetch_add(1, std::memory_order_seq_cst); // v486
 				m_gpu_modified_ranges.Subtract(begin, bytes);
 			});
 		}
 		return;
 	}
+	// v486 "markmemo" (SyncToggle::MarkMemo): an untracked mark of the exact range this thread
+	// already marked at this tick, with the mark epoch and the buffer set unchanged since, finds
+	// everything below as it left it (each step is idempotent for the same range and tick).
+	struct MarkMemoEntry {
+		uint64_t vaddr = 0, size = 0, tick = 0, epoch = 0, buffers = 0, unregister = 0;
+		bool     valid = false;
+	};
+	MarkMemoEntry* mark_slot = nullptr;
+	MarkMemoEntry  mark_key {};
+	if (tracked) {
+		m_mark_epoch.fetch_add(1, std::memory_order_seq_cst);
+	} else if (size != 0 && SyncToggle::MarkMemo()) {
+		thread_local std::vector<MarkMemoEntry> memo(4096);
+		static std::atomic<uint64_t>           calls {0}, hits {0};
+		mark_key  = {vaddr,
+		             size,
+		             m_scheduler.CurrentTick(),
+		             m_mark_epoch.load(std::memory_order_seq_cst),
+		             g_buffer_epoch.load(std::memory_order_acquire),
+		             m_unregister_epoch,
+		             true};
+		mark_slot = &memo[((vaddr >> 4u) ^ (size * 0x9e3779b97f4a7c15ull)) % memo.size()];
+		const auto& e = *mark_slot;
+		const auto  n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+		const bool  hit = e.valid && e.vaddr == vaddr && e.size == size && e.tick == mark_key.tick &&
+		                 e.epoch == mark_key.epoch && e.buffers == mark_key.buffers &&
+		                 e.unregister == mark_key.unregister;
+		// v487: why the others missed (first failing check, in this order).
+		static std::atomic<uint64_t> m_range {0}, m_tick {0}, m_epoch {0}, m_buffers {0};
+		if (hit) {
+			hits.fetch_add(1, std::memory_order_relaxed);
+		} else if (!e.valid || e.vaddr != vaddr || e.size != size) {
+			m_range.fetch_add(1, std::memory_order_relaxed);
+		} else if (e.tick != mark_key.tick) {
+			m_tick.fetch_add(1, std::memory_order_relaxed);
+		} else if (e.epoch != mark_key.epoch) {
+			m_epoch.fetch_add(1, std::memory_order_relaxed);
+		} else {
+			m_buffers.fetch_add(1, std::memory_order_relaxed);
+		}
+		if ((n & ((1u << 18u) - 1u)) == 0) {
+			std::fprintf(stderr,
+			             "[mark-memo] %llu of %llu untracked marks skipped | misses: not marked before (or slot "
+			             "taken) %llu, other tick %llu, mark epoch moved %llu, buffer set moved %llu\n",
+			             static_cast<unsigned long long>(hits.exchange(0)), static_cast<unsigned long long>(n),
+			             static_cast<unsigned long long>(m_range.exchange(0)),
+			             static_cast<unsigned long long>(m_tick.exchange(0)),
+			             static_cast<unsigned long long>(m_epoch.exchange(0)),
+			             static_cast<unsigned long long>(m_buffers.exchange(0)));
+			calls.store(0, std::memory_order_relaxed);
+		}
+		if (hit) return;
+	}
+	struct MarkMemoStore {
+		MarkMemoEntry* slot;
+		MarkMemoEntry  key;
+		~MarkMemoStore() {
+			if (slot != nullptr) *slot = key; // stored under the epoch read before the work
+		}
+	} mark_store {mark_slot, mark_key};
 	{
 		std::unique_lock lock(m_dirty_ranges_mutex);
 		const auto first = Common::AlignDown(vaddr, WriteBitmapPage);
@@ -5980,6 +6575,7 @@ void BufferCache::MarkGpuWritten(uint64_t vaddr, uint64_t size, bool tracked) {
 					add.Subtract(pb, Common::AlignUp(ue, WriteBitmapPage) - pb);
 				});
 			}
+			m_mark_epoch.fetch_add(1, std::memory_order_seq_cst); // v486
 			add.ForEach([&](uint64_t b, uint64_t e) { m_bitmap_tracked.Add(b, e - b); });
 		}
 		if (tracked) {
@@ -6011,7 +6607,7 @@ void BufferCache::MarkGpuWritten(uint64_t vaddr, uint64_t size, bool tracked) {
 		               m_scheduler.GetMasterSemaphore().KnownGpuTick(), m_bitmap_era, tracked, 0);
 	}
 	// KYTY_LOG_HUGE_WRITES=1: the shaders whose bindings mark 64 MB or more GPU-written at once.
-	if (static const bool huge_log = std::getenv("KYTY_LOG_HUGE_WRITES") != nullptr;
+	if (static const bool huge_log = KYTY_ENV("KYTY_LOG_HUGE_WRITES") != nullptr;
 	    huge_log && size >= (64ull << 20u)) {
 		static std::mutex                             huge_mutex;
 		static std::unordered_map<uint64_t, uint64_t> huge;
@@ -6104,7 +6700,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		// for one page). Doing it once for the range first is the same work without the
 		// exceptions (~4 % of the GPU thread, 2026-10-23). KYTY_DMA_PREINVALIDATE=0: per page.
 		static const bool preinvalidate = [] {
-			const char* value = std::getenv("KYTY_DMA_PREINVALIDATE");
+			const char* value = KYTY_ENV("KYTY_DMA_PREINVALIDATE");
 			return value == nullptr || value[0] != '0';
 		}();
 		if (preinvalidate && on_cpu_write_range) {
@@ -6119,6 +6715,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	if (dst_memory) {
 		m_texture_cache.InvalidateMemoryFromGPU(dst_vaddr, size);
 	}
+	const ObtainPath path_("CopyBuffer"); // w21
 	const auto src_id      = src_memory ? FindBuffer(src_vaddr, size) : BufferId {};
 	const auto dst_id      = dst_memory ? FindBuffer(dst_vaddr, size) : BufferId {};
 	auto [src, src_offset] = src_memory ? ObtainBuffer(src_vaddr, size, false, true, src_id)
@@ -6152,7 +6749,7 @@ bool BufferCache::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
 // "dirtyfilter" uses it in the on windows only.
 bool BufferCache::DirtyFilterConfigured() {
 	static const bool configured = [] {
-		const char* value = std::getenv("KYTY_DIRTY_FILTER");
+		const char* value = KYTY_ENV("KYTY_DIRTY_FILTER");
 		return (value != nullptr && value[0] == '1') || SyncToggle::DirtyFilterConfigured();
 	}();
 	return configured;
@@ -6160,7 +6757,7 @@ bool BufferCache::DirtyFilterConfigured() {
 
 static bool DirtyFilterActive() {
 	static const bool always = [] {
-		const char* value = std::getenv("KYTY_DIRTY_FILTER");
+		const char* value = KYTY_ENV("KYTY_DIRTY_FILTER");
 		return value != nullptr && value[0] == '1';
 	}();
 	return always || SyncToggle::DirtyFilterWindow();
@@ -6170,7 +6767,7 @@ bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
 	if (DirtyFilterActive()) {
 		static uint64_t fast = 0, slow = 0;
 		const bool      result = m_gpu_modified_ranges.IntersectsFiltered(vaddr, size, &fast, &slow);
-		static const bool log  = std::getenv("KYTY_GPU_THREAD_STATS") != nullptr;
+		static const bool log  = KYTY_ENV("KYTY_GPU_THREAD_STATS") != nullptr;
 		if (log && ((fast + slow) & ((uint64_t {1} << 22u) - 1u)) == 0) {
 			std::fprintf(stderr, "[dirty-filter] fast no %llu, map lookups %llu\n",
 			             static_cast<unsigned long long>(fast), static_cast<unsigned long long>(slow));
@@ -6236,14 +6833,13 @@ std::string BufferCache::DescribeWriteState(uint64_t vaddr) {
 		std::unique_lock lock(m_dirty_ranges_mutex);
 		const auto       found  = m_host_read_serial.find(page);
 		const auto       era_it = m_region_era.find(page >> WriteBitmapRegionBits);
-		const auto       seen   = m_predict_seen.find(page);
 		const auto       id     = FindBuffer(page, WriteBitmapPage);
 		dirty          = m_gpu_modified_ranges.Intersects(page, WriteBitmapPage);
 		tracked        = m_bitmap_tracked.Intersects(page, WriteBitmapPage);
 		written_set    = m_bitmap_written.Intersects(page, WriteBitmapPage);
 		predicted      = m_predicted.Intersects(page, WriteBitmapPage);
 		downloading    = m_downloading_ranges.Intersects(page, WriteBitmapPage);
-		seen_era       = seen != m_predict_seen.end() ? static_cast<int64_t>(seen->second) : -1;
+		seen_era       = m_predict_seen.Find(page);
 		region_era     = era_it != m_region_era.end() ? static_cast<int64_t>(era_it->second) : -1;
 		era            = m_bitmap_era;
 		serial         = found != m_host_read_serial.end() ? found->second : 0;
@@ -6287,9 +6883,10 @@ void BufferCache::WaitSharedWrites(uint64_t vaddr, uint64_t size) {
 			if (m_memory_tracker.TryMarkRegionAsGpuModified(first, last - first)) {
 				std::unique_lock lock(m_dirty_ranges_mutex);
 				m_gpu_modified_ranges.Add(first, last - first);
+				m_mark_epoch.fetch_add(1, std::memory_order_seq_cst); // v486
 				m_bitmap_tracked.Add(first, last - first);
 				for (auto page = first; page < last; page += WriteBitmapPage) {
-					if (m_predict_seen.try_emplace(page, m_bitmap_era).second) {
+					if (m_predict_seen.TryAdd(page, m_bitmap_era)) {
 						m_predicted.Add(page, WriteBitmapPage);
 						NotePredictedChange(page, WriteBitmapPage);
 					}
@@ -6628,7 +7225,7 @@ static const char* VertexVerifyOwnerName(int owner) {
 
 uint32_t BufferCache::VertexVerifyInterval() {
 	static const uint32_t interval = [] {
-		const char* value = std::getenv("KYTY_VERTEX_VERIFY");
+		const char* value = KYTY_ENV("KYTY_VERTEX_VERIFY");
 		if (value == nullptr || value[0] == '\0') {
 			return 0u;
 		}
@@ -6819,6 +7416,44 @@ uint64_t BufferCache::LruClock() const noexcept {
 	return m_graphics.presented_frames.load(std::memory_order_relaxed) + m_gc_tick / 512;
 }
 
+void LiveSitesReport(); // w185: allocStats.cpp
+void MemMapReport();    // w200: memMap.cpp
+
+namespace {
+// w200 (Mac, 12-25: "it didn't flush the old data"): the collector below runs only from 13.4 GB of buffers on. In an hour
+// of play their number went from 540 to 1,370, 1,055 of them unused for 9,000 frames, and the PC's memory went with
+// them. A buffer no command used for KYTY_BUFFER_OLD_FRAMES frames (1800; 0 = as before) goes, whatever the total,
+// unless the GPU wrote it (its bytes would have to come back first). A shader that reads through the address table
+// does not count as a use: a buffer asked for again within 1,200 frames of going is kept for the rest of the session.
+struct OldBuffers {
+	std::map<uint64_t, std::pair<uint64_t, uint64_t>> dropped; // begin -> end, frame
+	std::map<uint64_t, uint64_t>                      keep;    // begin -> end
+	uint64_t gone = 0, gone_bytes = 0, back = 0, dirty = 0, kept = 0, last = 0;
+	template <class Map, class End> static bool Overlaps(const Map& map, uint64_t begin, uint64_t end, const End& end_of) {
+		auto it = map.lower_bound(end);
+		for (int i = 0; i < 4 && it != map.begin(); i++) {
+			--it;
+			if (end_of(it->second) > begin) return true;
+		}
+		return false;
+	}
+};
+OldBuffers g_old_buffers;
+void NoteBufferCreated(uint64_t begin, uint64_t size, uint64_t frame) {
+	auto& old = g_old_buffers;
+	if (old.dropped.empty()) return;
+	for (auto it = old.dropped.lower_bound(begin + size); it != old.dropped.begin();) {
+		--it;
+		if (it->second.first <= begin) break;
+		if (frame - std::min(frame, it->second.second) < 1200) {
+			old.back++;
+			old.keep[it->first] = it->second.first;
+		}
+		it = old.dropped.erase(it);
+	}
+}
+} // namespace
+
 void BufferCache::RunGarbageCollector() {
 	KYTY_PROFILER_FUNCTION();
 	ShareRewrittenBuffers();
@@ -6849,7 +7484,7 @@ void BufferCache::RunGarbageCollector() {
 	// spilled to host memory, which on a 6 GB card keeps it above the critical mark forever
 	// and has the collector destroy and recreate every buffer twice a second (a third of
 	// the GPU thread's time in the world). KYTY_GC_DEVICE_BYTES=1 restores that policy.
-	static const bool device_bytes = std::getenv("KYTY_GC_DEVICE_BYTES") != nullptr;
+	static const bool device_bytes = KYTY_ENV("KYTY_GC_DEVICE_BYTES") != nullptr;
 	if (device_bytes && m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
 	}
@@ -6873,7 +7508,157 @@ void BufferCache::RunGarbageCollector() {
 			m_gc_stats.last = now;
 		}
 	}
+	// w183: [buffer-age] every 30 s: how much of the cache no command has used for how long, and the largest buffers.
+	static auto age_report = std::chrono::steady_clock::now();
+	if (const auto now = std::chrono::steady_clock::now(); now - age_report > std::chrono::seconds(30)) {
+		age_report = now;
+		static constexpr std::array<uint64_t, 4> ages {60, 600, 1800, 9000};
+		std::array<uint64_t, 4> bytes {}, count {};
+		std::vector<std::pair<uint64_t, uint64_t>> old, all;
+		for (size_t a = 0; a < ages.size(); a++) {
+			if (clock <= ages[a]) {
+				continue;
+			}
+			m_lru_cache.ForEachItemBelow(clock - ages[a], [&](BufferId id) {
+				const auto* buffer = m_slot_buffers.try_get(id);
+				if (buffer != nullptr && !buffer->is_deleted) {
+					bytes[a] += buffer->Size();
+					count[a]++;
+					if (ages[a] == 1800) old.emplace_back(buffer->Size(), buffer->CpuAddress());
+				}
+				return false;
+			});
+		}
+		for (const auto& [address, id]: m_buffers) {
+			if (const auto* buffer = m_slot_buffers.try_get(id); buffer != nullptr && !buffer->is_deleted) {
+				all.emplace_back(buffer->Size(), buffer->CpuAddress());
+			}
+		}
+		std::sort(old.rbegin(), old.rend());
+		std::sort(all.rbegin(), all.rend());
+		LiveSitesReport(); // w185
+		MemMapReport();    // w200
+		std::fprintf(stderr, "[buffer-old] dropped %llu (%llu MB), asked for again %llu, left as GPU-written %llu, kept %llu\n",
+		             static_cast<unsigned long long>(g_old_buffers.gone), static_cast<unsigned long long>(g_old_buffers.gone_bytes >> 20u),
+		             static_cast<unsigned long long>(g_old_buffers.back), static_cast<unsigned long long>(g_old_buffers.dirty),
+		             static_cast<unsigned long long>(g_old_buffers.kept));
+		uint64_t commit_limit = 0, commit_free = 0;
+		if (Common::VirtualMemory::QueryCommit(commit_limit, commit_free)) {
+			std::fprintf(stderr, "[commit] %llu MB free of %llu MB, device %llu MB\n", static_cast<unsigned long long>(commit_free >> 20u),
+			             static_cast<unsigned long long>(commit_limit >> 20u),
+			             static_cast<unsigned long long>(m_graphics.GetDeviceMemoryUsage() >> 20u));
+		}
+		std::string text;
+		for (size_t i = 0; i < std::min<size_t>(all.size(), 8); i++) text += fmt::format(" {}MB@{:x}", all[i].first >> 20u, all[i].second);
+		text += " | largest unused for 1800 frames:";
+		for (size_t i = 0; i < std::min<size_t>(old.size(), 8); i++) text += fmt::format(" {}MB@{:x}", old[i].first >> 20u, old[i].second);
+		std::fprintf(stderr,
+		             "[buffer-age] %zu buffers %llu MB (trigger %llu) | unused for 60 frames: %llu MB in %llu, 600: %llu MB in %llu, "
+		             "1800: %llu MB in %llu, 9000: %llu MB in %llu | largest:%s\n",
+		             all.size(), static_cast<unsigned long long>(m_total_used_memory >> 20u),
+		             static_cast<unsigned long long>(m_trigger_gc_memory >> 20u), static_cast<unsigned long long>(bytes[0] >> 20u),
+		             static_cast<unsigned long long>(count[0]), static_cast<unsigned long long>(bytes[1] >> 20u),
+		             static_cast<unsigned long long>(count[1]), static_cast<unsigned long long>(bytes[2] >> 20u),
+		             static_cast<unsigned long long>(count[2]), static_cast<unsigned long long>(bytes[3] >> 20u),
+		             static_cast<unsigned long long>(count[3]), text.c_str());
+	}
+	{ // w200, KYTY_MEM_TEST=1: once, at frame 3000: what buffers and textures cost the PC's memory.
+		static const bool test = [] {
+			const char* value = KYTY_ENV("KYTY_MEM_TEST");
+			return value != nullptr && value[0] == '1';
+		}();
+		static bool tested = false;
+		if (test && !tested && clock > 3000) {
+			tested = true;
+			const auto now = [&](uint64_t& commit, uint64_t& device) {
+				uint64_t limit = 0;
+				(void)Common::VirtualMemory::QueryCommit(limit, commit);
+				device = m_graphics.GetDeviceMemoryUsage();
+			};
+			uint64_t c0 = 0, d0 = 0, c1 = 0, d1 = 0, c2 = 0, d2 = 0;
+			for (const uint64_t kb: {uint64_t {64}, uint64_t {1536}, uint64_t {8192}}) {
+				now(c0, d0);
+				{
+					std::deque<Buffer> made;
+					for (int i = 0; i < 200; i++) {
+						made.emplace_back(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0x100000u,
+						                  AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, kb << 10u);
+					}
+					now(c1, d1);
+				}
+				now(c2, d2);
+				std::fprintf(stderr, "[mem-test] 200 buffers of %llu KB: PC memory %lld MB, device %lld MB; after freeing: PC %lld MB, device %lld MB\n",
+				             static_cast<unsigned long long>(kb), static_cast<long long>(c0 - c1) / (1 << 20), static_cast<long long>(d1 - d0) / (1 << 20),
+				             static_cast<long long>(c0 - c2) / (1 << 20), static_cast<long long>(d2 - d0) / (1 << 20));
+			}
+			for (const bool whole: {false, true}) {
+				vk::ImageCreateInfo info {};
+				info.imageType     = vk::ImageType::e2D;
+				info.format        = vk::Format::eBc7UnormBlock;
+				info.extent        = vk::Extent3D {2048, 2048, 1};
+				info.mipLevels     = 12;
+				info.arrayLayers   = 1;
+				info.samples       = vk::SampleCountFlagBits::e1;
+				info.tiling        = vk::ImageTiling::eOptimal;
+				info.usage         = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst;
+				info.initialLayout = vk::ImageLayout::eUndefined;
+				now(c0, d0);
+				std::vector<std::pair<VulkanImage, SparseImageState>> made(300);
+				size_t n = 0;
+				for (auto& [image, state]: made) {
+					if (!m_graphics.CreateSparseImage(info, image, state)) break;
+					n++;
+					if (!m_graphics.BindSparseLevels(image, state, whole ? 0u : state.tail_first)) break;
+				}
+				m_graphics.WaitSparseBinds();
+				now(c1, d1);
+				for (auto& [image, state]: made) {
+					if (image.image != nullptr) m_graphics.DeleteSparseImage(image, state);
+				}
+				now(c2, d2);
+				std::fprintf(stderr, "[mem-test] %zu sparse 2048x2048 textures, %s: PC memory %lld MB, device %lld MB; after freeing: PC %lld MB, device %lld MB\n",
+				             n, whole ? "all levels bound" : "only the small levels bound", static_cast<long long>(c0 - c1) / (1 << 20),
+				             static_cast<long long>(d1 - d0) / (1 << 20), static_cast<long long>(c0 - c2) / (1 << 20), static_cast<long long>(d2 - d0) / (1 << 20));
+			}
+		}
+	}
 	if (m_total_used_memory < m_trigger_gc_memory) {
+		static const uint64_t old_frames = [] {
+			const char* value = KYTY_ENV("KYTY_BUFFER_OLD_FRAMES");
+			return value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {1800};
+		}();
+		auto& old = g_old_buffers;
+		if (old_frames == 0 || clock <= old_frames || clock < old.last + 4) {
+			return;
+		}
+		old.last = clock;
+		if (clock % 512 < 4) {
+			std::erase_if(old.dropped, [&](const auto& item) { return item.second.second + 1200 < clock; });
+		}
+		old.dirty = old.kept = 0;
+		size_t visited = 0, gone = 0;
+		m_lru_cache.ForEachItemBelow(clock - old_frames, [&](BufferId id) {
+			auto& buffer = m_slot_buffers[id];
+			if (buffer.is_deleted || buffer.CpuAddress() == 0 || buffer.IsShared()) {
+				return false;
+			}
+			const auto begin = buffer.CpuAddress(), size = buffer.Size();
+			if (OldBuffers::Overlaps(old.keep, begin, begin + size, [](uint64_t end) { return end; })) {
+				old.kept++;
+				return ++visited >= 256;
+			}
+			if (m_memory_tracker.IsRegionGpuModified(begin, size) || HasGpuDirtyBytes(begin, size)) {
+				old.dirty++;
+				return ++visited >= 256;
+			}
+			m_memory_tracker.UntrackMemory(begin, size);
+			DeleteBuffer(id);
+			old.dropped[begin] = {begin + size, clock};
+			old.gone++;
+			old.gone_bytes += size;
+			m_gc_stats.deleted++;
+			return ++gone >= 4 || ++visited >= 256;
+		});
 		return;
 	}
 
@@ -6996,7 +7781,7 @@ void BufferCache::ProcessFaultBuffer() {
 // before), not only the regions where pages became CPU-dirty since the walk last ran.
 bool BufferCache::BdaTouchedEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_BDA_TOUCHED");
+		const char* value = KYTY_ENV("KYTY_BDA_TOUCHED");
 		return (value == nullptr || value[0] != '0') && !HotPagesEnabled();
 	}();
 	return enabled;
@@ -7050,7 +7835,7 @@ void BufferCache::SynchronizeTouchedMappedBuffers(const RangeSet& mapped) {
 	// v438zl: KYTY_BDA_WALK_STATS=1 prints it too (KYTY_FPS_LOG prints nothing here with
 	// KYTY_FPS_ONLY set), with the time the walks took: 731 us a walk at 79 walks a second in the
 	// fight (cost1, 11-16), and the line says whether that is many touched regions or the walk.
-	static const bool log   = Common::FpsLogDiagnostics() || std::getenv("KYTY_BDA_WALK_STATS") != nullptr;
+	static const bool log   = Common::FpsLogDiagnostics() || KYTY_ENV("KYTY_BDA_WALK_STATS") != nullptr;
 	static uint64_t   walks = 0, regions = 0, synced = 0, walk_ns = 0, walk_max_ns = 0;
 	static auto       last  = std::chrono::steady_clock::now();
 	// v445m: the walk's time split: the scan (the tracker's touched-region walk and the clip to
@@ -7059,8 +7844,8 @@ void BufferCache::SynchronizeTouchedMappedBuffers(const RangeSet& mapped) {
 	static uint64_t     range_calls = 0, empty_walks = 0;
 	const uint64_t      regions_before = regions;
 	struct SplitScope {
-		explicit SplitScope(bool on) { g_bda_walk_split = on ? &split : nullptr; }
-		~SplitScope() { g_bda_walk_split = nullptr; }
+		explicit SplitScope(bool on) { g_bda_walk_split = on ? &split : nullptr; t_touched_sync = on; }
+		~SplitScope() { g_bda_walk_split = nullptr; t_touched_sync = false; }
 	} split_scope(log);
 	walks++;
 	const auto walk_start = log ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
@@ -7079,9 +7864,15 @@ void BufferCache::SynchronizeTouchedMappedBuffers(const RangeSet& mapped) {
 			m_memory_tracker.ForEachCpuTouchedRegion(begin, end - begin, sync);
 		}
 	};
+	t_touch_reads = TouchReadsHelpers(); // w237
 	walk(0, LOWER_ADDRESS_SIZE);
 	walk(LibKernel::Memory::kExtendedMemoryBase,
 	     LibKernel::Memory::kExtendedMemoryBase + LibKernel::Memory::kExtendedMemorySize);
+	if (auto* const reads = std::exchange(t_touch_reads, nullptr); reads != nullptr) {
+		const CpuCost::Phase wait_phase_("Touched::Wait");
+		reads->Wait(CheckTouchRead, this);
+		reads->Close();
+	}
 	if (log) {
 		const auto now = std::chrono::steady_clock::now();
 		const auto ns  = static_cast<uint64_t>(
@@ -7191,7 +7982,7 @@ uint64_t BufferCache::SynchronizeBuffersInRange(uint64_t vaddr, uint64_t size) {
 // IDXTRI's wolverine-perf has the idea (bbad1b39), with the GPU thread waiting for the copy.
 static bool CopyQueueReadbackEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_COPY_QUEUE_READBACK");
+		const char* value = KYTY_ENV("KYTY_COPY_QUEUE_READBACK");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -7273,7 +8064,7 @@ private:
 		std::thread([this] {
 			Profiler::SetThreadName("ReadbackSubmit");
 			static const uint32_t spins = [] {
-				const char* value = std::getenv("KYTY_READBACK_SUBMIT_SPIN");
+				const char* value = KYTY_ENV("KYTY_READBACK_SUBMIT_SPIN");
 				return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 2000u;
 			}();
 			uint64_t tail = 0;
@@ -7332,6 +8123,15 @@ void WaitReadbackSubmitted(const std::atomic<uint32_t>& submitted) {
 } // namespace
 
 void BufferCache::NoteGpuWriteTick(uint64_t vaddr, uint64_t size) {
+	EmptySkip::NoteWrite(vaddr, size, m_scheduler.CurrentTick()); // w249
+	if (RbLat::Enabled() && size != 0) {
+		RbLat::NoteWrite(vaddr, vaddr + size, m_scheduler.CurrentTick(), s_diag_shader_hash); // v467
+	}
+	if (Lockstep::Enabled() && size != 0) {
+		Lockstep::NoteWrite(vaddr, vaddr + size); // v469
+	}
+	BigTouch::NoteAddress(vaddr, size, BigTouch::Written); // v472
+	HotRead::NoteWrite(vaddr, size, m_scheduler.CurrentTick()); // v474
 	if (!CopyQueueReadbackEnabled() || size == 0) {
 		return;
 	}
@@ -7451,7 +8251,7 @@ bool BufferCache::ExactReadbackWindow(uint64_t page_begin, uint64_t page_end, ui
 // BDA dispatch, 2026-10-09), and it was no faster at the title menu.
 static bool CopyQueueInflight() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_COPY_QUEUE_INFLIGHT");
+		const char* value = KYTY_ENV("KYTY_COPY_QUEUE_INFLIGHT");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -7586,6 +8386,45 @@ uint64_t BufferCache::TryCopyQueueReadback(Buffer& buffer, uint64_t window_begin
 	    window_begin >= window_end) {
 		return 0;
 	}
+	// w137: a slot's staging buffer was made at the slot's first use and the copy engine wrote to it at once:
+	// twice the GPU faulted on a copy-engine write at the start of an allocation while a level loaded. All
+	// slots are made at the first readback of the session, and used half a second later; until then the
+	// readback goes through the main queue. KYTY_READBACK_SLOTS_EARLY=0: as before.
+	static const bool slots_early = [] {
+		const char* value = KYTY_ENV("KYTY_READBACK_SLOTS_EARLY");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (slots_early) {
+		static std::chrono::steady_clock::time_point made {};
+		if (made == std::chrono::steady_clock::time_point {}) {
+			for (auto& slot: m_copy_slots) {
+				if (slot.pool != nullptr) {
+					continue;
+				}
+				auto                      device = m_graphics.device;
+				vk::CommandPoolCreateInfo pool_info {};
+				pool_info.flags            = vk::CommandPoolCreateFlagBits::eResetCommandBuffer;
+				pool_info.queueFamilyIndex = m_graphics.queue_family;
+				RequireVulkanSuccess(device.createCommandPool(&pool_info, nullptr, &slot.pool),
+				                     "create readback command pool");
+				vk::CommandBufferAllocateInfo allocate {};
+				allocate.commandPool        = slot.pool;
+				allocate.level              = vk::CommandBufferLevel::ePrimary;
+				allocate.commandBufferCount = 1;
+				RequireVulkanSuccess(device.allocateCommandBuffers(&allocate, &slot.command),
+				                     "allocate readback command buffer");
+				vk::FenceCreateInfo fence_info {};
+				RequireVulkanSuccess(device.createFence(&fence_info, nullptr, &slot.fence), "create readback fence");
+				slot.staging = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+				                                        vk::BufferUsageFlagBits::eTransferDst, StagingSize);
+			}
+			made = std::chrono::steady_clock::now();
+			std::fprintf(stderr, "[copy-readback] %u staging buffers made ahead of their use\n", CopyReadbackSlots);
+		}
+		if (std::chrono::steady_clock::now() - made < std::chrono::milliseconds(500)) {
+			return 0;
+		}
+	}
 	// v445t: exact_finished, no unfinished write reaches the window by the writes' own ranges.
 	const auto latest_write = exact_finished ? uint64_t {0} : LatestGpuWriteTick(window_begin, window_end);
 	const bool finished     = latest_write == 0 || m_scheduler.IsFree(latest_write);
@@ -7597,7 +8436,7 @@ uint64_t BufferCache::TryCopyQueueReadback(Buffer& buffer, uint64_t window_begin
 	// progress (the old in-flight path could wait for a tick not submitted yet and hung). A writer in
 	// a tick not submitted yet still downloads on the main queue.
 	static const bool dma_inflight_env = [] {
-		const char* value = std::getenv("KYTY_DMA_INFLIGHT");
+		const char* value = KYTY_ENV("KYTY_DMA_INFLIGHT");
 		return value != nullptr && value[0] == '1';
 	}();
 	const bool dma_inflight = !finished && m_graphics.transfer_queue != nullptr &&
@@ -7768,6 +8607,7 @@ uint64_t BufferCache::TryCopyQueueReadback(Buffer& buffer, uint64_t window_begin
 		std::unique_lock lock(m_dirty_ranges_mutex);
 		for (const auto& copy: copies) {
 			m_downloading_ranges.Add(buffer_address + copy.srcOffset, copy.size);
+			m_mark_epoch.fetch_add(1, std::memory_order_seq_cst); // v486
 			m_gpu_modified_ranges.Subtract(buffer_address + copy.srcOffset, copy.size);
 			ClearWriteBits(buffer_address + copy.srcOffset, copy.size);
 		}
@@ -7989,7 +8829,7 @@ bool BufferCache::CompleteCopyReadback(uint64_t marker) {
 // (8.8 fps with it, 9.3 without, 2026-10-09); the windows are rewritten after the download.
 static bool EagerReadbackEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_EAGER_READBACK");
+		const char* value = KYTY_ENV("KYTY_EAGER_READBACK");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -8031,7 +8871,7 @@ void BufferCache::EagerDownloads() {
 	// protection, so the game threads read them without a fault (RefineWithWriteBitmap does the
 	// same lazily, at the fault, after waiting for the GPU).
 	static const bool settle = [] {
-		const char* value = std::getenv("KYTY_WRITE_BITMAP_SETTLE");
+		const char* value = KYTY_ENV("KYTY_WRITE_BITMAP_SETTLE");
 		return value == nullptr || value[0] != '0';
 	}();
 	// Once per presented frame: a settle walks every tracked region the frame wrote (the game's
@@ -8098,6 +8938,70 @@ void BufferCache::WaitCopyReadbacks() {
 			    "wait for readback");
 		}
 	}
+}
+
+// v471 (KYTY_MEM_DETAIL=1): what the buffer cache's memory is (addendum 8 Track B, VRAM survey).
+std::string BufferCache::DescribeBuffers(uint64_t idle_tick) const {
+	struct Row {
+		uint64_t size = 0, resident = 0, address = 0, last = 0;
+		int      usage = 0;
+		bool     shared = false, lazy = false;
+	};
+	std::vector<Row> rows;
+	constexpr int    Buckets              = 7;
+	static const uint64_t limits[Buckets] = {1ull << 20u, 4ull << 20u, 16ull << 20u, 64ull << 20u, 256ull << 20u,
+	                                         1024ull << 20u, ~0ull};
+	static const char* names[Buckets]    = {"<1M", "1-4M", "4-16M", "16-64M", "64-256M", "256M-1G", ">=1G"};
+	uint64_t count[Buckets] {}, bytes[Buckets] {}, resident_bytes[Buckets] {}, idle_bytes[Buckets] {};
+	uint64_t by_usage[4] {};
+	m_slot_buffers.ForEach([&](BufferId /*id*/, const Buffer& b) {
+		Row r;
+		r.size    = b.Size();
+		r.address = b.CpuAddress();
+		r.usage   = static_cast<int>(b.Usage());
+		r.shared  = b.IsShared();
+		r.lazy    = b.lazy_resident;
+		r.last    = b.last_use_tick;
+		if (r.lazy) {
+			uint64_t blocks = 0;
+			for (const auto w: b.resident_blocks) blocks += static_cast<uint64_t>(std::popcount(w));
+			r.resident = std::min(r.size, blocks * (64ull << 10u));
+		} else {
+			r.resident = r.size;
+		}
+		int k = 0;
+		while (k < Buckets - 1 && r.size >= limits[k]) k++;
+		count[k]++;
+		bytes[k] += r.size;
+		resident_bytes[k] += r.resident;
+		if (r.last < idle_tick) idle_bytes[k] += r.resident;
+		if (r.usage >= 0 && r.usage < 4) by_usage[r.usage] += r.resident;
+		rows.push_back(r);
+	});
+	std::string out = "[mem-buffers] by size (count, MB, resident MB, resident MB idle 10 s):";
+	char        text[256];
+	for (int k = 0; k < Buckets; k++) {
+		if (count[k] == 0) continue;
+		std::snprintf(text, sizeof(text), " %s %llu %llu %llu %llu;", names[k], (unsigned long long)count[k],
+		              (unsigned long long)(bytes[k] >> 20u), (unsigned long long)(resident_bytes[k] >> 20u),
+		              (unsigned long long)(idle_bytes[k] >> 20u));
+		out += text;
+	}
+	std::snprintf(text, sizeof(text), " | resident MB by usage: device %llu upload %llu download %llu stream %llu\n",
+	              (unsigned long long)(by_usage[0] >> 20u), (unsigned long long)(by_usage[1] >> 20u),
+	              (unsigned long long)(by_usage[2] >> 20u), (unsigned long long)(by_usage[3] >> 20u));
+	out += text;
+	std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.resident > b.resident; });
+	for (size_t i = 0; i < rows.size() && i < 20; i++) {
+		const auto& r = rows[i];
+		std::snprintf(text, sizeof(text),
+		              "[mem-buffers]   #%zu guest 0x%llx size %llu MB resident %llu MB usage %d%s%s, last bound %s\n", i + 1,
+		              (unsigned long long)r.address, (unsigned long long)(r.size >> 20u),
+		              (unsigned long long)(r.resident >> 20u), r.usage, r.shared ? " shared" : "",
+		              r.lazy ? " lazy-resident" : "", r.last < idle_tick ? "over 10 s ago" : "in the last 10 s");
+		out += text;
+	}
+	return out;
 }
 
 } // namespace Libs::Graphics

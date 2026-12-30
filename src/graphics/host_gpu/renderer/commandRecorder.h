@@ -6,11 +6,15 @@
 #include "graphics/host_gpu/renderer/barrierStats.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/gpuTiming.h"
+#include "graphics/host_gpu/renderer/indirectGate.h"
+#include "graphics/host_gpu/renderer/hazardDiag.h"
+#include "graphics/host_gpu/renderer/syncToggle.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <array>
 #include <cstdint>
 #include <source_location>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -80,6 +84,11 @@ public:
 	}
 	void draw(uint32_t vertices, uint32_t instances, uint32_t first_vertex,
 	          uint32_t first_instance) const {
+		IndirectGate::FlushPending(); // v490
+		if (SyncToggle::EmptyWorkLevel() >= 2u) { // v449: one triangle
+			vertices  = vertices < 3u ? vertices : 3u;
+			instances = instances < 1u ? instances : 1u;
+		}
 		GpuTiming::Note(GpuTiming::GapDraw);
 		const bool safe = NextDrawSafe();
 		Run([=](vk::CommandBuffer command) {
@@ -89,6 +98,11 @@ public:
 	}
 	void drawIndexed(uint32_t indices, uint32_t instances, uint32_t first_index, int32_t offset,
 	                 uint32_t first_instance) const {
+		IndirectGate::FlushPending(); // v490
+		if (SyncToggle::EmptyWorkLevel() >= 2u) { // v449: one triangle
+			indices   = indices < 3u ? indices : 3u;
+			instances = instances < 1u ? instances : 1u;
+		}
 		GpuTiming::Note(GpuTiming::GapDraw);
 		const bool safe = NextDrawSafe();
 		Run([=](vk::CommandBuffer command) {
@@ -98,40 +112,61 @@ public:
 	}
 	void drawIndirect(vk::Buffer buffer, vk::DeviceSize offset, uint32_t count,
 	                  uint32_t stride) const {
+		IndirectGate::FlushPending(); // v490
 		GpuTiming::Note(GpuTiming::GapDraw);
 		const bool safe = NextDrawSafe();
 		Run([=](vk::CommandBuffer command) {
 			SetCommandDrawSafe(safe);
+			if (SyncToggle::EmptyWorkLevel() >= 2u) { // v449: one triangle, no GPU-read arguments
+				command.draw(3u, 1u, 0u, 0u);
+				return;
+			}
 			command.drawIndirect(buffer, offset, count, stride);
 		});
 	}
 	void drawIndexedIndirect(vk::Buffer buffer, vk::DeviceSize offset, uint32_t count,
 	                         uint32_t stride) const {
+		IndirectGate::FlushPending(); // v490
 		GpuTiming::Note(GpuTiming::GapDraw);
 		const bool safe = NextDrawSafe();
 		Run([=](vk::CommandBuffer command) {
 			SetCommandDrawSafe(safe);
+			if (SyncToggle::EmptyWorkLevel() >= 2u) {
+				command.drawIndexed(3u, 1u, 0u, 0, 0u);
+				return;
+			}
 			command.drawIndexedIndirect(buffer, offset, count, stride);
 		});
 	}
 	void drawMeshTasksEXT(uint32_t x, uint32_t y, uint32_t z) const {
+		IndirectGate::FlushPending(); // v490
 		GpuTiming::Note(GpuTiming::GapDraw);
 		const bool safe = NextDrawSafe();
 		Run([=](vk::CommandBuffer command) {
 			SetCommandDrawSafe(safe);
+			if (SyncToggle::EmptyWorkLevel() >= 2u) {
+				command.drawMeshTasksEXT(1u, 1u, 1u);
+				return;
+			}
 			command.drawMeshTasksEXT(x, y, z);
 		});
 	}
 	void drawMeshTasksIndirectEXT(vk::Buffer buffer, vk::DeviceSize offset, uint32_t count,
 	                              uint32_t stride) const {
+		IndirectGate::FlushPending(); // v490
 		GpuTiming::Note(GpuTiming::GapDraw);
 		const bool safe = NextDrawSafe();
 		Run([=](vk::CommandBuffer command) {
 			SetCommandDrawSafe(safe);
+			if (SyncToggle::EmptyWorkLevel() >= 2u) {
+				command.drawMeshTasksEXT(1u, 1u, 1u);
+				return;
+			}
 			command.drawMeshTasksIndirectEXT(buffer, offset, count, stride);
 		});
 	}
 	void dispatch(uint32_t x, uint32_t y, uint32_t z, std::source_location site = std::source_location::current()) const {
+		IndirectGate::FlushPending(); // v490
 		InternalWork(GpuTiming::WorkDispatch, GpuTiming::GapDispatch, uint64_t {x} * y * z, site, [&] {
 			Run([=](vk::CommandBuffer command) { command.dispatch(x, y, z); });
 		});
@@ -139,9 +174,31 @@ public:
 	// v440 M3: a callable split's launch (KYTY_RT_CALLABLES); the regions are copied.
 	void traceRaysKHR(vk::StridedDeviceAddressRegionKHR raygen, vk::StridedDeviceAddressRegionKHR callable,
 	                  uint32_t width, uint32_t height, uint32_t depth) const {
+		IndirectGate::FlushPending(); // v490
 		Run([=](vk::CommandBuffer command) {
 			const vk::StridedDeviceAddressRegionKHR none {};
 			command.traceRaysKHR(&raygen, &none, &none, &callable, width, height, depth);
+		});
+	}
+	// w30 hardware RT (rtHwAccel): one acceleration-structure build. `info` and `range` must stay valid
+	// until the command buffer is recorded (the builder keeps them as members).
+	void buildAccelerationStructureKHR(const vk::AccelerationStructureBuildGeometryInfoKHR* info,
+	                                   const vk::AccelerationStructureBuildRangeInfoKHR*   range) const {
+		Run([=](vk::CommandBuffer command) {
+			const vk::AccelerationStructureBuildRangeInfoKHR* ranges = range;
+			command.buildAccelerationStructuresKHR(1, info, &ranges);
+		});
+	}
+	// w140: `count` builds the driver may run side by side (each with its own scratch range); the
+	// arrays live until the command buffer is recorded, as above.
+	void buildAccelerationStructuresKHR(uint32_t count, const vk::AccelerationStructureBuildGeometryInfoKHR* infos,
+	                                    const vk::AccelerationStructureBuildRangeInfoKHR* ranges) const {
+		Run([=](vk::CommandBuffer command) {
+			std::vector<const vk::AccelerationStructureBuildRangeInfoKHR*> pointers(count);
+			for (uint32_t i = 0; i < count; i++) {
+				pointers[i] = ranges + i;
+			}
+			command.buildAccelerationStructuresKHR(count, infos, pointers.data());
 		});
 	}
 	// v443q (KYTY_RT_STACK_BYTES): the stack of a pipeline made with that dynamic state.
@@ -151,12 +208,14 @@ public:
 	// v440p: the launch size {width, height, depth} is read from `command` on the GPU.
 	void traceRaysIndirectKHR(vk::StridedDeviceAddressRegionKHR raygen, vk::StridedDeviceAddressRegionKHR callable,
 	                          vk::DeviceAddress command_address) const {
+		IndirectGate::FlushPending(); // v490
 		Run([=](vk::CommandBuffer command) {
 			const vk::StridedDeviceAddressRegionKHR none {};
 			command.traceRaysIndirectKHR(&raygen, &none, &none, &callable, command_address);
 		});
 	}
 	void dispatchIndirect(vk::Buffer buffer, vk::DeviceSize offset, std::source_location site = std::source_location::current()) const {
+		IndirectGate::FlushPending(); // v490
 		InternalWork(GpuTiming::WorkDispatch, GpuTiming::GapDispatch, 0, site, [&] {
 			Run([=](vk::CommandBuffer command) { command.dispatchIndirect(buffer, offset); });
 		});
@@ -255,6 +314,11 @@ public:
 	                     std::source_location site = std::source_location::current()) const {
 		GpuTiming::Note(GpuTiming::GapBarrier);
 		BarrierReason::NoteSite(site, BarrierReason::SiteBarrier); // KYTY_BARRIER_REASON_STATS
+		HazardDiag::NoteActualBarrier(); // v491
+		for (uint32_t m = 0; m < memory_count; m++) { // v490
+			IndirectGate::NoteBarrier(static_cast<uint32_t>(source), static_cast<uint32_t>(destination),
+			                          static_cast<uint32_t>(memory[m].dstAccessMask));
+		}
 		if (!Threaded()) {
 			SetBarrierSite(&site);
 			m_direct.pipelineBarrier(source, destination, flags, memory_count, memory, buffer_count,
@@ -279,6 +343,13 @@ public:
 	                      std::source_location site = std::source_location::current()) const {
 		GpuTiming::Note(GpuTiming::GapBarrier);
 		BarrierReason::NoteSite(site, BarrierReason::SiteBarrier); // KYTY_BARRIER_REASON_STATS
+		HazardDiag::NoteActualBarrier(); // v491
+		for (uint32_t m = 0; m < dependency.memoryBarrierCount; m++) { // v490 (low 32 stage/access bits)
+			const auto& mb = dependency.pMemoryBarriers[m];
+			IndirectGate::NoteBarrier(static_cast<uint32_t>(static_cast<uint64_t>(mb.srcStageMask)),
+			                          static_cast<uint32_t>(static_cast<uint64_t>(mb.dstStageMask)),
+			                          static_cast<uint32_t>(static_cast<uint64_t>(mb.dstAccessMask)));
+		}
 		if (!Threaded()) {
 			SetBarrierSite(&site);
 			m_direct.pipelineBarrier2(dependency);
@@ -308,6 +379,7 @@ public:
 	                           std::source_location site = std::source_location::current()) const {
 		GpuTiming::Note(GpuTiming::GapGuestBarrier);
 		BarrierReason::NoteSite(site, BarrierReason::SiteGuestBarrier); // KYTY_BARRIER_REASON_STATS
+		HazardDiag::NoteActualBarrier(); // v491
 		EXIT_IF(dependency.pNext != nullptr || dependency.memoryBarrierCount != 1 ||
 		        dependency.bufferMemoryBarrierCount != 0 || dependency.imageMemoryBarrierCount != 0);
 		const vk::MemoryBarrier2 barrier = dependency.pMemoryBarriers[0];
@@ -522,6 +594,14 @@ public:
 		    [=](vk::CommandBuffer command) { command.setViewportWithCount(count, v); });
 	}
 	void setScissorWithCount(uint32_t count, const vk::Rect2D* scissors) const {
+		// v449 (SyncToggle "empty1"/"empty2", measurement only): a 1x1 scissor, so no pixel work.
+		std::array<vk::Rect2D, 16> empty_work {};
+		if (SyncToggle::EmptyWorkLevel() >= 1u && count <= empty_work.size()) {
+			for (uint32_t i = 0; i < count; i++) {
+				empty_work[i] = vk::Rect2D {scissors[i].offset, vk::Extent2D {1u, 1u}};
+			}
+			scissors = empty_work.data();
+		}
 		if (!Threaded()) {
 			m_direct.setScissorWithCount(count, scissors);
 			return;

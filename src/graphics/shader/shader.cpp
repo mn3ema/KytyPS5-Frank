@@ -1,4 +1,5 @@
 #include "graphics/shader/shader.h"
+#include "common/cachedGetenv.h"
 
 #include "common/assert.h"
 #include "common/common.h"
@@ -63,6 +64,36 @@ void ShaderInit() {
 	g_shader_map = std::make_unique<std::unordered_map<uint64_t, ShaderMapEntry>>();
 }
 
+// w177, KYTY_SHADER_COPY (0: off). The code of a shader was read from guest memory when it was first
+// translated, long after its hash was made at creation: at an area change the game had already reused the
+// memory of a shader an older draw still named, and the recompiler ended the game on the bytes it found
+// (12-25 07:27 "unsupported EXP target 0x1a at pc 0"). One copy per content, kept for the session.
+static const uint32_t* CopyShaderCode(uint64_t addr, uint32_t bytes, uint64_t& hash) {
+	static const bool enabled = [] {
+		const char* value = KYTY_ENV("KYTY_SHADER_COPY");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (!enabled) {
+		return nullptr;
+	}
+	std::vector<uint32_t> words(bytes / sizeof(uint32_t));
+	std::memcpy(words.data(), reinterpret_cast<const void*>(addr), bytes);
+	hash = XXH3_64bits(words.data(), bytes); // of the copy: the two always agree
+	static std::mutex                                           mutex;
+	static std::unordered_map<uint64_t, std::vector<uint32_t>>& copies = *new std::unordered_map<uint64_t, std::vector<uint32_t>>;
+	static uint64_t                                             total  = 0;
+	std::scoped_lock lock(mutex);
+	const auto [it, fresh] = copies.try_emplace(hash ^ (uint64_t {bytes} << 32u));
+	if (fresh) {
+		it->second = std::move(words);
+		total += bytes;
+		if (std::has_single_bit(copies.size()) && copies.size() >= 256) {
+			std::fprintf(stderr, "[shader-copy] %zu shaders kept, %.1f MB\n", copies.size(), static_cast<double>(total) / 1048576.0);
+		}
+	}
+	return it->second.data();
+}
+
 void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 	EXIT_IF(g_shader_map == nullptr);
 
@@ -70,11 +101,16 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 		EXIT("ShaderMapUserData shader=0x%016" PRIx64 " has invalid AGC shader_size=0x%08" PRIx32 "\n",
 		     addr, data.code_size_bytes);
 	}
-	const auto hash = XXH3_64bits(reinterpret_cast<const void*>(addr), data.code_size_bytes);
+	uint64_t    hash = 0;
+	const auto* copy = CopyShaderCode(addr, data.code_size_bytes, hash);
+	if (copy == nullptr) {
+		hash = XXH3_64bits(reinterpret_cast<const void*>(addr), data.code_size_bytes);
+	}
 	// Draws read the input semantics from this copy, not from the header: the header can share a
 	// page with memory the GPU writes each frame, and reading it per draw faults and drains the
 	// pipeline. Copied before taking the lock, as the read itself can fault.
-	auto mapped = data;
+	auto mapped      = data;
+	mapped.code_copy = copy;
 	if (data.input_semantics != nullptr) {
 		const auto count =
 		    std::min<uint32_t>(data.num_input_semantics, ShaderMappedData::MaxInputSemantics);
@@ -116,6 +152,7 @@ static ShaderParams GetShaderParams(uint64_t shader_addr, uint64_t hash,
 	    .code            = code,
 	    .user_data_count = static_cast<uint32_t>(user_data.size()) + user_data_base,
 	    .hash            = hash,
+	    .code_copy       = data.code_copy,
 	};
 	EXIT_IF(user_data.size() > HW::UserSgprInfo::SGPRS_MAX ||
 	        params.user_data_count > params.user_data.size());
@@ -570,7 +607,7 @@ static void ShaderGetStaticInputInfoPS(
 		// interpolates with the barycentrics, so a float P1-P0 delta of the packed bits gave
 		// garbage (square red particles). KYTY_CUSTOM_F16_RAW=0: the old split.
 		static const bool f16_raw = [] {
-			const char* value = std::getenv("KYTY_CUSTOM_F16_RAW");
+			const char* value = KYTY_ENV("KYTY_CUSTOM_F16_RAW");
 			return value == nullptr || value[0] != '0';
 		}();
 		if (semantic.is_custom != 0 && (f16_raw || semantic.is_f16 == 0)) {
@@ -587,7 +624,7 @@ static void ShaderGetStaticInputInfoPS(
 	// `v_cmp_eq_u32 0, front_face`, which never matches +/-1.0f bits, so back faces looked front.
 	// KYTY_FRONT_FACE_LEGACY=1: always +/-1.0f, the old behaviour (diagnostics).
 	static const bool front_face_legacy = [] {
-		const char* value = std::getenv("KYTY_FRONT_FACE_LEGACY");
+		const char* value = KYTY_ENV("KYTY_FRONT_FACE_LEGACY");
 		return value != nullptr && value[0] == '1';
 	}();
 	ps_info.ps_front_face_all_bits =
@@ -609,7 +646,7 @@ static void ShaderGetStaticInputInfoPS(
 	}
 	// KYTY_LOG_PS_INPUTS=<hash>: that pixel shader's input semantics and SPI_PS_INPUT_CNTL
 	// values, once.
-	if (static const char* watch = std::getenv("KYTY_LOG_PS_INPUTS"); watch != nullptr) {
+	if (static const char* watch = KYTY_ENV("KYTY_LOG_PS_INPUTS"); watch != nullptr) {
 		static std::atomic_bool done {false};
 		if (!done && ShaderDeclaredHash(regs.ps_regs.data_addr) == std::strtoull(watch, nullptr, 16) &&
 		    !done.exchange(true)) {
@@ -882,7 +919,7 @@ InstanceBase FindInstanceBase(std::span<const uint32_t> code, uint32_t user_coun
 
 bool InstanceBaseGuardEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_INSTANCE_BASE_GUARD");
+		const char* value = KYTY_ENV("KYTY_INSTANCE_BASE_GUARD");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -904,7 +941,7 @@ ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context&
 	std::span<const uint32_t>       user_data = gs_users;
 	std::array<uint32_t, HW::UserSgprInfo::SGPRS_MAX> gs_users_fixed {};
 	static const bool zero_slot28 = [] {
-		const char* value = std::getenv("KYTY_PARTICLE_SLOT28");
+		const char* value = KYTY_ENV("KYTY_PARTICLE_SLOT28");
 		return value != nullptr && value[0] == '1';
 	}();
 	if (zero_slot28 && hash == 0x4efbcf79c36d8adfULL && gs_users.size() > 28u) {
@@ -930,13 +967,13 @@ ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context&
 				                                 static_cast<size_t>(words)},
 				                      static_cast<uint32_t>(gs_users.size()), 8u))
 				         .first;
-				if (std::getenv("KYTY_LOG_INSTANCE_BASE") != nullptr) {
+				if (KYTY_ENV("KYTY_LOG_INSTANCE_BASE") != nullptr) {
 					std::fprintf(stderr, "[instance-base] scan es %016llx merged=%d words=%zu users=%zu -> %d/%d\n",
 					             static_cast<unsigned long long>(hash), merged ? 1 : 0,
 					             static_cast<size_t>(words), gs_users.size(), it->second.base_slot,
 					             it->second.vsharp_slot);
 				}
-				if (it->second.base_slot >= 0 && std::getenv("KYTY_FPS_LOG") != nullptr) {
+				if (it->second.base_slot >= 0 && KYTY_ENV("KYTY_FPS_LOG") != nullptr) {
 					std::fprintf(stderr, "[instance-base] es %016llx: base slot %d, table V# slot %d\n",
 					             static_cast<unsigned long long>(hash), it->second.base_slot,
 					             it->second.vsharp_slot);
@@ -955,7 +992,7 @@ ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context&
 				}
 				gs_users_fixed[static_cast<size_t>(ib.base_slot)] = 0;
 				static std::atomic<uint32_t> logged {0};
-				if (std::getenv("KYTY_FPS_LOG") != nullptr && logged.fetch_add(1) < 64) {
+				if (KYTY_ENV("KYTY_FPS_LOG") != nullptr && logged.fetch_add(1) < 64) {
 					std::fprintf(stderr,
 					             "[instance-base] es %016llx: base %08x >= records %u, zeroed\n",
 					             static_cast<unsigned long long>(hash), base, num_records);
@@ -992,7 +1029,7 @@ ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context&
 		const auto [back, back_hash] = ShaderGetMappedData(regs.gs_regs.data_addr, "ShaderGetInputInfoGS():");
 		const auto back_params =
 		    GetShaderParams(regs.gs_regs.data_addr, back_hash, {}, back);
-		params.back_code = back_params.code;
+		params.back_code = back_params.Source();
 		params.user_data[0] = static_cast<uint32_t>(regs.gs_regs.user_data_addr);
 		params.user_data[1] = static_cast<uint32_t>(regs.gs_regs.user_data_addr >> 32u);
 		const uint64_t hashes[] = {params.hash, back_params.hash};
@@ -1078,7 +1115,7 @@ static uint64_t TessellationProgramKey(const HW::VertexShaderInfo& regs,
 // KYTY_TESS_ES_USER_BASE=<n>: diagnostic offset of the evaluation shader's user data (default 0).
 static uint32_t TessEvaluationUserBase() {
 	static const uint32_t base = [] {
-		const char* value = std::getenv("KYTY_TESS_ES_USER_BASE");
+		const char* value = KYTY_ENV("KYTY_TESS_ES_USER_BASE");
 		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
 	}();
 	return base;
@@ -1147,7 +1184,7 @@ bool PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Con
 	// back-facing, as the pixel shader needs (above-water path). Changed here so the shader keys
 	// follow it (disk cache included). KYTY_TESS_WINDING_SWAP=1 (diagnostic): the swapped mapping.
 	static const bool winding_swap = [] {
-		const char* value = std::getenv("KYTY_TESS_WINDING_SWAP");
+		const char* value = KYTY_ENV("KYTY_TESS_WINDING_SWAP");
 		return value != nullptr && value[0] == '1';
 	}();
 	if (winding_swap && tess.output_topology >= 2u) {
@@ -1155,7 +1192,7 @@ bool PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Con
 	}
 	EXIT_IF(tess.input_control_points == 0 || tess.input_control_points > 32 ||
 	        tess.output_control_points == 0 || tess.output_control_points > 32);
-	if (!ShaderRecompiler::AnalyzeTessellationPrograms(params[0].code, params[1].code, tess)) {
+	if (!ShaderRecompiler::AnalyzeTessellationPrograms(params[0].Source(), params[1].Source(), tess)) {
 		// Reported once per pair (the rejection is cached below): the draws are skipped.
 		std::fprintf(stderr,
 		             "[tess] rejected LS 0x%016llx HS 0x%016llx TES 0x%016llx in_cp=%u out_cp=%u "
@@ -1165,7 +1202,7 @@ bool PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Con
 		             static_cast<unsigned long long>(evaluation_hash), tess.input_control_points,
 		             tess.output_control_points, tess.domain, tess.partitioning,
 		             tess.output_topology);
-		if (const char* folder = std::getenv("KYTY_DUMP_GAVE_UP"); folder != nullptr) {
+		if (const char* folder = KYTY_ENV("KYTY_DUMP_GAVE_UP"); folder != nullptr) {
 			const std::pair<const char*, const std::span<const uint32_t>*> codes[] = {
 			    {"LS", &params[0].code}, {"HS", &params[1].code}, {"TES", &params[2].code}};
 			const uint64_t hashes[] = {local_hash, control_hash, evaluation_hash};

@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "common/cachedGetenv.h"
 
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -61,7 +62,7 @@ bool GraphicContext::CreateAllocator() {
 	// behaves like a 4, 6 or 8 GB one: VMA reports the capped budget, allocations past it fail
 	// or spill as they would there, and the caches' collection thresholds follow the budget.
 	std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> heap_limits {};
-	if (const char* value = std::getenv("KYTY_VRAM_LIMIT_MB"); value != nullptr) {
+	if (const char* value = KYTY_ENV("KYTY_VRAM_LIMIT_MB"); value != nullptr) {
 		const auto  limit      = static_cast<VkDeviceSize>(std::strtoull(value, nullptr, 10)) << 20u;
 		const auto& properties = GetPhysicalDeviceMemoryProperties();
 		if (limit != 0) {
@@ -92,7 +93,7 @@ bool GraphicContext::CreateAllocator() {
 	// objects (maxMemoryAllocationCount; 4,096 is the usual value and was not read from this
 	// device), so 16 is the floor: 18 GB of 16 MB blocks is ~1,150 of them, next to one per guest
 	// buffer. [vma-frag] shows the result.
-	if (const char* value = std::getenv("KYTY_VMA_BLOCK_MB"); value != nullptr) {
+	if (const char* value = KYTY_ENV("KYTY_VMA_BLOCK_MB"); value != nullptr) {
 		const auto mb = std::strtoull(value, nullptr, 10);
 		if (mb >= 16 && mb <= 1024) {
 			info.preferredLargeHeapBlockSize = static_cast<VkDeviceSize>(mb) << 20u;
@@ -112,7 +113,7 @@ bool GraphicContext::CreateAllocator() {
 	uint64_t commit_limit = 0;
 	uint64_t commit_free  = 0;
 	if (Common::VirtualMemory::QueryCommit(commit_limit, commit_free)) {
-		const char*    value     = std::getenv("KYTY_COMMIT_WARN_MB");
+		const char*    value     = KYTY_ENV("KYTY_COMMIT_WARN_MB");
 		const uint64_t warn_mb   = value != nullptr ? std::strtoull(value, nullptr, 10) : 16384u;
 		LOGF("Commit limit (start): %" PRIu64 " MB free of %" PRIu64 " MB\n", commit_free >> 20u,
 		     commit_limit >> 20u);
@@ -161,7 +162,7 @@ std::atomic<uint64_t>                             g_image_pool_hits {0}, g_image
 // and so its mapping, stays. Objects outside the pools are destroyed as usual.
 uint32_t GpuPoolMode() {
 	static const uint32_t mode = [] {
-		const char* value = std::getenv("KYTY_GPU_POOL");
+		const char* value = KYTY_ENV("KYTY_GPU_POOL");
 		return value != nullptr && (value[0] == '1' || value[0] == '2') ? static_cast<uint32_t>(value[0] - '0') : 0u;
 	}();
 	return mode;
@@ -172,7 +173,7 @@ bool GpuPoolEnabled() {
 
 uint32_t ImagePoolMb() {
 	static const uint32_t mb = [] {
-		const char* value = std::getenv("KYTY_IMAGE_POOL_MB");
+		const char* value = KYTY_ENV("KYTY_IMAGE_POOL_MB");
 		const auto  set   = value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
 		return set != 0 ? set : (GpuPoolEnabled() ? 4096u : 0u);
 	}();
@@ -220,7 +221,7 @@ std::array<bool, VK_MAX_MEMORY_TYPES>    g_buffer_pool_failed {};
 VmaPool BufferPoolFor(VmaAllocator allocator, const VkBufferCreateInfo& info,
                       const VmaAllocationCreateInfo& alloc_info) {
 	static const uint32_t mb = [] {
-		const char* value = std::getenv("KYTY_BUFFER_POOL_MB");
+		const char* value = KYTY_ENV("KYTY_BUFFER_POOL_MB");
 		const auto  set   = value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
 		return set != 0 ? set : (GpuPoolEnabled() ? 2048u : 0u);
 	}();
@@ -287,7 +288,7 @@ static void LogCommit(const char* when) {
 // (2026-10-20). On cards with 16 GB or less the card's budget is the smaller one anyway.
 static uint64_t VramTargetBytes() {
 	static const uint64_t target = [] {
-		const char* value = std::getenv("KYTY_VRAM_TARGET_MB");
+		const char* value = KYTY_ENV("KYTY_VRAM_TARGET_MB");
 		return (value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {0}) << 20u;
 	}();
 	return target;
@@ -342,7 +343,7 @@ uint64_t GraphicContext::MemoryShortfall() const {
 	// and glyph atlases lost letters. The limit is also dynamic on a system-managed page file. The
 	// start-up warning and the log lines remain; the video memory target is the pressure that counts.
 	static const uint64_t reserve = [] {
-		const char* value = std::getenv("KYTY_COMMIT_RESERVE_MB");
+		const char* value = KYTY_ENV("KYTY_COMMIT_RESERVE_MB");
 		return (value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {0}) << 20u;
 	}();
 	static std::atomic<int64_t>  next_ms {0};
@@ -545,11 +546,11 @@ namespace {
 // name an image destroyed at least that long ago.
 uint32_t FreeDelayMs(bool image) {
 	static const uint32_t ms = [] {
-		const char* value = std::getenv("KYTY_FREE_DELAY_MS");
+		const char* value = KYTY_ENV("KYTY_FREE_DELAY_MS");
 		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
 	}();
 	static const uint32_t images_ms = [] {
-		const char* value = std::getenv("KYTY_FREE_DELAY_IMAGES_MS");
+		const char* value = KYTY_ENV("KYTY_FREE_DELAY_IMAGES_MS");
 		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
 	}();
 	return image ? std::max(ms, images_ms) : ms;
@@ -558,7 +559,7 @@ uint32_t FreeDelayMs(bool image) {
 // quarantine never holds more than this; past it the oldest entries are freed before their time.
 uint64_t FreeKeepBytes() {
 	static const uint64_t bytes = [] {
-		const char* value = std::getenv("KYTY_FREE_KEEP_MB");
+		const char* value = KYTY_ENV("KYTY_FREE_KEEP_MB");
 		return (value != nullptr ? std::strtoull(value, nullptr, 10) : 3072ull) << 20u;
 	}();
 	return bytes;
@@ -578,7 +579,7 @@ struct Quarantined {
 // clear needs no ordering with guest work; its memory is not freed before the clear has executed.
 bool CanaryEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_FREE_CANARY");
+		const char* value = KYTY_ENV("KYTY_FREE_CANARY");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -926,7 +927,7 @@ void SetTexSparseDefault(uint32_t mode) {
 
 uint32_t TexSparseMode() {
 	static const int env = [] {
-		const char* value = std::getenv("KYTY_TEX_SPARSE");
+		const char* value = KYTY_ENV("KYTY_TEX_SPARSE");
 		if (value == nullptr || value[0] == '\0') {
 			return -1;
 		}
@@ -937,7 +938,7 @@ uint32_t TexSparseMode() {
 
 bool TexSparseVerify() {
 	static const bool verify = [] {
-		const char* value = std::getenv("KYTY_TEX_SPARSE_VERIFY");
+		const char* value = KYTY_ENV("KYTY_TEX_SPARSE_VERIFY");
 		return value != nullptr && value[0] == '1';
 	}();
 	return verify;
@@ -1080,7 +1081,7 @@ bool GraphicContext::BindSparseLevels(VulkanImage& image, SparseImageState& stat
 				result = queue.bindSparse(1, &bind_info, fence);
 			}
 			static const bool wait_here = [] {
-				const char* value = std::getenv("KYTY_TEX_SPARSE_WAIT");
+				const char* value = KYTY_ENV("KYTY_TEX_SPARSE_WAIT");
 				return value != nullptr && value[0] == '1';
 			}();
 			ok = result == vk::Result::eSuccess;

@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/cachedGetenv.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
@@ -82,10 +83,56 @@ uint32_t DescriptorElementPointer(EmitterState& state, uint32_t result_ptr_type,
 	if (variable_id == 0) {
 		ExitDescriptorBindingFailure(state, kind, resource, variable_name);
 	}
+	// w93: a shared callable reads its sampler and image indices from its shader record; one past
+	// the host set's capacity reads a descriptor that is not there (the RT device losses: a sampler
+	// load at GPU address 0 in a callable, after a generation with more call targets went live). The
+	// index is kept inside the fixed set's capacity. KYTY_RT_INDEX_CLAMP=0: as before.
+	// w98, KYTY_RT_SAMPLE_PROBE=sampler (a test): in a callable every sampler is the set's first.
+	if (kind == IR::DescriptorBindingKind::Samplers && state.program.rt_role == IR::RtRole::Callable &&
+	    RtSampleProbe() == 2u) {
+		array_index = ConstantU32(state, 0u);
+	}
+	static const bool clamp_index = [] {
+		const char* value = KYTY_ENV("KYTY_RT_INDEX_CLAMP");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (clamp_index && state.rt_relocate && state.program.bindings.rt_fixed) {
+		const auto* binding  = IR::FindBinding(state.program.bindings, kind);
+		const auto  count    = binding != nullptr ? static_cast<uint32_t>(binding->resources.size()) : 0u;
+		const auto  capacity = IR::RtFixedDescriptorCount(kind, count);
+		if (capacity != 0u) {
+			array_index = EmitGlsl<GLSLstd450UMin, IR::Type::U32>(state, array_index, ConstantU32(state, capacity - 1u));
+		}
+	}
 	const auto pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, result_ptr_type, pointer, variable_id,
 	                          array_index);
+	if (RtRecordNonUniform(state)) {
+		const bool storage = kind != IR::DescriptorBindingKind::Samplers &&
+		                     ImageResourceAt(state, resource).resource_class == IR::ImageResourceClass::Storage;
+		MarkRtNonUniform(state, pointer,
+		                 storage ? spv::CapabilityStorageImageArrayNonUniformIndexing
+		                         : spv::CapabilitySampledImageArrayNonUniformIndexing);
+	}
 	return pointer;
+}
+
+bool RtRecordNonUniform(const EmitterState& state) {
+	static const bool enabled = [] {
+		const char* value = KYTY_ENV("KYTY_RT_NONUNIFORM");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled && (state.rt_relocate || RtRaygenAlone(state));
+}
+
+void MarkRtNonUniform(EmitterState& state, uint32_t id, spv::Capability array_capability) {
+	if (!RtRecordNonUniform(state)) {
+		return;
+	}
+	state.builder.RequireExtension("SPV_EXT_descriptor_indexing");
+	state.builder.RequireCapability(spv::CapabilityShaderNonUniform);
+	state.builder.RequireCapability(array_capability);
+	state.builder.AddAnnotation(spv::OpDecorate, id, spv::DecorationNonUniform);
 }
 
 const ImageDimensionInfo& ImageDimensionInfoFor(ImageDimension dimension) {
@@ -182,6 +229,10 @@ uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mi
 	const auto image = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLoad, ImageType(state, ImageResourceAt(state, resource)),
 	                          image, pointer);
+	MarkRtNonUniform(state, image,
+	                 image_resource.resource_class == IR::ImageResourceClass::Storage
+	                     ? spv::CapabilityStorageImageArrayNonUniformIndexing
+	                     : spv::CapabilitySampledImageArrayNonUniformIndexing);
 	return image;
 }
 
@@ -208,6 +259,7 @@ uint32_t LoadSamplerDescriptor(EmitterState& state, uint32_t sampler) {
 	    IR::DescriptorBindingKind::Samplers, sampler, "sampler descriptor array was not emitted");
 	const auto sampler_id = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLoad, sampler_type, sampler_id, pointer);
+	MarkRtNonUniform(state, sampler_id, spv::CapabilitySampledImageArrayNonUniformIndexing);
 	return sampler_id;
 }
 
@@ -231,7 +283,7 @@ uint32_t MakeSampledImage(EmitterState& state, uint32_t resource, uint32_t sampl
 	// has bindless ones samples uniformly. KYTY_SAMPLED_NONUNIFORM_ANY=1 restores the old rule
 	// (NonUniform whenever any sampler of the program is bindless).
 	static const bool any_rule = [] {
-		const char* value = std::getenv("KYTY_SAMPLED_NONUNIFORM_ANY");
+		const char* value = KYTY_ENV("KYTY_SAMPLED_NONUNIFORM_ANY");
 		return value != nullptr && value[0] == '1';
 	}();
 	const bool bindless_sampler =
@@ -240,6 +292,9 @@ uint32_t MakeSampledImage(EmitterState& state, uint32_t resource, uint32_t sampl
 	             : state.bindless_sampler_slot != 0u;
 	if (array_index != 0u || image_resource.bindless || bindless_sampler) {
 		state.builder.AddAnnotation(spv::OpDecorate, sampled_image, spv::DecorationNonUniform);
+	} else {
+		// w87: a shared callable's image and sampler indices (RtRecordNonUniform).
+		MarkRtNonUniform(state, sampled_image, spv::CapabilitySampledImageArrayNonUniformIndexing);
 	}
 	return sampled_image;
 }
@@ -277,6 +332,10 @@ uint32_t LoadDynamicClassUintDescriptor(EmitterState& state, uint32_t resource) 
         *kind, resource, "dynamic-class uint image descriptor array was not emitted");
 	const auto loaded = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLoad, type, loaded, pointer);
+	MarkRtNonUniform(state, loaded,
+	                 image.resource_class == IR::ImageResourceClass::Storage
+	                     ? spv::CapabilityStorageImageArrayNonUniformIndexing
+	                     : spv::CapabilitySampledImageArrayNonUniformIndexing);
 	return loaded;
 }
 

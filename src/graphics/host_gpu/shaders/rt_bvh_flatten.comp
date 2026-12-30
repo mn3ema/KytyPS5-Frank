@@ -1,0 +1,461 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Hardware RT v2 (docs/hw_rt_plan.md, renderer/rtHwAccel.cpp): the game's Sony PSR_BVHL acceleration
+// structure, read where the game's shader reads it (guest addresses through the BDA page table).
+// One Vulkan BLAS per guest BLAS, kept across frames; each frame only the TLAS's instances are written.
+//
+// mode 0 (1 workgroup): walk the TLAS from its root; every leaf is an instance slot (ptr >> 3) whose
+//        flags pass the mask -> the instance list. Also finds the TLAS header (user-data table ->
+//        V# +0xf0 -> qword +0x430) and the instance table.
+// mode 2 (a thread per listed instance): its BLAS in the host's table -> a VkAccelerationStructure-
+//        InstanceKHR (object->world rows, custom index = slot, SBT offset = BLAS id); a BLAS the table
+//        does not have, or whose root bounds changed, goes on the wanted list.
+// mode 3 (a workgroup per job): count a BLAS's triangles.
+// mode 4 (a workgroup per job): write a BLAS's triangles (object space) and per-triangle (node, leaf).
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer PageTable { uint64_t entries[]; } page_table;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32s { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer RwU32s { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Floats { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Metas { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Jobs { uvec4 v[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t table;        // guest address of the RT shader's user-data table (s[12:13])
+    uint64_t work;         // work area (see the W_ constants)
+    uint64_t vertices;     // staging: 9 floats per triangle
+    uint64_t metas;        // uvec2 per triangle (node pointer, leaf flags|primitive)
+    uint64_t instances;    // VkAccelerationStructureInstanceKHR[max_instances]
+    uint64_t blas_table;   // the host's BLAS table: 8 uints per entry
+    uint64_t jobs;         // 2 uvec4 per job
+    uint     mode;
+    uint     instance_mask;
+    uint     max_queue;
+    uint     max_instances;
+    uint     table_mask;   // entries - 1 (a power of two)
+    uint     job_count;
+    uint     max_wanted;
+    uint     job_offset;   // modes 3 and 4: the first job of this dispatch
+} pc;
+
+// Work area words.
+const uint W_LISTED = 0u, W_MISSING = 2u, W_OVERFLOW = 3u, W_TLAS_INSTANCES = 5u, W_HEADER = 6u, W_TABLE = 8u,
+           W_WANTED = 10u, W_QUEUE = 16u;
+uint W_LOCKS()   { return W_QUEUE + pc.max_queue; }
+uint W_SLICES()  { return W_LOCKS() + 1024u; }
+uint W_WSET()    { return W_SLICES() + 1024u * 16384u; } // 8192 wanted keys (dedup)
+uint W_WLIST()   { return W_WSET() + 8192u; }            // max_wanted x 8 words
+uint W_COUNTS()  { return W_WLIST() + pc.max_wanted * 8u; } // a word per job (512)
+uint W_LIVE()    { return W_COUNTS() + 512u; }             // 32768 live BLAS keys
+
+const uint64_t kExtendedMemoryBase = 0x080000000000ul;
+const uint64_t kLowerAddressSize   = 1ul << 40;
+const uint     kPageBits           = 14u;
+const uint64_t kNumPages           = ((1ul << 40) + (512ul << 30)) >> 14;
+const uint     kTrapPageBytes      = 0x4000u;
+
+RwU32s Work() { return RwU32s(pc.work); }
+
+uint64_t DeviceAddress(uint64_t guest) {
+    const uint64_t packed = guest >= kExtendedMemoryBase ? guest - (kExtendedMemoryBase - kLowerAddressSize) : guest;
+    const uint64_t page   = packed >> kPageBits;
+    if (page >= kNumPages) {
+        return 0ul;
+    }
+    const uint64_t entry = page_table.entries[uint(page)];
+    if (entry == 0ul || uint(entry) < kTrapPageBytes || (uint(entry) & 3u) != 0u) {
+        return 0ul;
+    }
+    return entry + (guest & ((1ul << kPageBits) - 1ul));
+}
+
+bool Missing(uint64_t device) {
+    if (device == 0ul) {
+        atomicAdd(Work().v[W_MISSING], 1u);
+        return true;
+    }
+    return false;
+}
+
+uint ReadU32(uint64_t guest) {
+    const uint64_t d = DeviceAddress(guest);
+    return d == 0ul ? 0xffffffffu : U32s(d).v[0];
+}
+
+uint64_t ReadU64(uint64_t guest) {
+    const uint lo = ReadU32(guest), hi = ReadU32(guest + 4ul);
+    return lo == 0xffffffffu ? 0ul : (uint64_t(lo) | (uint64_t(hi) << 32));
+}
+
+uint64_t WorkU64(uint at) {
+    return uint64_t(Work().v[at]) | (uint64_t(Work().v[at + 1u]) << 32);
+}
+
+shared uint s_head, s_tail, s_slot;
+
+// ---- mode 0: the TLAS walk ----
+void WalkTlas() {
+    const uint lane = gl_LocalInvocationID.x;
+    if (lane == 0u) {
+        uint64_t header = 0ul, table = 0ul;
+        const uint v0 = ReadU32(pc.table + 0xf0ul), v1 = ReadU32(pc.table + 0xf4ul);
+        if (v0 != 0xffffffffu) {
+            header = ReadU64((uint64_t(v0) | (uint64_t(v1 & 0xffffu) << 32)) + 0x430ul);
+        }
+        if (header != 0ul) {
+            const uint64_t offset = ReadU64(header + 0x30ul);
+            table = offset == 0ul ? 0ul : header + offset;
+        }
+        Work().v[W_HEADER] = uint(header);
+        Work().v[W_HEADER + 1u] = uint(header >> 32);
+        Work().v[W_TABLE] = uint(table);
+        Work().v[W_TABLE + 1u] = uint(table >> 32);
+        s_head = 0u;
+        s_tail = 1u;
+    }
+    memoryBarrierBuffer();
+    memoryBarrierShared();
+    barrier();
+    const uint64_t header = WorkU64(W_HEADER), table = WorkU64(W_TABLE);
+    if (header == 0ul || table == 0ul) {
+        return;
+    }
+    const uint queue_half = pc.max_queue / 2u;
+    if (lane == 0u) {
+        Work().v[W_QUEUE + queue_half] = 37u; // the root (box32 at +0x100), as the shader's s10
+    }
+    memoryBarrierBuffer();
+    barrier();
+    while (true) {
+        const uint head = s_head, tail = s_tail;
+        if (head == tail) {
+            break;
+        }
+        // w37: a tree the game is rewriting (or memory it freed) can hold a cycle: stop, never hang.
+        if (tail > (1u << 21) || tail - head > queue_half) {
+            if (lane == 0u) {
+                atomicAdd(Work().v[W_OVERFLOW], 1u);
+            }
+            break;
+        }
+        barrier();
+        for (uint i = head + lane; i < tail; i += gl_WorkGroupSize.x) {
+            const uint p = Work().v[W_QUEUE + queue_half + (i % queue_half)];
+            const uint type = p & 7u;
+            if (type >= 4u && type <= 6u) {
+                const uint64_t d = DeviceAddress(header + (uint64_t(p & ~7u) << 3));
+                if (Missing(d)) {
+                    continue;
+                }
+                for (uint c = 0u; c < 4u; c++) {
+                    const uint child = U32s(d).v[c];
+                    if (child != 0xffffffffu) {
+                        const uint at = atomicAdd(s_tail, 1u);
+                        Work().v[W_QUEUE + queue_half + (at % queue_half)] = child;
+                    }
+                }
+            } else {
+                const uint slot = p >> 3;
+                const uint flags = ReadU32(table + uint64_t(slot) * 128ul + 60ul);
+                if ((flags & pc.instance_mask) != 0u) {
+                    const uint at = atomicAdd(Work().v[W_LISTED], 1u);
+                    if (at < queue_half && at < pc.max_instances) {
+                        Work().v[W_QUEUE + at] = slot;
+                    } else {
+                        atomicAdd(Work().v[W_OVERFLOW], 1u);
+                    }
+                }
+            }
+        }
+        memoryBarrierBuffer();
+        memoryBarrierShared();
+        barrier();
+        if (lane == 0u) {
+            s_head = tail;
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+}
+
+// ---- mode 2: the TLAS instances ----
+uint Mix(uint h, uint v) {
+    return (h ^ v) * 16777619u;
+}
+
+// w39: the BLASes this frame's TLAS uses (an open-addressed set of 32768 keys).
+bool LiveFind(uint key_lo, uint key_hi, bool insert) {
+    const uint h = (key_lo >> 8) ^ (key_hi * 0x9e3779b9u);
+    uint key = (key_lo >> 3) ^ (key_hi << 29);
+    key = key == 0u ? 1u : key;
+    for (uint probe = 0u; probe < 64u; probe++) {
+        const uint e = W_LIVE() + ((h + probe) & 32767u);
+        if (insert) {
+            const uint old = atomicCompSwap(Work().v[e], 0u, key);
+            if (old == 0u || old == key) {
+                return true;
+            }
+        } else {
+            const uint v = Work().v[e];
+            if (v == key) {
+                return true;
+            }
+            if (v == 0u) {
+                return false;
+            }
+        }
+    }
+    return insert ? false : true; // a full neighbourhood: assume live
+}
+
+void WriteInstance(uint index) {
+    const uint listed = min(Work().v[W_LISTED], min(pc.max_queue / 2u, pc.max_instances));
+    if (index >= listed) {
+        return;
+    }
+    const uint slot = Work().v[W_QUEUE + index];
+    const uint64_t d = DeviceAddress(WorkU64(W_TABLE) + uint64_t(slot) * 128ul);
+    if (Missing(d)) {
+        return;
+    }
+    const uint w12 = U32s(d).v[12], w13 = U32s(d).v[13], root = U32s(d).v[14];
+    const uint64_t blas = (uint64_t(w12) | (uint64_t(w13 & 0x3fffffu) << 32)) << 3;
+    if (blas == 0ul) {
+        return;
+    }
+    // The root box's bounds and pointer: a BLAS the game rebuilt (a skinned mesh) has new ones.
+    uint sig = Mix(2166136261u, root);
+    const uint64_t r = DeviceAddress(blas + (uint64_t(root & ~7u) << 3));
+    if (Missing(r)) {
+        return;
+    }
+    // w36: `topo` (the root's child pointers) changes when the game rebuilds the BLAS, not when it
+    // refits one (a skinned mesh): a BLAS whose topology changed is left out of the TLAS until it is
+    // rebuilt here, because its triangle node pointers (v27) would point at the new layout's nodes.
+    uint topo = sig;
+    // The BLAS header ("PSR_BVHL", sizes, offsets, counts): the same for a refit, different for
+    // another mesh built at the same address (the root's child pointers are offsets, often alike).
+    const uint64_t hd = DeviceAddress(blas);
+    if (Missing(hd) || U32s(hd).v[0] != 0x5f525350u || U32s(hd).v[1] != 0x4c485642u) {
+        return; // not a BLAS (being written, or freed)
+    }
+    for (uint k = 2u; k < 24u; k++) {
+        topo = Mix(topo, U32s(hd).v[k]);
+    }
+    for (uint k = 0u; k < 16u; k++) {
+        sig = Mix(sig, U32s(r).v[k]);
+        if (k < 4u) {
+            topo = Mix(topo, U32s(r).v[k]);
+        }
+    }
+    sig = Mix(sig, topo);
+    sig = sig == 0u ? 1u : sig;
+    topo = topo == 0u ? 1u : topo;
+    const uint key_lo = uint(blas), key_hi = uint(blas >> 32);
+    LiveFind(key_lo, key_hi, true);
+    const uint h = (key_lo >> 8) ^ (key_hi * 0x9e3779b9u);
+    bool found = false, stale = false;
+    uint as_lo = 0u, as_hi = 0u, blas_id = 0u;
+    RwU32s blas_table = RwU32s(pc.blas_table);
+    for (uint probe = 0u; probe < 64u; probe++) {
+        const uint e = ((h + probe) & pc.table_mask) * 8u;
+        const uint klo = blas_table.v[e], khi = blas_table.v[e + 1u];
+        if (klo == 0u && khi == 0u) {
+            break;
+        }
+        if (klo == key_lo && khi == key_hi) {
+            found = true;
+            as_lo = blas_table.v[e + 2u];
+            as_hi = blas_table.v[e + 3u];
+            blas_id = blas_table.v[e + 4u];
+            stale = blas_table.v[e + 5u] != sig;
+            found = blas_table.v[e + 6u] == topo;
+            break;
+        }
+    }
+    // w46: an instance whose object->world transform is not finite or not sane (|m| >= 1e5, a 3x3
+    // part beyond 1e3) would cover the world: every ray would enter it. Counted (word 15), left out.
+    bool place = found;
+    if (found) {
+        bool sane = true;
+        for (uint m = 0u; m < 12u; m++) {
+            const float x = uintBitsToFloat(U32s(d).v[16u + m]);
+            sane = sane && abs(x) < ((m % 4u) == 3u ? 1.0e5 : 1.0e3);
+        }
+        if (!sane) {
+            atomicAdd(Work().v[15], 1u);
+            place = false;
+        }
+    }
+    if (place) {
+        const uint k = atomicAdd(Work().v[W_TLAS_INSTANCES], 1u);
+        if (k < pc.max_instances) {
+            RwU32s inst = RwU32s(pc.instances + uint64_t(k) * 64ul);
+            for (uint m = 0u; m < 12u; m++) {
+                inst.v[m] = U32s(d).v[16u + m]; // object -> world, rows (VkTransformMatrixKHR)
+            }
+            inst.v[12] = (slot & 0xffffffu) | (0xffu << 24);
+            inst.v[13] = (blas_id & 0xffffffu) | ((0x1u | 0x4u) << 24); // cull off, force opaque
+            inst.v[14] = as_lo;
+            inst.v[15] = as_hi;
+        }
+    }
+    if (!found || stale) {
+        // Once per BLAS per frame on the wanted list (a small open-addressed set).
+        uint key = (key_lo >> 3) ^ (key_hi << 29);
+        key = key == 0u ? 1u : key;
+        for (uint probe = 0u; probe < 32u; probe++) {
+            const uint e = W_WSET() + ((h + probe) & 8191u);
+            const uint old = atomicCompSwap(Work().v[e], 0u, key);
+            if (old == 0u) {
+                const uint at = atomicAdd(Work().v[W_WANTED], 1u);
+                if (at < pc.max_wanted) {
+                    const uint o = W_WLIST() + at * 8u;
+                    Work().v[o] = key_lo;
+                    Work().v[o + 1u] = key_hi;
+                    Work().v[o + 2u] = root;
+                    Work().v[o + 3u] = sig;
+                    Work().v[o + 4u] = topo;
+                }
+                break;
+            }
+            if (old == key) {
+                break;
+            }
+        }
+    }
+}
+
+// ---- modes 3 and 4: one BLAS per workgroup ----
+shared uint64_t s_blas;
+
+void WalkBlas(uint group, bool write) {
+    const uint lane = gl_LocalInvocationID.x;
+    if (group >= pc.job_count) {
+        return;
+    }
+    const uint job = pc.job_offset + group;
+    const uvec4 a = Jobs(pc.jobs).v[job * 2u], b = Jobs(pc.jobs).v[job * 2u + 1u];
+    // a: BLAS address low, high, root, -; b: first triangle in the staging vertices, first meta, capacity, -
+    // w39: the job was asked for frames ago; walk it only if this frame's TLAS still uses it (memory the
+    // game freed since, during a level load, is not read). A skipped job counts 0.
+    if (!LiveFind(a.x, a.y, false)) {
+        return;
+    }
+    const uint kSlots = 1024u, slice = 16384u;
+    if (lane == 0u) {
+        s_blas = uint64_t(a.x) | (uint64_t(a.y) << 32);
+        uint k = gl_WorkGroupID.x % kSlots;
+        while (atomicCompSwap(Work().v[W_LOCKS() + k], 0u, 1u) != 0u) {
+            k = (k + 1u) % kSlots;
+        }
+        s_slot = k;
+        s_head = 0u;
+        s_tail = 1u;
+        Work().v[W_SLICES() + k * slice] = a.z;
+    }
+    memoryBarrierBuffer();
+    memoryBarrierShared();
+    barrier();
+    const uint base = W_SLICES() + s_slot * slice;
+    while (true) {
+        const uint head = s_head, tail = s_tail;
+        if (head == tail) {
+            break;
+        }
+        // w37: a BLAS the game is rewriting (or memory it freed) can hold a cycle: stop, never hang.
+        if (tail > (1u << 22) || tail - head > slice) {
+            if (lane == 0u) {
+                atomicAdd(Work().v[W_OVERFLOW], 1u);
+            }
+            break;
+        }
+        barrier();
+        for (uint i = head + lane; i < tail; i += gl_WorkGroupSize.x) {
+            const uint p = Work().v[base + (i % slice)];
+            const uint type = p & 7u;
+            if (type == 4u || type == 5u) {
+                const uint64_t n = DeviceAddress(s_blas + (uint64_t(p & ~7u) << 3));
+                if (Missing(n)) {
+                    continue;
+                }
+                for (uint c = 0u; c < 4u; c++) {
+                    const uint child = U32s(n).v[c];
+                    if (child != 0xffffffffu) {
+                        const uint at = atomicAdd(s_tail, 1u);
+                        Work().v[base + (at % slice)] = child;
+                    }
+                }
+            } else if (type < 4u) {
+                // A leaf reference: (triangle node pointer, flags|primitive) pairs at byte offset p & ~7.
+                for (uint k = 0u; k < 64u; k++) {
+                    const uint64_t e = DeviceAddress(s_blas + uint64_t(p & ~7u) + uint64_t(k) * 8ul);
+                    if (Missing(e)) {
+                        break;
+                    }
+                    const uint q = U32s(e).v[0], fl = U32s(e).v[1];
+                    const uint local = atomicAdd(Work().v[W_COUNTS() + job], 1u);
+                    if (write && local < b.z) {
+                        const uint64_t t = DeviceAddress(s_blas + (uint64_t(q & ~7u) << 3));
+                        const uint which = q & 3u;
+                        const uint mapping = which == 0u ? 0x210u : which == 1u ? 0x231u : which == 2u ? 0x432u : 0x042u;
+                        const uint out_index = b.x + local;
+                        // w45: a corner far outside any mesh (a misread node) would give the
+                        // instance a world-sized box every ray must enter: such a triangle is dropped.
+                        float c[9];
+                        bool bad = t == 0ul;
+                        for (uint v = 0u; v < 3u; v++) {
+                            const uint corner = (mapping >> (v * 4u)) & 0xfu;
+                            for (uint r = 0u; r < 3u; r++) {
+                                c[v * 3u + r] = t == 0ul ? 0.0 : uintBitsToFloat(U32s(t).v[corner * 3u + r]);
+                                bad = bad || !(abs(c[v * 3u + r]) < 1.0e5);
+                            }
+                        }
+                        if (bad && t != 0ul) {
+                            atomicAdd(Work().v[14], 1u);
+                        }
+                        for (uint v = 0u; v < 9u; v++) {
+                            {
+                                const uint r = 0u;
+                                Floats(pc.vertices).v[out_index * 9u + v] = bad ? uintBitsToFloat(0x7fc00000u) : c[v];
+                            }
+                        }
+                        Metas(pc.metas).v[b.y + local] = uvec2(q, fl);
+                    }
+                    if ((fl & 0x80000000u) != 0u) {
+                        break;
+                    }
+                }
+            }
+        }
+        memoryBarrierBuffer();
+        memoryBarrierShared();
+        barrier();
+        if (lane == 0u) {
+            s_head = tail;
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    if (lane == 0u) {
+        atomicExchange(Work().v[W_LOCKS() + s_slot], 0u);
+    }
+}
+
+void main() {
+    if (pc.mode == 0u) {
+        WalkTlas();
+    } else if (pc.mode == 2u) {
+        WriteInstance(gl_GlobalInvocationID.x);
+    } else if (pc.mode == 3u) {
+        WalkBlas(gl_WorkGroupID.x, false);
+    } else {
+        WalkBlas(gl_WorkGroupID.x, true);
+    }
+}

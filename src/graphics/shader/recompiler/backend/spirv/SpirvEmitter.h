@@ -67,6 +67,12 @@ bool GetDenormFlushToZero32();
 void SetRobustBufferAccess(bool supported);
 bool GetRobustBufferAccess();
 
+// w87: whether the device indexes storage-buffer descriptor arrays non-uniformly
+// (shaderStorageBufferArrayNonUniformIndexing); a callable's buffer index from its shader record
+// is NonUniform only then.
+void SetStorageBufferNonUniform(bool supported);
+bool GetStorageBufferNonUniform();
+
 // Why a mesh program cannot run in passes (ShaderMeshInputInfo::passes), or nullptr.
 [[nodiscard]] const char* MeshPassesUnsupported(const IR::Program& program);
 

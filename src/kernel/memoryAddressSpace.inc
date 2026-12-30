@@ -376,6 +376,13 @@ public:
 #endif
 	}
 
+	// [vaddr, vaddr + size) is exactly one view.
+	bool IsWholeView(uint64_t vaddr, uint64_t size) {
+		DiagLockGuard lock(m_mutex, __func__);
+		const auto    entry = m_maps.find(vaddr);
+		return entry != m_maps.end() && entry->second.vaddr == vaddr && entry->second.size == size;
+	}
+
 	bool Unmap(uint64_t vaddr, uint64_t size, bool* placeholder_preserved = nullptr) {
 		if (size == 0 || UINT64_MAX - vaddr < size) {
 			return false;
@@ -759,8 +766,22 @@ private:
 	}
 
 	static bool ApplyProtection(void* ptr, uint64_t size, VirtualMemory::Mode mode) {
-		DWORD old_protect = 0;
-		return VirtualProtect(ptr, size, GetProtect(mode), &old_protect) != 0;
+		DWORD      old_protect = 0;
+		const bool stats       = Common::ProtectStats::Enabled(); // v500
+		const auto begin = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+		const bool ok    = VirtualProtect(ptr, size, GetProtect(mode), &old_protect) != 0;
+		if (stats) {
+			Common::ProtectStats::g_calls.fetch_add(1, std::memory_order_relaxed);
+			Common::ProtectStats::g_bytes.fetch_add(size, std::memory_order_relaxed);
+			Common::ProtectStats::g_ns.fetch_add(
+			    static_cast<uint64_t>(
+			        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count()),
+			    std::memory_order_relaxed);
+			if (Common::ProtectStats::t_gpu_thread) {
+				Common::ProtectStats::g_calls_gpu_thread.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+		return ok;
 	}
 
 	static bool SplitPlaceholder(uint64_t vaddr, uint64_t size) {
@@ -994,7 +1015,15 @@ public:
 			return false;
 		}
 
+		const auto          wait_begin = CostNowNs();
 		DiagSharedLockGuard lock(m_mutex, __func__);
+		if (const auto waited = CostNowNs() - wait_begin; waited > 20000u) { // w247: held up by a map or an unmap
+			auto& floor = Common::FloorStats::Get();
+			Common::FloorStats::Add(floor.aspace_wait_ns, waited);
+			if (Common::ProtectStats::t_gpu_thread) {
+				Common::FloorStats::Add(floor.aspace_wait_gpu_ns, waited);
+			}
+		}
 		return ProtectMappedUnlocked(vaddr, size, mode);
 	}
 
@@ -1006,6 +1035,28 @@ public:
 		const bool replacing = ContainsMappedUnlocked(vaddr, size, MappingType::Backing);
 #else
 		constexpr bool replacing = false;
+		if (UnlockedViews()) {
+			// w247: Windows makes the view outside the lock. The range is in neither table meanwhile: nobody
+			// else can take it, and a protection change of it finds nothing to change, as before the map.
+			const bool consumed = ConsumeUnlocked(vaddr, size);
+			if (!consumed) {
+				if (failure_reason != nullptr) {
+					*failure_reason = GuestBackingStore::FailureReason::AddressRangeUnavailable;
+				}
+				return false;
+			}
+			const auto view_mode = VirtualMemory::IsExecute(mode) ? VirtualMemory::Mode::ExecuteReadWrite
+			                                                      : VirtualMemory::Mode::ReadWrite;
+			lock.Unlock();
+			const bool mapped = m_backing->MapFixed(vaddr, size, backing_offset, view_mode, failure_reason);
+			lock.Lock(__func__);
+			if (mapped) {
+				EXIT_IF(!AddMappedUnlocked(vaddr, size, MappingType::Backing));
+			} else {
+				AddFreeUnlocked(vaddr, size);
+			}
+			return mapped;
+		}
 #endif
 		if (!replacing && !ConsumeUnlocked(vaddr, size)) {
 			if (failure_reason != nullptr) {
@@ -1028,7 +1079,48 @@ public:
 		return false;
 	}
 
+	// KYTY_UNLOCKED_VIEWS=0: Windows maps and unmaps views inside the address-space lock, as before w247. An
+	// unmap takes 1-2 ms, the game unmaps 100 ranges and more in a row when it streams a scene, and every
+	// protection change of the GPU thread and of the game's threads waited for each of them.
+	static bool UnlockedViews() {
+		static const bool on = [] {
+			const char* value = KYTY_ENV("KYTY_UNLOCKED_VIEWS");
+			return value == nullptr || value[0] != '0';
+		}();
+		return on;
+	}
+
 	bool UnmapBacking(uint64_t vaddr, uint64_t size) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		if (UnlockedViews()) {
+			// Only a view that goes as a whole: a part of one takes the neighbours away for a moment, and a
+			// thread that touches them has to wait on the lock.
+			bool whole = false;
+			{
+				DiagLockGuard lock(m_mutex, __func__);
+				const auto    region = m_mapped.find(vaddr);
+				whole = region != m_mapped.end() && region->second.size == size &&
+				        region->second.type == MappingType::Backing && m_backing->IsWholeView(vaddr, size);
+				if (whole) {
+					m_mapped.erase(region);
+				}
+			}
+			if (whole) {
+				bool       preserved = false;
+				const bool gone      = m_backing->Unmap(vaddr, size, &preserved) && preserved;
+				{
+					DiagLockGuard lock(m_mutex, __func__);
+					if (gone) {
+						AddFreeUnlocked(vaddr, size);
+					} else {
+						EXIT_IF(!AddMappedUnlocked(vaddr, size, MappingType::Backing));
+					}
+				}
+				ResyncRemappedViews();
+				return gone;
+			}
+		}
+#endif
 		bool unmapped = false;
 		{
 			DiagLockGuard lock(m_mutex, __func__);

@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/fsr3FrameGen.h"
+#include "common/cachedGetenv.h"
 
 #include "common/proConfig.h"
 #include "common/emulatorConfig.h"
@@ -397,7 +398,7 @@ bool Requested() {
 	// switched off at start (F8 turns it on while playing; KYTY_FSR3_FG=1 starts with it on). In Pro
 	// mode it still needs KYTY_FSR3_FG=1 and takes PSSR's inputs (FSR 3.1 upscaling PSSR).
 	static const bool requested = [] {
-		const char* value = std::getenv("KYTY_FSR3_FG");
+		const char* value = KYTY_ENV("KYTY_FSR3_FG");
 		if (value != nullptr && std::string_view(value) == "0") {
 			return false;
 		}
@@ -407,7 +408,7 @@ bool Requested() {
 		if (value == nullptr || std::string_view(value) != "1") {
 			return false;
 		}
-		const char* fsr = std::getenv("KYTY_FSR3"); // fsr3.cpp's switch: 0 is linear PSSR, no frames to generate from
+		const char* fsr = KYTY_ENV("KYTY_FSR3"); // fsr3.cpp's switch: 0 is linear PSSR, no frames to generate from
 		// The built-in FSR 3.1 only: DLSS, linear PSSR and AMD's DLLs (--fsr-folder) give it no frames.
 		const bool built_in = Config::GetPssrUpscaler() == Config::PssrUpscaler::FSR && Config::GetFsrFolder().empty();
 		return built_in && (fsr == nullptr || std::string_view(fsr) != "0");
@@ -522,7 +523,7 @@ bool Active() {
 namespace {
 std::atomic<bool>& Switch() {
 	static std::atomic<bool> on = [] {
-		const char* value = std::getenv("KYTY_FSR3_FG");
+		const char* value = KYTY_ENV("KYTY_FSR3_FG");
 		return value != nullptr && std::string_view(value) == "1";
 	}();
 	return on;

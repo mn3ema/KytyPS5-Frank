@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_COMMON_FPSLOG_H_
 
 #include <cstdlib>
+#include "common/cachedGetenv.h"
 #include "common/fpsLog.h"
 #include <cstring>
 
@@ -14,8 +15,8 @@ namespace Common {
 // value (the recompiler names it), and a benchmark should use the same cache either way.
 inline bool FpsLogDiagnostics() {
 	static const bool enabled = [] {
-		const char* only = std::getenv("KYTY_FPS_ONLY");
-		return std::getenv("KYTY_FPS_LOG") != nullptr &&
+		const char* only = KYTY_ENV("KYTY_FPS_ONLY");
+		return KYTY_ENV("KYTY_FPS_LOG") != nullptr &&
 		       !(only != nullptr && std::strcmp(only, "0") != 0);
 	}();
 	return enabled;

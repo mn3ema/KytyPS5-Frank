@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGEINFO_H_
 
 #include "common/assert.h"
+#include "common/cachedGetenv.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/host_gpu/regionDefinitions.h"
@@ -459,7 +460,7 @@ inline constexpr std::array<VideoOutFormatPolicy, 12> VIDEO_OUT_FORMAT_POLICIES 
 // ribbons and bands over the nebula. Our decoder had only the 8-bit and 10-10-10-2 formats.
 [[nodiscard]] inline bool ClearRegisterWideEnabled() {
 	static const bool enabled = [] {
-		const auto* value = std::getenv("KYTY_CLEAR_REGISTER_WIDE");
+		const auto* value = KYTY_ENV("KYTY_CLEAR_REGISTER_WIDE");
 		return value == nullptr || value[0] == '\0' || value[0] != '0';
 	}();
 	return enabled;

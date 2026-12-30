@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_QUEUESHARE_H_
 
 #include <cstdint>
+#include "common/cachedGetenv.h"
 #include <cstdlib>
 
 // KYTY_QUEUE_STATS, [queue-share] (v445m, counters only; docs/async_compute_thread_design_20261120.md,
@@ -22,8 +23,8 @@ namespace Libs::Graphics::QueueShare {
 
 inline bool Enabled() noexcept {
 	static const bool enabled = [] {
-		const char* every = std::getenv("KYTY_QUEUE_SHARE_EVERY");
-		return std::getenv("KYTY_QUEUE_STATS") != nullptr && !(every != nullptr && every[0] == '0' && every[1] == '\0');
+		const char* every = KYTY_ENV("KYTY_QUEUE_SHARE_EVERY");
+		return KYTY_ENV("KYTY_QUEUE_STATS") != nullptr && !(every != nullptr && every[0] == '0' && every[1] == '\0');
 	}();
 	return enabled;
 }

@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/ir/passes/SrtNative.h"
+#include "common/cachedGetenv.h"
 
 #include "common/assert.h"
 #include "common/config.h"
@@ -107,7 +108,7 @@ struct SrtNativeHelpers {
 			*result = 0;
 			return true;
 		}
-		if (static const bool debug_miss = std::getenv("KYTY_DEBUG_FILL_MISS") != nullptr;
+		if (static const bool debug_miss = KYTY_ENV("KYTY_DEBUG_FILL_MISS") != nullptr;
 		    debug_miss && !SrtEvaluatingCondition() && walker.m_runtime.gpu_written != nullptr &&
 		    walker.m_runtime.gpu_written(address, sizeof(uint32_t))) {
 			static std::mutex                   seen_mutex;

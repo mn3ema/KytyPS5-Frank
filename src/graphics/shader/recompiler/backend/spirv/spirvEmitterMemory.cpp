@@ -1,10 +1,14 @@
 #include "graphics/host_gpu/renderer/cache/bufferCachePages.h"
+#include "common/cachedGetenv.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 
+#include <span>
+#include <vector>
 #include <algorithm>
 #include <bit>
+#include <tuple>
 #include <utility>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
@@ -206,9 +210,86 @@ void RecordBdaFault(EmitterState& state, uint32_t page) {
 // sees the new value (the G6 device losses, 11-09: one ~3 KB block spinning at the gameplay load).
 uint32_t LoadBdaDword(ValueEmitContext& ctx, uint32_t address, bool coherent = false) {
 	auto&      state   = ctx.state;
+	if (state.rt_load_guard != 0) {
+		address = Select(state, TypeScalarU64(state), state.rt_load_guard, address, ConstantDeviceAddress(state, 0));
+	}
+	// w160, KYTY_RT_SLIM=1: the lookup in as few instructions as it needs. The material callables have some 324
+	// of them each, half of their code, and the reflections wait for instructions more than for anything else.
+	// Entry 0 (page 0) is never set, so an address outside the table, sent there, is "not there" by itself:
+	// one test decides, where get_bda_pointer and its caller made four.
+	if (state.rt_slim_page_variable != 0) {
+		const auto u64 = TypeScalarU64(state), u32 = TypeU32(state), boolean = TypeBool(state);
+		const auto extended = Binary(state, spv::OpUGreaterThanEqual, boolean, address,
+		                             ConstantDeviceAddress(state, BufferCachePages::kExtendedMemoryBase));
+		const auto packed = Select(state, u64, extended,
+		                           Binary(state, spv::OpISub, u64, address,
+		                                  ConstantDeviceAddress(state, BufferCachePages::kExtendedMemoryBase -
+		                                                                   BufferCachePages::kLowerAddressSize)),
+		                           address);
+		const auto page64 = Binary(state, spv::OpShiftRightLogical, u64, packed,
+		                           ConstantDeviceAddress(state, BufferCachePages::kPageBits));
+		const auto page = Select(state, u32,
+		                         Binary(state, spv::OpULessThan, boolean, page64,
+		                                ConstantDeviceAddress(state, BufferCachePages::kNumPages)),
+		                         Unary(state, spv::OpUConvert, u32, page64), ConstantU32(state, 0));
+		const auto entry_pointer = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state, 64), entry_pointer,
+		                          state.bda_pagetable_variable, ConstantU32(state, 0), page);
+		const auto entry = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, u64, entry, entry_pointer);
+		const auto missing = Binary(state, spv::OpIEqual, boolean, entry, ConstantDeviceAddress(state, 0));
+		const auto before  = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, u32, before, state.rt_slim_page_variable);
+		state.builder.AddFunction(spv::OpStore, state.rt_slim_page_variable,
+		                          EmitUMax32(state, before, Select(state, u32, missing, page, ConstantU32(state, 0))));
+		const auto slim_dword = state.program.bindings.dispatch_thread_dword;
+		const auto table = Binary(state, spv::OpBitwiseOr, u64,
+		                          Unary(state, spv::OpUConvert, u64, EmitShaderDataDwordLoad(state, slim_dword + 3u)),
+		                          Binary(state, spv::OpShiftLeftLogical, u64,
+		                                 Unary(state, spv::OpUConvert, u64, EmitShaderDataDwordLoad(state, slim_dword + 4u)),
+		                                 ConstantDeviceAddress(state, 32)));
+		const auto host = Binary(state, spv::OpIAdd, u64, entry,
+		                         Binary(state, spv::OpBitwiseAnd, u64, address,
+		                                ConstantDeviceAddress(state, BufferCachePages::kPageSize - 1)));
+		const auto pointer = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state),
+		                           Select(state, u64, missing, table, host));
+		const auto value = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, u32, value, pointer,
+		                          coherent ? (spv::MemoryAccessAlignedMask | spv::MemoryAccessVolatileMask)
+		                                   : spv::MemoryAccessAlignedMask,
+		                          static_cast<uint32_t>(sizeof(uint32_t)));
+		if (coherent && GetCoherentLoadAcquire()) {
+			EmitAtomicMemoryBarrier(state, IR::ResourceKind::Buffer);
+		}
+		return Select(state, u32, missing, ConstantU32(state, 0), value);
+	}
 	const auto bda     = GetBdaPointer(state, address);
 	const auto present =
 	    Binary(state, spv::OpINotEqual, TypeBool(state), bda, ConstantDeviceAddress(state, 0));
+	// w103: in a callable split's modules a page that is not there is read at the split's own target
+	// table instead (a host buffer, always there) and the value dropped, without a branch. A hit shader
+	// has ~400 of these branches, and three device losses (Mac, 12-19 03:42, 04:16, 04:43) ended with one
+	// or two warps waiting for ever at the same one of them (callable a12a8c4a, rcall.10000.spv:26892).
+	const auto table_dword = state.program.bindings.dispatch_thread_dword;
+	if (RtBranchlessLoads(state)) {
+		const auto u64   = TypeScalarU64(state);
+		const auto table = Binary(state, spv::OpBitwiseOr, u64,
+		                          Unary(state, spv::OpUConvert, u64, EmitShaderDataDwordLoad(state, table_dword + 3u)),
+		                          Binary(state, spv::OpShiftLeftLogical, u64,
+		                                 Unary(state, spv::OpUConvert, u64, EmitShaderDataDwordLoad(state, table_dword + 4u)),
+		                                 ConstantDeviceAddress(state, 32)));
+		const auto pointer = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state),
+		                           Select(state, u64, present, bda, table));
+		const auto value = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer,
+		                          coherent ? (spv::MemoryAccessAlignedMask | spv::MemoryAccessVolatileMask)
+		                                   : spv::MemoryAccessAlignedMask,
+		                          static_cast<uint32_t>(sizeof(uint32_t)));
+		if (coherent && GetCoherentLoadAcquire()) {
+			EmitAtomicMemoryBarrier(state, IR::ResourceKind::Buffer);
+		}
+		return Select(state, TypeU32(state), present, value, ConstantU32(state, 0));
+	}
 	return EmitValueOrZeroIfCondition(state, present, [&]() {
 		const auto pointer = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer,
@@ -227,9 +308,25 @@ uint32_t LoadBdaDword(ValueEmitContext& ctx, uint32_t address, bool coherent = f
 	});
 }
 
+// A DWORD store by guest device address (a raw store through a V# the GPU computed); pages
+// without a table entry drop it, as loads read zero from them.
+void StoreBdaDword(ValueEmitContext& ctx, uint32_t address, uint32_t data) {
+	auto&      state   = ctx.state;
+	const auto bda     = GetBdaPointer(state, address);
+	const auto present =
+	    Binary(state, spv::OpINotEqual, TypeBool(state), bda, ConstantDeviceAddress(state, 0));
+	EmitIfCondition(state, present, [&]() {
+		const auto pointer = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer,
+		                          bda);
+		state.builder.AddFunction(spv::OpStore, pointer, data, spv::MemoryAccessAlignedMask,
+		                          static_cast<uint32_t>(sizeof(uint32_t)));
+	});
+}
+
 uint32_t LoadBda(ValueEmitContext& ctx, uint32_t address, uint32_t active, uint32_t bits) {
 	auto& state = ctx.state;
-	return EmitValueOrZeroIfCondition(state, active, [&]() {
+	return EmitLoadOrZeroIfCondition(state, active, [&]() {
 		const auto aligned = Binary(state, spv::OpBitwiseAnd, TypeScalarU64(state), address,
 		                            ConstantDeviceAddress(state, ~uint64_t {3}));
 		const auto first   = LoadBdaDword(ctx, aligned);
@@ -240,7 +337,7 @@ uint32_t LoadBda(ValueEmitContext& ctx, uint32_t address, uint32_t active, uint3
 		    bits == 8u ? ConstantBool(state, false)
 		               : Binary(state, bits == 16u ? spv::OpUGreaterThan : spv::OpINotEqual,
 		                        TypeBool(state), byte, ConstantU32(state, bits == 16u ? 2u : 0u));
-		const auto second = EmitValueOrZeroIfCondition(state, crosses, [&]() {
+		const auto second = EmitLoadOrZeroIfCondition(state, crosses, [&]() {
 			return LoadBdaDword(ctx, Binary(state, spv::OpIAdd, TypeScalarU64(state), aligned,
 			                                ConstantDeviceAddress(state, sizeof(uint32_t))));
 		});
@@ -758,6 +855,73 @@ uint32_t FormattedOutOfBoundsValue(ValueEmitContext& ctx, const IR::MemoryInfo& 
 	return ConstructU32Composite(ctx.state, components, values);
 }
 
+// D16 formatted loads (BUFFER_LOAD_FORMAT_D16_*): the format's components, converted as for a
+// 32-bit load, pack two per DWORD: floating and normalized formats as f16, integer formats
+// clamped to 16 bits. `unpacked` holds mem.component_count values.
+uint32_t PackD16Components(ValueEmitContext& ctx, const IR::MemoryInfo& mem,
+                           const Format::BufferFormatInfo& info, uint32_t unpacked, uint32_t words) {
+	auto&      state   = ctx.state;
+	const auto count   = mem.component_count;
+	const bool integer = info.type == Format::ComponentType::Uint ||
+	                     info.type == Format::ComponentType::Sint;
+	const auto scalar = [&](uint32_t component) {
+		if (component >= count) return ConstantU32(state, 0u);
+		auto result = unpacked;
+		if (count != 1u) {
+			result = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), result, unpacked,
+			                          component);
+		}
+		if (info.type == Format::ComponentType::Uint) {
+			return EmitUMin32(state, result, ConstantU32(state, 0xffffu));
+		}
+		if (info.type == Format::ComponentType::Sint) {
+			return EmitSMin32(state, EmitSMax32(state, result, ConstantU32(state, 0xffff8000u)),
+			                  ConstantU32(state, 0x7fffu));
+		}
+		return result;
+	};
+	std::array<uint32_t, 4> packed {};
+	for (uint32_t word = 0; word < words; word++) {
+		const auto low  = scalar(word * 2u);
+		const auto high = scalar(word * 2u + 1u);
+		if (integer) {
+			packed[word] = Binary(
+			    state, spv::OpBitwiseOr, TypeU32(state),
+			    Binary(state, spv::OpBitwiseAnd, TypeU32(state), low, ConstantU32(state, 0xffffu)),
+			    Binary(state, spv::OpShiftLeftLogical, TypeU32(state), high, ConstantU32(state, 16u)));
+		} else {
+			packed[word] = EmitPackHalf2x16(
+			    state, EmitCompositeConstructF32x2(state, EmitBitCastF32U32(state, low),
+			                                       EmitBitCastF32U32(state, high)));
+		}
+	}
+	return ConstructU32Composite(state, words, packed);
+}
+
+// The f16 or 16-bit integer half of a D16 store component, widened to what a 32-bit formatted
+// store takes.
+uint32_t WidenD16StoreComponent(ValueEmitContext& ctx, const Format::BufferFormatInfo& info,
+                                uint32_t half) {
+	auto& state = ctx.state;
+	if (info.type == Format::ComponentType::Uint) {
+		return EmitBitFieldUExtract(state, half, ConstantU32(state, 0), ConstantU32(state, 16));
+	}
+	if (info.type == Format::ComponentType::Sint) {
+		const auto extracted = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpBitFieldSExtract, TypeI32(state), extracted,
+		                          Unary(state, spv::OpBitcast, TypeI32(state), half),
+		                          ConstantU32(state, 0), ConstantU32(state, 16));
+		return Unary(state, spv::OpBitcast, TypeU32(state), extracted);
+	}
+	const auto unpacked = state.builder.AllocateId();
+	const auto value    = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpExtInst, TypeF32Vector(state, 2), unpacked, GlslStd450(state),
+	                          GLSLstd450UnpackHalf2x16, half);
+	state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), value, unpacked, 0u);
+	return Unary(state, spv::OpBitcast, TypeU32(state), value);
+}
+
 uint32_t FormattedLoad(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem) {
 	return EmitValueOrZeroIfCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
 		const auto resource = PrepareMemoryResourceAccess(ctx.state, mem);
@@ -766,6 +930,19 @@ uint32_t FormattedLoad(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 			return LoadWordPrepared(ctx, inst, RebaseRawComponent(mem, 0u), resource);
 		}
 		const auto plan = PrepareFormattedMemory(ctx, inst, mem, resource, info);
+		if (mem.data_bits == 16u) {
+			const auto count    = mem.component_count;
+			const auto unpacked = EmitValueOrDefaultIfCondition(
+			    ctx.state, plan.in_bounds, TypeU32Composite(ctx.state, count),
+			    FormattedOutOfBoundsValue(ctx, mem, plan, count), [&]() {
+				    std::array<uint32_t, 4> values {};
+				    for (uint32_t component = 0; component < count; component++) {
+					    values[component] = LoadFormattedInBounds(ctx, mem, plan, component);
+				    }
+				    return ConstructU32Composite(ctx.state, count, values);
+			    });
+			return PackD16Components(ctx, mem, info, unpacked, 1u);
+		}
 		return EmitValueOrDefaultIfCondition(
 		    ctx.state, plan.in_bounds, TypeU32(ctx.state),
 		    FormattedOutOfBoundsValue(ctx, mem, plan, 1u),
@@ -815,18 +992,29 @@ void StoreFormattedPrepared(ValueEmitContext& ctx, const IR::Inst& inst,
                              const IR::MemoryInfo& mem, const MemoryResourceAccess& resource,
                              const Format::BufferFormatInfo& info, uint32_t data,
                              uint32_t components) {
-	// RDNA2 formatted stores transfer the entire format, zero-filling missing VGPRs.
-	const auto plan = PrepareFormattedMemory(ctx, inst, mem, resource, info);
+	// RDNA2 formatted stores transfer the entire format, zero-filling missing VGPRs. D16 stores
+	// carry two components per DWORD.
+	const bool d16   = mem.data_bits == 16u;
+	const auto count = d16 ? mem.component_count : components;
+	const auto plan  = PrepareFormattedMemory(ctx, inst, mem, resource, info);
 	EmitIfCondition(ctx.state, plan.in_bounds, [&]() {
 		auto packed = ConstantU32(ctx.state, 0);
 		for (uint32_t component = 0; component < info.component_count; component++) {
 			auto value = ConstantU32(ctx.state, 0);
-			if (component < components) {
+			if (component < count) {
+				const auto word = d16 ? component / 2u : component;
 				value = data;
 				if (components != 1u) {
 					value = ctx.state.builder.AllocateId();
 					ctx.state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(ctx.state),
-					                              value, data, component);
+					                              value, data, word);
+				}
+				if (d16) {
+					if ((component & 1u) != 0u) {
+						value = Binary(ctx.state, spv::OpShiftRightLogical, TypeU32(ctx.state), value,
+						               ConstantU32(ctx.state, 16u));
+					}
+					value = WidenD16StoreComponent(ctx, info, value);
 				}
 			}
 			value = EncodeFormattedStoreComponent(ctx, info, component, value);
@@ -893,7 +1081,7 @@ uint32_t LoadIndirectScalarBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto non_null = Binary(state, spv::OpINotEqual, TypeBool(state),
 	                             Binary(state, spv::OpBitwiseOr, TypeU32(state), base_low, base_high),
 	                             ConstantU32(state, 0));
-	return EmitValueOrZeroIfCondition(
+	return EmitLoadOrZeroIfCondition(
 	    state,
 	    AndCondition(state, non_null,
 	                 Binary(state, spv::OpULessThanEqual, TypeBool(state), end, size)),
@@ -965,16 +1153,16 @@ IndirectBufferAccess PrepareIndirectBuffer(ValueEmitContext& ctx, const IR::Inst
 	};
 }
 
-uint32_t IndirectBufferInBounds(EmitterState& state, const IndirectBufferAccess& buffer,
-                                uint32_t displacement, uint32_t bytes, bool formatted) {
+uint32_t IndirectBufferInBoundsOf(EmitterState& state, const IndirectBufferAccess& buffer,
+                                  uint32_t displacement, uint32_t bytes_value, bool formatted) {
 	const auto offset = displacement == 0u ? buffer.offset : Binary(
 	    state, spv::OpIAdd, TypeU32(state), buffer.offset, ConstantU32(state, displacement));
 	const auto has_payload = [&](uint32_t size) {
 		return AndCondition(
 		    state, Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), size,
-		                  ConstantU32(state, bytes)),
+		                  bytes_value),
 		    Binary(state, spv::OpULessThanEqual, TypeBool(state), offset,
-		           Binary(state, spv::OpISub, TypeU32(state), size, ConstantU32(state, bytes))));
+		           Binary(state, spv::OpISub, TypeU32(state), size, bytes_value)));
 	};
 	const auto structured = AndCondition(
 	    state, buffer.index_in_bounds,
@@ -1001,6 +1189,11 @@ uint32_t IndirectBufferInBounds(EmitterState& state, const IndirectBufferAccess&
 	return in_bounds;
 }
 
+uint32_t IndirectBufferInBounds(EmitterState& state, const IndirectBufferAccess& buffer,
+                                uint32_t displacement, uint32_t bytes, bool formatted) {
+	return IndirectBufferInBoundsOf(state, buffer, displacement, ConstantU32(state, bytes), formatted);
+}
+
 // An 8- or 16-bit raw load through a GPU-selected descriptor: the DWORD that holds the address
 // (and the next one when the value crosses into it), shifted and masked. The IR widens the result
 // (sign extension included) after the load, as for host bindings.
@@ -1017,9 +1210,9 @@ uint32_t LoadIndirectSubword(ValueEmitContext& ctx, const IndirectBufferAccess& 
 	                             ConstantU32(state, 3));
 	const auto shift = Binary(state, spv::OpShiftLeftLogical, TypeU32(state), low_bits, ConstantU32(state, 3));
 	const auto crosses = Binary(state, spv::OpUGreaterThan, TypeBool(state), low_bits, ConstantU32(state, 4u - bytes));
-	const auto low = EmitValueOrZeroIfCondition(state, in_bounds,
+	const auto low = EmitLoadOrZeroIfCondition(state, in_bounds,
 	                                            [&]() { return LoadBdaDword(ctx, aligned, coherent); });
-	const auto high = EmitValueOrZeroIfCondition(state, AndCondition(state, in_bounds, crosses), [&]() {
+	const auto high = EmitLoadOrZeroIfCondition(state, AndCondition(state, in_bounds, crosses), [&]() {
 		return LoadBdaDword(ctx, Binary(state, spv::OpIAdd, TypeScalarU64(state), aligned,
 		                                ConstantDeviceAddress(state, 4u)),
 		                    coherent);
@@ -1053,7 +1246,7 @@ uint32_t LoadIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_
 		const auto address = component == 0u ? base : Binary(
 		    state, spv::OpIAdd, TypeScalarU64(state), base,
 		    ConstantDeviceAddress(state, component * 4u));
-		values[component] = EmitValueOrZeroIfCondition(
+		values[component] = EmitLoadOrZeroIfCondition(
 		    state, AndCondition(state, valid_format,
 		                        IndirectBufferInBounds(state, buffer, component * 4u, 4u, false)),
 		    [&]() { return LoadBdaDword(ctx, address, coherent); });
@@ -1077,7 +1270,7 @@ static uint32_t IndirectFormattedSwitch(ValueEmitContext& ctx, const IndirectBuf
 		        state, TypeU32(state),
 		        Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 1)),
 		        FormattedConstant(ctx, info, FormattedSourceKind::One), ConstantU32(state, 0));
-		    return EmitValueOrDefaultIfCondition(
+		    return EmitLoadIfCondition(
 		        state, Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), selector,
 		                      ConstantU32(state, 4)),
 		        TypeU32(state), constant, [&]() {
@@ -1108,13 +1301,152 @@ static uint32_t IndirectFormattedSwitch(ValueEmitContext& ctx, const IndirectBuf
 	    });
 }
 
+// A constant table read with selects only: the entry `index` (a value) of `table`, 0 past its end.
+static uint32_t SelectTable(EmitterState& state, uint32_t index, std::span<const uint32_t> table) {
+	std::vector<uint32_t> level;
+	for (const auto value: table) {
+		level.push_back(ConstantU32(state, value));
+	}
+	const auto zero = ConstantU32(state, 0u);
+	uint32_t   bit  = 0;
+	while (level.size() > 1u) {
+		const auto set = Binary(state, spv::OpINotEqual, TypeBool(state),
+		                        Binary(state, spv::OpBitwiseAnd, TypeU32(state), index, ConstantU32(state, 1u << bit)), zero);
+		std::vector<uint32_t> next;
+		for (size_t i = 0; i < level.size(); i += 2u) {
+			const auto high = i + 1u < level.size() ? level[i + 1u] : zero;
+			next.push_back(high == level[i] ? high : Select(state, TypeU32(state), set, high, level[i]));
+		}
+		level = std::move(next);
+		bit++;
+	}
+	return Select(state, TypeU32(state),
+	              Binary(state, spv::OpULessThan, TypeBool(state), index, ConstantU32(state, static_cast<uint32_t>(table.size()))),
+	              level[0], zero);
+}
+
+// w107 (KYTY_RT_FORMAT_DIRECT, default on), a callable split's modules: IndirectFormattedSwitch's value
+// without its switch, its function and its ~80 sets of loads. Every component of every format lies in
+// one dword (the base is aligned to min(4, size)), so one load, a bit-field extract and the seven
+// conversions, chosen by selects, give it. The function was the one call left in a callable.
+static bool IndirectFormattedDirect(const EmitterState& state) {
+	static const bool on = [] {
+		const char* value = KYTY_ENV("KYTY_RT_FORMAT_DIRECT");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on && RtBranchlessLoads(state);
+}
+
+static uint32_t IndirectFormattedLoad(ValueEmitContext& ctx, const IndirectBufferAccess& buffer, uint32_t selector) {
+	auto&      state = ctx.state;
+	const auto u32 = TypeU32(state), i32 = TypeI32(state), f32 = TypeF32(state), b = TypeBool(state);
+	const auto u64 = TypeScalarU64(state);
+	const auto c   = [&](uint32_t value) { return ConstantU32(state, value); };
+	const auto op  = [&](spv::Op code, uint32_t x, uint32_t y) { return Binary(state, code, u32, x, y); };
+	const auto is  = [&](uint32_t x, uint32_t value) { return Binary(state, spv::OpIEqual, b, x, c(value)); };
+	// Per format: layout | type << 4, four formats to a word.
+	static const std::vector<uint32_t> formats = [] {
+		std::vector<uint32_t> words(32u, 0u);
+		for (uint32_t format = 0; format < 128u; format++) {
+			const auto info = Format::GetFormatInfo(static_cast<Prospero::BufferFormat>(format));
+			const uint32_t entry =
+			    Format::kBufferLayouts.id[format] == 0u
+			        ? 0u
+			        : Format::kBufferLayouts.id[format] | (static_cast<uint32_t>(info.type) << 4u);
+			words[format / 4u] |= entry << ((format % 4u) * 8u);
+		}
+		while (words.size() > 1u && words.back() == 0u) {
+			words.pop_back();
+		}
+		return words;
+	}();
+	// Per layout: the components' widths and bit offsets (8 bits each), and byte size | count << 8.
+	static const auto layouts = [] {
+		std::array<std::vector<uint32_t>, 3> words;
+		for (uint32_t id = 0; id <= Format::kBufferLayouts.count; id++) {
+			const auto& info = Format::kBufferLayouts.info[id];
+			uint32_t    bits = 0, offsets = 0;
+			for (uint32_t i = 0; i < 4u; i++) {
+				bits |= info.component_bits[i] << (i * 8u);
+				offsets |= info.component_bit_offset[i] << (i * 8u);
+			}
+			words[0].push_back(bits);
+			words[1].push_back(offsets);
+			words[2].push_back(info.byte_size | (info.component_count << 8u));
+		}
+		return words;
+	}();
+	const auto byte_of = [&](uint32_t word, uint32_t index) {
+		return op(spv::OpBitwiseAnd, op(spv::OpShiftRightLogical, word, op(spv::OpShiftLeftLogical, index, c(3u))), c(0xffu));
+	};
+	const auto entry  = byte_of(SelectTable(state, op(spv::OpShiftRightLogical, buffer.format, c(2u)), formats),
+	                            op(spv::OpBitwiseAnd, buffer.format, c(3u)));
+	const auto layout = op(spv::OpBitwiseAnd, entry, c(15u));
+	const auto type   = op(spv::OpShiftRightLogical, entry, c(4u));
+	const auto shape  = SelectTable(state, layout, layouts[2]);
+	const auto size   = op(spv::OpBitwiseAnd, shape, c(0xffu));
+	const auto count  = op(spv::OpShiftRightLogical, shape, c(8u));
+	// (selector - 4) % count, for selectors 4 to 7.
+	const auto wanted = op(spv::OpBitwiseAnd, selector, c(3u));
+	const auto source = Select(state, u32, is(count, 3u), Select(state, u32, is(wanted, 3u), c(0u), wanted),
+	                           op(spv::OpBitwiseAnd, wanted, op(spv::OpISub, count, c(1u))));
+	const auto bits   = byte_of(SelectTable(state, layout, layouts[0]), source);
+	const auto offset = byte_of(SelectTable(state, layout, layouts[1]), source);
+	const auto known  = Binary(state, spv::OpINotEqual, b, layout, c(0u));
+	const auto memory = AndCondition(state, known, Binary(state, spv::OpUGreaterThanEqual, b, selector, c(4u)));
+	const auto align  = Select(state, u32, Binary(state, spv::OpUGreaterThanEqual, b, size, c(4u)), c(3u),
+	                           Select(state, u32, is(size, 2u), c(1u), c(0u)));
+	const auto low    = Unary(state, spv::OpUConvert, u32, buffer.address);
+	const auto skew   = op(spv::OpBitwiseAnd, op(spv::OpBitwiseAnd, low, c(3u)), Unary(state, spv::OpNot, u32, align));
+	const auto dword  = Binary(state, spv::OpIAdd, u64,
+	                           Binary(state, spv::OpBitwiseAnd, u64, buffer.address, ConstantDeviceAddress(state, ~uint64_t {3})),
+	                           Unary(state, spv::OpUConvert, u64,
+	                                 op(spv::OpShiftLeftLogical, op(spv::OpShiftRightLogical, offset, c(5u)), c(2u))));
+	const auto loaded = EmitLoadOrZeroIfCondition(
+	    state, AndCondition(state, memory, IndirectBufferInBoundsOf(state, buffer, 0u, size, true)),
+	    [&]() { return LoadBdaDword(ctx, dword); });
+	const auto shift = op(spv::OpBitwiseAnd, op(spv::OpIAdd, op(spv::OpShiftLeftLogical, skew, c(3u)), offset), c(31u));
+	const auto raw   = EmitBitFieldUExtract(state, loaded, shift, bits);
+	const auto sign  = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpBitFieldSExtract, i32, sign, EmitTBufferBitcastU32ToI32(state, loaded), shift, bits);
+	const auto to_u32 = [&](uint32_t value) { return EmitBitcastF32ToU32(state, value); };
+	const auto max_of = [&](uint32_t width) {
+		return Unary(state, spv::OpConvertUToF, f32,
+		             op(spv::OpISub, op(spv::OpShiftLeftLogical, c(1u), op(spv::OpBitwiseAnd, width, c(31u))), c(1u)));
+	};
+	const auto unsigned_f = Unary(state, spv::OpConvertUToF, f32, raw);
+	const auto signed_f   = Unary(state, spv::OpConvertSToF, f32, sign);
+	const auto snorm      = state.builder.AllocateId();
+	const auto snorm_raw  = Binary(state, spv::OpFDiv, f32, signed_f, max_of(op(spv::OpISub, bits, c(1u))));
+	state.builder.AddFunction(spv::OpExtInst, f32, snorm, GlslStd450(state), GLSLstd450FMax, snorm_raw,
+	                          ConstantF32Value(state, -1.0f));
+	const auto real = Select(state, u32, is(bits, 32u), raw,
+	                         Select(state, u32, is(bits, 16u), to_u32(EmitF16BitsToF32(state, raw)),
+	                                Select(state, u32, is(bits, 11u), EmitUFloatToF32Bits(state, raw, 11u),
+	                                       EmitUFloatToF32Bits(state, raw, 10u))));
+	const auto type_is = [&](Format::ComponentType value) { return is(type, static_cast<uint32_t>(value)); };
+	auto value = raw;
+	value = Select(state, u32, type_is(Format::ComponentType::Sint), Unary(state, spv::OpBitcast, u32, sign), value);
+	value = Select(state, u32, type_is(Format::ComponentType::Uscaled), to_u32(unsigned_f), value);
+	value = Select(state, u32, type_is(Format::ComponentType::Sscaled), to_u32(signed_f), value);
+	value = Select(state, u32, type_is(Format::ComponentType::Unorm),
+	               to_u32(Binary(state, spv::OpFDiv, f32, unsigned_f, max_of(bits))), value);
+	value = Select(state, u32, type_is(Format::ComponentType::Snorm), to_u32(snorm), value);
+	value = Select(state, u32, type_is(Format::ComponentType::Float), real, value);
+	const auto integer = Binary(state, spv::OpLogicalOr, b, type_is(Format::ComponentType::Uint),
+	                            type_is(Format::ComponentType::Sint));
+	const auto one     = Select(state, u32, AndCondition(state, known, is(selector, 1u)),
+	                            Select(state, u32, integer, c(1u), c(0x3f800000u)), c(0u));
+	return Select(state, u32, memory, value, one);
+}
+
 // The switch is emitted once, in a function every such load calls: inline, a shader with a few
 // dozen of these loads became millions of SPIR-V words (the sewer scent trail's mesh shader
 // d1ea70c7117d4d3a: 6.3 MB), which NVIDIA's compiler never finished. KYTY_INDIRECT_FORMAT_INLINE=1
 // emits it inline again (diagnostics).
 static bool IndirectFormattedInline() {
 	static const bool value = [] {
-		const char* env = std::getenv("KYTY_INDIRECT_FORMAT_INLINE");
+		const char* env = KYTY_ENV("KYTY_INDIRECT_FORMAT_INLINE");
 		return env != nullptr && env[0] == '1';
 	}();
 	return value;
@@ -1179,15 +1511,22 @@ uint32_t LoadIndirectFormattedComponent(ValueEmitContext& ctx, const IR::Inst& i
 	                          : EmitBitFieldUExtract(state, ctx.Arg(*inst.Arg(0).ResolveInstruction(), 3),
 	                                                 ConstantU32(state, component * 3u),
 	                                                 ConstantU32(state, 3u));
+	if (IndirectFormattedDirect(state)) {
+		return IndirectFormattedLoad(ctx, buffer, selector);
+	}
 	if (IndirectFormattedInline()) {
 		return IndirectFormattedSwitch(ctx, buffer, selector);
 	}
 	if (state.indirect_formatted_function == 0) {
 		state.indirect_formatted_function = state.builder.AllocateId();
 	}
+	const auto guest = state.rt_load_guard == 0
+	                       ? buffer.address
+	                       : Select(state, TypeScalarU64(state), state.rt_load_guard, buffer.address,
+	                                ConstantDeviceAddress(state, 0));
 	const auto result = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpFunctionCall, TypeU32(state), result,
-	                          state.indirect_formatted_function, buffer.address, buffer.format,
+	                          state.indirect_formatted_function, guest, buffer.format,
 	                          selector, buffer.offset, buffer.stride, buffer.swizzle, buffer.mode,
 	                          buffer.records, buffer.index_in_bounds, buffer.scalar_in_bounds,
 	                          buffer.raw_records, buffer.raw_index_in_bounds);
@@ -1196,7 +1535,7 @@ uint32_t LoadIndirectFormattedComponent(ValueEmitContext& ctx, const IR::Inst& i
 
 uint32_t LoadIndirectFormattedX(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto& state = ctx.state;
-	return EmitValueOrZeroIfCondition(state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
+	return EmitLoadOrZeroIfCondition(state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
 		const auto buffer = PrepareIndirectBuffer(ctx, inst);
 		return LoadIndirectFormattedComponent(ctx, inst, buffer, 0u);
 	});
@@ -1211,6 +1550,141 @@ uint32_t LoadIndirectFormatted(ValueEmitContext& ctx, const IR::Inst& inst, uint
 		values[component] = LoadIndirectFormattedComponent(ctx, inst, buffer, component);
 	}
 	return ConstructU32Composite(state, components, values);
+}
+
+// BUFFER_STORE_DWORD[X2/X3/X4] through a V# the GPU computed (GTA VI compute): each DWORD is
+// written by guest device address, with the V#'s own bounds checked here (the caller checks
+// EXEC). The program is marked as writing by address (has_address_writes).
+void StoreIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t components) {
+	auto&      state  = ctx.state;
+	const auto buffer = PrepareIndirectBuffer(ctx, inst);
+	const auto data   = ctx.Arg(inst, inst.NumArgs() - 2);
+	const auto valid_format = Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format,
+	                                  ConstantU32(state, 0));
+	const auto base = Binary(state, spv::OpBitwiseAnd, TypeScalarU64(state), buffer.address,
+	                         ConstantDeviceAddress(state, ~uint64_t {3}));
+	for (uint32_t component = 0; component < components; ++component) {
+		auto value = data;
+		if (components != 1u) {
+			value = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, data, component);
+		}
+		const auto address = component == 0u ? base
+		                                      : Binary(state, spv::OpIAdd, TypeScalarU64(state), base,
+		                                               ConstantDeviceAddress(state, component * 4u));
+		EmitIfCondition(state,
+		                AndCondition(state, valid_format,
+		                             IndirectBufferInBounds(state, buffer, component * 4u, 4u, false)),
+		                [&]() { StoreBdaDword(ctx, address, value); });
+	}
+}
+
+// Writes `bits` (8 or 16) of `value` at a guest device address inside its DWORD with two
+// atomics (clear, then set), so neighbouring bytes other invocations write survive.
+static void StoreBdaSubword(ValueEmitContext& ctx, uint32_t address, uint32_t bits, uint32_t value) {
+	auto&      state   = ctx.state;
+	const auto u32     = TypeU32(state);
+	const auto aligned = Binary(state, spv::OpBitwiseAnd, TypeScalarU64(state), address,
+	                            ConstantDeviceAddress(state, ~uint64_t {3}));
+	const auto shift   = Binary(state, spv::OpShiftLeftLogical, u32,
+	                            Binary(state, spv::OpBitwiseAnd, u32,
+	                                   Unary(state, spv::OpUConvert, u32, address), ConstantU32(state, 3)),
+	                            ConstantU32(state, 3));
+	const auto mask    = Binary(state, spv::OpShiftLeftLogical, u32, ConstantU32(state, (1u << bits) - 1u), shift);
+	const auto data    = Binary(state, spv::OpBitwiseAnd, u32,
+	                            Binary(state, spv::OpShiftLeftLogical, u32, value, shift), mask);
+	const auto bda     = GetBdaPointer(state, aligned);
+	EmitIfCondition(state, Binary(state, spv::OpINotEqual, TypeBool(state), bda, ConstantDeviceAddress(state, 0)),
+	                [&]() {
+		                const auto pointer = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), bda);
+		                const auto cleared = state.builder.AllocateId();
+		                state.builder.AddFunction(spv::OpAtomicAnd, u32, cleared, pointer,
+		                                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0),
+		                                          Unary(state, spv::OpNot, u32, mask));
+		                const auto set = state.builder.AllocateId();
+		                state.builder.AddFunction(spv::OpAtomicOr, u32, set, pointer,
+		                                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, 0), data);
+	                });
+}
+
+// BUFFER_STORE_FORMAT_X through a V# the GPU computed (GTA VI compute): the format comes from
+// the V#'s third word, so every format is encoded behind a switch; the whole format is written,
+// the other components zero, as RDNA2 does (the caller checks EXEC).
+void StoreIndirectFormattedX(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto&      state  = ctx.state;
+	const auto buffer = PrepareIndirectBuffer(ctx, inst);
+	const auto data   = ctx.Arg(inst, inst.NumArgs() - 2);
+	EmitIndexSwitch(
+	    state, buffer.format, static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32Float) + 1u, 0u,
+	    [&](uint32_t format) {
+		    const auto info = Format::GetFormatInfo(static_cast<Prospero::BufferFormat>(format));
+		    if (info.type == Format::ComponentType::Unknown) return;
+		    const auto in_bounds = IndirectBufferInBounds(state, buffer, 0u, info.byte_size, true);
+		    EmitIfCondition(state, in_bounds, [&]() {
+			    const auto at = [&](uint32_t offset) {
+				    return offset == 0u ? buffer.address
+				                        : Binary(state, spv::OpIAdd, TypeScalarU64(state), buffer.address,
+				                                 ConstantDeviceAddress(state, offset));
+			    };
+			    const auto write = [&](uint32_t offset, uint32_t bits, uint32_t value) {
+				    if (bits == 32u) {
+					    StoreBdaDword(ctx, Binary(state, spv::OpBitwiseAnd, TypeScalarU64(state), at(offset),
+					                              ConstantDeviceAddress(state, ~uint64_t {3})),
+					                  value);
+				    } else {
+					    StoreBdaSubword(ctx, at(offset), bits, value);
+				    }
+			    };
+			    if (info.packed_bitfield) {
+				    auto packed = ConstantU32(state, 0);
+				    for (uint32_t component = 0; component < info.component_count; component++) {
+					    const auto value = EncodeFormattedStoreComponent(
+					        ctx, info, component, component == 0u ? data : ConstantU32(state, 0));
+					    packed = EmitBitFieldInsert(state, packed, value,
+					                                ConstantU32(state, info.component_bit_offset[component]),
+					                                ConstantU32(state, info.component_bits[component]));
+				    }
+				    write(0u, std::min(32u, info.byte_size * 8u), packed);
+				    return;
+			    }
+			    for (uint32_t component = 0; component < info.component_count; component++) {
+				    const auto value = EncodeFormattedStoreComponent(
+				        ctx, info, component, component == 0u ? data : ConstantU32(state, 0));
+				    write(Format::GetFormatComponentByteOffset(info, component), info.component_bits[component],
+				          value);
+			    }
+		    });
+	    });
+}
+
+// TBUFFER_LOAD_FORMAT_* through a GPU-selected descriptor (the caller checks EXEC): the
+// instruction's format is known here, so the components load and convert inline, with the V#'s
+// address and bounds; components the format lacks read as for a bound typed buffer.
+uint32_t LoadIndirectTyped(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t components) {
+	auto&       state = ctx.state;
+	const auto& mem   = ctx.Memory(inst);
+	const auto  info  = Format::GetFormatInfo(BufferFormat(ctx, mem));
+	if (info.type == Format::ComponentType::Unknown) {
+		ctx.Fail(inst, "has an unsupported typed buffer format");
+	}
+	const auto buffer    = PrepareIndirectBuffer(ctx, inst);
+	const auto in_bounds = IndirectBufferInBounds(state, buffer, 0u, info.byte_size, true);
+	const auto base      = Binary(state, spv::OpBitwiseAnd, TypeScalarU64(state), buffer.address,
+	                              ConstantDeviceAddress(state, ~(uint64_t(std::min(4u, info.byte_size)) - 1u)));
+	const auto load = [&](uint32_t source, uint32_t bits) {
+		const auto offset  = Format::GetFormatComponentByteOffset(info, source);
+		const auto address = offset == 0u ? base
+		                                  : Binary(state, spv::OpIAdd, TypeScalarU64(state), base,
+		                                           ConstantDeviceAddress(state, offset));
+		return LoadBda(ctx, address, in_bounds, bits);
+	};
+	std::array<uint32_t, 4> values {};
+	for (uint32_t component = 0; component < components; component++) {
+		values[component] = LoadFormattedComponent(
+		    ctx, info, ResolveFormattedSource(ctx, mem, info, component),
+		    [&](uint32_t from) { return load(from, 32u); }, load);
+	}
+	return components == 1u ? values[0] : ConstructU32Composite(state, components, values);
 }
 
 // v432 (IR::DynamicBufferFormat): BUFFER_LOAD_FORMAT_* on a bound buffer whose format and
@@ -1408,6 +1882,11 @@ static void DefineBoundFormattedFunction(ValueEmitContext& ctx, uint32_t coheren
 	resource.object_pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferPointer(state, 32u),
 	                          resource.object_pointer, state.storage_buffer_variable, array_index);
+	// w87: in a shared callable the index is from its shader record (RtRecordNonUniform).
+	if (RtRecordNonUniform(state) && GetStorageBufferNonUniform()) {
+		resource.non_uniform = true;
+		MarkRtNonUniform(state, resource.object_pointer, spv::CapabilityStorageBufferArrayNonUniformIndexing);
+	}
 	resource.length = dwords;
 	const auto field = [&](uint32_t value, uint32_t offset, uint32_t bits) {
 		return EmitBitFieldUExtract(state, value, ConstantU32(state, offset), ConstantU32(state, bits));
@@ -1503,15 +1982,116 @@ static uint32_t BoundFormattedLoad(ValueEmitContext& ctx, const IR::Inst& inst,
 	return ConstructU32Composite(state, components, values);
 }
 
+// D16 packing when the format is only known at run time (a GPU-selected V# or a per-draw
+// format): `uint`/`sint` are booleans for the format's component type; floating and normalized
+// formats pack as f16.
+static uint32_t PackD16Runtime(ValueEmitContext& ctx, const std::array<uint32_t, 4>& unpacked,
+                               uint32_t count, uint32_t words, uint32_t uint, uint32_t sint) {
+	auto&      state = ctx.state;
+	const auto u32   = TypeU32(state);
+	const auto integer = Binary(state, spv::OpLogicalOr, TypeBool(state), uint, sint);
+	const auto scalar = [&](uint32_t component) {
+		if (component >= count) return std::pair {ConstantU32(state, 0u), ConstantU32(state, 0u)};
+		const auto value = unpacked[component];
+		const auto clamped_u = EmitUMin32(state, value, ConstantU32(state, 0xffffu));
+		const auto clamped_s = EmitSMin32(state, EmitSMax32(state, value, ConstantU32(state, 0xffff8000u)),
+		                                  ConstantU32(state, 0x7fffu));
+		return std::pair {Select(state, u32, uint, clamped_u, clamped_s), value};
+	};
+	std::array<uint32_t, 4> packed {};
+	for (uint32_t word = 0; word < words; word++) {
+		const auto [low_i, low_f]   = scalar(word * 2u);
+		const auto [high_i, high_f] = scalar(word * 2u + 1u);
+		const auto as_int = Binary(
+		    state, spv::OpBitwiseOr, u32,
+		    Binary(state, spv::OpBitwiseAnd, u32, low_i, ConstantU32(state, 0xffffu)),
+		    Binary(state, spv::OpShiftLeftLogical, u32, high_i, ConstantU32(state, 16u)));
+		const auto as_half = EmitPackHalf2x16(
+		    state, EmitCompositeConstructF32x2(state, EmitBitCastF32U32(state, low_f),
+		                                       EmitBitCastF32U32(state, high_f)));
+		packed[word] = Select(state, u32, integer, as_int, as_half);
+	}
+	return ConstructU32Composite(state, words, packed);
+}
+
+// The UINT/SINT test of a V#'s 7-bit format field, from per-format bit masks.
+static std::pair<uint32_t, uint32_t> IndirectFormatIsInteger(EmitterState& state, uint32_t format) {
+	std::array<uint32_t, 4> uint_mask {};
+	std::array<uint32_t, 4> sint_mask {};
+	for (uint32_t id = 0; id < 128u; id++) {
+		const auto type = Format::GetFormatInfo(static_cast<Prospero::BufferFormat>(id)).type;
+		if (type == Format::ComponentType::Uint) uint_mask[id / 32u] |= 1u << (id % 32u);
+		if (type == Format::ComponentType::Sint) sint_mask[id / 32u] |= 1u << (id % 32u);
+	}
+	const auto u32  = TypeU32(state);
+	const auto b    = TypeBool(state);
+	const auto bank = Binary(state, spv::OpShiftRightLogical, u32, format, ConstantU32(state, 5u));
+	const auto bit  = Binary(state, spv::OpShiftLeftLogical, u32, ConstantU32(state, 1u),
+	                         Binary(state, spv::OpBitwiseAnd, u32, format, ConstantU32(state, 31u)));
+	const auto test = [&](const std::array<uint32_t, 4>& mask) {
+		auto word = ConstantU32(state, mask[3]);
+		for (int i = 2; i >= 0; i--) {
+			word = Select(state, u32,
+			              Binary(state, spv::OpIEqual, b, bank, ConstantU32(state, static_cast<uint32_t>(i))),
+			              ConstantU32(state, mask[i]), word);
+		}
+		return Binary(state, spv::OpINotEqual, b, Binary(state, spv::OpBitwiseAnd, u32, word, bit),
+		              ConstantU32(state, 0u));
+	};
+	return {test(uint_mask), test(sint_mask)};
+}
+
+static uint32_t LoadD16Runtime(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
+                               uint32_t words) {
+	auto&                   state = ctx.state;
+	const auto              count = mem.component_count;
+	std::array<uint32_t, 4> values {};
+	uint32_t                uint = 0;
+	uint32_t                sint = 0;
+	const auto extract = [&](uint32_t composite, uint32_t n) {
+		for (uint32_t i = 0; i < n; i++) {
+			values[i] = n == 1u ? composite : state.builder.AllocateId();
+			if (n != 1u) {
+				state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), values[i], composite, i);
+			}
+		}
+	};
+	if (mem.kind == IR::ResourceKind::IndirectBuffer) {
+		extract(LoadIndirectFormatted(ctx, inst, count), count);
+		const auto format = EmitBitFieldUExtract(state, ctx.Arg(*inst.Arg(0).ResolveInstruction(), 3),
+		                                         ConstantU32(state, 12u), ConstantU32(state, 7u));
+		std::tie(uint, sint) = IndirectFormatIsInteger(state, format);
+	} else {
+		extract(BoundFormattedLoad(ctx, inst, mem, 4u), 4u);
+		const auto type = EmitBitFieldUExtract(state, StorageBufferStrideData(state, mem),
+		                                       ConstantU32(state, 18u), ConstantU32(state, 3u));
+		const auto b    = TypeBool(state);
+		uint = Binary(state, spv::OpIEqual, b, type,
+		              ConstantU32(state, static_cast<uint32_t>(Format::ComponentType::Uint)));
+		sint = Binary(state, spv::OpIEqual, b, type,
+		              ConstantU32(state, static_cast<uint32_t>(Format::ComponentType::Sint)));
+	}
+	return PackD16Runtime(ctx, values, count, words, uint, sint);
+}
+
 uint32_t LoadBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t components) {
 	auto& state = ctx.state;
-	return EmitValueOrDefaultIfCondition(
+	return EmitLoadIfCondition(
 	    state, ctx.Arg(inst, inst.NumArgs() - 1), TypeU32Composite(state, components),
 	    ConstantU32CompositeZero(state, components), [&]() {
 		    const auto mem = ctx.Memory(inst);
+		    // w139: formatted ones only. BUFFER_LOAD_USHORT/SSHORT are 16-bit too, and through a V# the GPU
+		    // computed they came here: with no format there is no DST_SEL (IndirectBufferAccess::selector 0),
+		    // so the module had an instruction on id 0 and NVIDIA's compiler crashed reading it (the materials
+		    // on the KYTY_RT_BLOCK_CRASHERS list, 13237f6e: black reflections).
+		    if (mem.data_bits == 16u && mem.formatted &&
+		        (mem.kind == IR::ResourceKind::IndirectBuffer || DynamicFormatBuffer(ctx, mem))) {
+			    return LoadD16Runtime(ctx, inst, mem, components);
+		    }
 		    if (mem.kind == IR::ResourceKind::IndirectBuffer) {
-			    return mem.formatted ? LoadIndirectFormatted(ctx, inst, components)
-			                         : LoadIndirectBuffer(ctx, inst, components);
+			    return mem.typed       ? LoadIndirectTyped(ctx, inst, components)
+			           : mem.formatted ? LoadIndirectFormatted(ctx, inst, components)
+			                           : LoadIndirectBuffer(ctx, inst, components);
 		    }
 		    if (DynamicFormatBuffer(ctx, mem)) {
 			    return BoundFormattedLoad(ctx, inst, mem, components);
@@ -1521,6 +2101,19 @@ uint32_t LoadBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t compon
 		        mem.formatted ? BufferFormat(ctx, mem) : Prospero::BufferFormat::kInvalid);
 		    if (info.type != Format::ComponentType::Unknown) {
 			    const auto plan = PrepareFormattedMemory(ctx, inst, mem, resource, info);
+			    if (mem.data_bits == 16u) {
+				    const auto count    = mem.component_count;
+				    const auto unpacked = EmitValueOrDefaultIfCondition(
+				        state, plan.in_bounds, TypeU32Composite(state, count),
+				        FormattedOutOfBoundsValue(ctx, mem, plan, count), [&]() {
+					        std::array<uint32_t, 4> values {};
+					        for (uint32_t component = 0; component < count; component++) {
+						        values[component] = LoadFormattedInBounds(ctx, mem, plan, component);
+					        }
+					        return ConstructU32Composite(state, count, values);
+				        });
+				    return PackD16Components(ctx, mem, info, unpacked, components);
+			    }
 			    return EmitValueOrDefaultIfCondition(
 			        state, plan.in_bounds, TypeU32Composite(state, components),
 			        FormattedOutOfBoundsValue(ctx, mem, plan, components), [&]() {
@@ -1685,6 +2278,48 @@ void EmitShaderTrapValues(EmitterState& state, uint32_t pc, uint32_t code, uint3
 	});
 }
 
+bool RtBranchlessLoads(const EmitterState& state) {
+	static const bool on = [] {
+		const char* value = KYTY_ENV("KYTY_RT_BRANCHLESS_LOADS");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on && state.program.rt_role != IR::RtRole::None && !IR::RtAddressTrapReport() &&
+	       state.program.bindings.dispatch_thread_dword != IR::PushData::NoStart;
+}
+
+// w104: at a module's end, the page noted by its lookups (the last one) is asked for.
+void EmitRtFaultPageReport(EmitterState& state) {
+	if (state.rt_fault_page_variable == 0) {
+		return;
+	}
+	// w107: not in a callable. Both modules the GPU stopped in (Mac, 12-19 05:27) stood at this atomic,
+	// the last access of the callable. The ray generation shader records the page after the call.
+	if (state.program.rt_role == IR::RtRole::Callable) {
+		EmitRtFaultPageToPayload(state);
+		return;
+	}
+	EmitRtRecordNotedPage(state, EmitRtNotedPage(state));
+}
+
+// The page a module noted as not there, + 1 (0: none): get_bda_pointer's, or w160's.
+uint32_t EmitRtNotedPage(EmitterState& state) {
+	const auto page = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, TypeU32(state), page, state.rt_fault_page_variable);
+	if (state.rt_slim_page_variable == 0) {
+		return page;
+	}
+	const auto slim = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, TypeU32(state), slim, state.rt_slim_page_variable);
+	return Select(state, TypeU32(state), Binary(state, spv::OpINotEqual, TypeBool(state), slim, ConstantU32(state, 0)),
+	              Binary(state, spv::OpIAdd, TypeU32(state), slim, ConstantU32(state, 1)), page);
+}
+
+void EmitRtRecordNotedPage(EmitterState& state, uint32_t noted) {
+	EmitIfCondition(state, Binary(state, spv::OpINotEqual, TypeBool(state), noted, ConstantU32(state, 0)), [&]() {
+		RecordBdaFault(state, Binary(state, spv::OpISub, TypeU32(state), noted, ConstantU32(state, 1)));
+	});
+}
+
 void DefineGetBdaPointer(EmitterState& state) {
 	// v442: every module of a callable split with the fixed layout has it (the layout always has
 	// its two buffers), whether or not another module already uses addresses.
@@ -1697,8 +2332,51 @@ void DefineGetBdaPointer(EmitterState& state) {
 	const auto address         = state.builder.AllocateId();
 	const auto entry_label     = state.builder.AllocateId();
 	state.builder.AddName(state.bda_pointer_function, "get_bda_pointer");
+	// w60: in a callable split's modules the lookup is called, not inlined (KYTY_RT_INLINE_BDA=1: as
+	// before): a material callable of e6d76d24 calls it 632 times (a 500 KB module), and two device
+	// losses (Mac, 12-14) faulted on the same instruction of its inlined copies (rcall.10000.spv:758).
+	static const bool rt_inline = [] {
+		const char* value = KYTY_ENV("KYTY_RT_INLINE_BDA");
+		return value != nullptr && value[0] == '1';
+	}();
+	const bool branchless  = RtBranchlessLoads(state);
+	// w159, KYTY_RT_SMALL=1: one copy of the lookup per module, called, with the branchless loads too. Nsight (lab,
+	// Dec 23): 55 % of the floor reflection's samples wait for instructions (33 % of the glass's): some 300
+	// material callables of up to 500 KB with the lookup pasted up to 632 times do not fit the GPU's
+	// instruction caches.
+	static const bool rt_small = [] {
+		const char* value = KYTY_ENV("KYTY_RT_SMALL");
+		return value != nullptr && value[0] == '1';
+	}();
+	const bool dont_inline = state.program.rt_role != IR::RtRole::None && !rt_inline && (!branchless || rt_small);
+	if (branchless) {
+		state.rt_fault_page_variable = state.builder.DefineGlobalVariable(
+		    TypePointer(state, spv::StorageClassPrivate, TypeU32(state)), spv::StorageClassPrivate);
+		state.builder.AddName(state.rt_fault_page_variable, "rt_fault_page");
+		static const bool slim = [] { // w160 (LoadBdaDword)
+			const char* value = KYTY_ENV("KYTY_RT_SLIM");
+			return value != nullptr && value[0] == '1';
+		}();
+		if (slim) {
+			state.rt_slim_page_variable = state.builder.DefineGlobalVariable(
+			    TypePointer(state, spv::StorageClassPrivate, TypeU32(state)), spv::StorageClassPrivate);
+		}
+		// w157, KYTY_RT_PAGE_CACHE=1: the last page's table entry is kept per invocation; a lookup of the same
+		// page does not read the table again.
+		static const bool page_cache = [] {
+			const char* value = KYTY_ENV("KYTY_RT_PAGE_CACHE");
+			return value != nullptr && value[0] == '1';
+		}();
+		if (page_cache) {
+			state.rt_last_page_variable = state.builder.DefineGlobalVariable(
+			    TypePointer(state, spv::StorageClassPrivate, TypeU32(state)), spv::StorageClassPrivate);
+			state.rt_last_base_variable = state.builder.DefineGlobalVariable(
+			    TypePointer(state, spv::StorageClassPrivate, type), spv::StorageClassPrivate);
+		}
+	}
 	state.builder.AddFunction(spv::OpFunction, type, state.bda_pointer_function,
-	                          spv::FunctionControlMaskNone, function_type);
+	                          dont_inline ? spv::FunctionControlDontInlineMask : spv::FunctionControlMaskNone,
+	                          function_type);
 	state.builder.AddFunction(spv::OpFunctionParameter, type, address);
 	EmitLabel(state, entry_label);
 
@@ -1723,7 +2401,7 @@ void DefineGetBdaPointer(EmitterState& state) {
 	// check; if the atomic write is not checked, it sets bits in whatever memory follows, the
 	// table included (g443m's entries, 0x50000009b and 0x30000009a, look like such bits).
 	static const bool bound_all = [] {
-		const char* value = std::getenv("KYTY_BDA_PAGE_BOUND");
+		const char* value = KYTY_ENV("KYTY_BDA_PAGE_BOUND");
 		return value != nullptr && value[0] == '1';
 	}();
 	const bool rt       = state.program.rt_role != IR::RtRole::None;
@@ -1734,12 +2412,29 @@ void DefineGetBdaPointer(EmitterState& state) {
 		                  ConstantDeviceAddress(state, BufferCachePages::kNumPages));
 		page     = Select(state, TypeU32(state), in_range, page, ConstantU32(state, 0));
 	}
-	const auto entry_pointer = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state, 64),
-	                          entry_pointer, state.bda_pagetable_variable, ConstantU32(state, 0),
-	                          page);
-	auto base = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpLoad, type, base, entry_pointer);
+	const auto load_entry = [&]() {
+		const auto entry_pointer = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state, 64),
+		                          entry_pointer, state.bda_pagetable_variable, ConstantU32(state, 0),
+		                          page);
+		const auto entry = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, type, entry, entry_pointer);
+		return entry;
+	};
+	uint32_t base = 0;
+	if (branchless && state.rt_last_page_variable != 0) {
+		const auto key       = Binary(state, spv::OpIAdd, TypeU32(state), page, ConstantU32(state, 1));
+		const auto last_page = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeU32(state), last_page, state.rt_last_page_variable);
+		const auto last_base = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, type, last_base, state.rt_last_base_variable);
+		base = EmitValueOrDefaultIfCondition(state, Binary(state, spv::OpINotEqual, TypeBool(state), key, last_page),
+		                                     type, last_base, load_entry);
+		state.builder.AddFunction(spv::OpStore, state.rt_last_page_variable, key);
+		state.builder.AddFunction(spv::OpStore, state.rt_last_base_variable, base);
+	} else {
+		base = load_entry();
+	}
 	// v443o: without KYTY_RT_TRAP_REPORT the trap is here, with no branch of its own: an entry it
 	// stops reads as no entry, and takes the "not there" path below like any missing page.
 	const bool report = rt && IR::RtAddressTrapReport() &&
@@ -1761,6 +2456,23 @@ void DefineGetBdaPointer(EmitterState& state) {
 	}
 	const auto missing =
 	    Binary(state, spv::OpIEqual, TypeBool(state), base, ConstantDeviceAddress(state, 0));
+	if (branchless) {
+		const auto u32    = TypeU32(state);
+		const auto before = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, u32, before, state.rt_fault_page_variable);
+		const auto real  = Binary(state, spv::OpINotEqual, TypeBool(state), page, ConstantU32(state, 0));
+		const auto asked = Binary(state, spv::OpLogicalAnd, TypeBool(state), in_range, real);
+		const auto noted = Select(state, u32, Binary(state, spv::OpLogicalAnd, TypeBool(state), missing, asked),
+		                          Binary(state, spv::OpIAdd, u32, page, ConstantU32(state, 1)), before);
+		state.builder.AddFunction(spv::OpStore, state.rt_fault_page_variable, noted);
+		const auto in_page = Binary(state, spv::OpBitwiseAnd, type, address,
+		                            ConstantDeviceAddress(state, BufferCachePages::kPageSize - 1));
+		state.builder.AddFunction(spv::OpReturnValue,
+		                          Select(state, type, missing, ConstantDeviceAddress(state, 0),
+		                                 Binary(state, spv::OpIAdd, type, base, in_page)));
+		state.builder.AddFunction(spv::OpFunctionEnd);
+		return;
+	}
 	const auto fault_label     = state.builder.AllocateId();
 	const auto available_label = state.builder.AllocateId();
 	const auto merge_label     = state.builder.AllocateId();
@@ -1983,7 +2695,7 @@ uint32_t EmitAppendConsume(ValueEmitContext& ctx, const IR::Inst& inst) {
 	        ? Binary(state, spv::OpBitwiseAnd, TypeU32(state), first, ConstantU32(state, 31))
 	        : first;
 	const auto is_first       = Binary(state, spv::OpIEqual, TypeBool(state),
-	                                   EmitSubgroupLocalInvocationId(state), source_lane);
+	                                   EmitHostLane(state), source_lane);
 	auto bounds = EmitMemoryElementInBounds(state, access, index);
 	if (mem.kind == IR::ResourceKind::Gds) {
 		bounds = AndCondition(state, bounds, region_bounds);
@@ -2124,12 +2836,19 @@ void EmitLoadMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	         mem.kind != IR::ResourceKind::Scratch)
 		value = LoadBda(ctx, GuestAddress(ctx, inst, mem), ctx.Arg(inst, inst.NumArgs() - 1),
 		                address_info.data_bits);
+	else if (op == IR::ValueOpcode::LoadBufferU32 && mem.formatted && mem.data_bits == 16u &&
+	         (mem.kind == IR::ResourceKind::IndirectBuffer || DynamicFormatBuffer(ctx, mem)))
+		value = EmitValueOrZeroIfCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1),
+		                                   [&]() { return LoadD16Runtime(ctx, inst, mem, 1u); });
 	else if (op == IR::ValueOpcode::LoadBufferU32 && mem.formatted && DynamicFormatBuffer(ctx, mem))
 		value = EmitValueOrZeroIfCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1),
 		                                   [&]() { return BoundFormattedLoad(ctx, inst, mem, 1u); });
 	else if (op == IR::ValueOpcode::LoadBufferU32 && mem.formatted)
-		value = mem.kind == IR::ResourceKind::IndirectBuffer ? LoadIndirectFormattedX(ctx, inst)
-		                                                     : FormattedLoad(ctx, inst, mem);
+		value = mem.kind != IR::ResourceKind::IndirectBuffer ? FormattedLoad(ctx, inst, mem)
+		        : mem.typed
+		            ? EmitLoadOrZeroIfCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1),
+		                                        [&]() { return LoadIndirectTyped(ctx, inst, 1u); })
+		            : LoadIndirectFormattedX(ctx, inst);
 	else if (inst.GetType() == IR::Type::U8)
 		value = LoadSubword(ctx, inst, mem, 8, false);
 	else if (inst.GetType() == IR::Type::U16)
@@ -2147,6 +2866,12 @@ void EmitStoreMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto  type              = inst.Arg(inst.NumArgs() - 2).GetType();
 	if (mem.kind == IR::ResourceKind::FlatLocal)
 		StoreLocalFlat(ctx, inst);
+	else if (mem.kind == IR::ResourceKind::IndirectBuffer && mem.formatted)
+		EmitIfCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1),
+		                [&]() { StoreIndirectFormattedX(ctx, inst); });
+	else if (mem.kind == IR::ResourceKind::IndirectBuffer)
+		EmitIfCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1),
+		                [&]() { StoreIndirectBuffer(ctx, inst, std::max(buffer_components, 1u)); });
 	else if (buffer_components > 1u)
 		StoreWideBuffer(ctx, inst, buffer_components);
 	else if (shared_components > 1u)
@@ -2180,14 +2905,14 @@ uint32_t EmitSwizzleU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto& state = ctx.state;
 	state.builder.AddFunction(spv::OpStore, ctx.scratch_u32_variable, ctx.Arg(inst, 0));
 	const auto source = EmitNative<spv::OpLoad, IR::Type::U32>(state, ctx.scratch_u32_variable);
-	const auto target = EmitDsSwizzleTargetLane(state, EmitSubgroupLocalInvocationId(state),
+	const auto target = EmitDsSwizzleTargetLane(state, EmitHostLane(state),
 	                                            inst.Arg(1).IsImmediate() ? inst.Arg(1).U32() : 0);
 	return EmitDsMaskedLaneRead(state, source, target, ctx.Arg(inst, 2));
 }
 
 uint32_t EmitPermuteU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state   = ctx.state;
-	auto       lane    = EmitSubgroupLocalInvocationId(state);
+	auto       lane    = EmitHostLane(state);
 	if (state.lane_count == 2) {
 		lane = Binary(state, spv::OpBitwiseAnd, TypeU32(state), lane, ConstantU32(state, 31));
 	}
@@ -2239,7 +2964,7 @@ uint32_t EmitBpermuteU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	                                  ctx.Arg(inst, 1), ConstantU32(state, 2)),
 	                           ConstantU32(state, 31));
 	const auto base   = Binary(state, spv::OpBitwiseAnd, TypeU32(state),
-	                           EmitSubgroupLocalInvocationId(state), ConstantU32(state, ~31u));
+	                           EmitHostLane(state), ConstantU32(state, ~31u));
 	const auto target = Binary(state, spv::OpBitwiseOr, TypeU32(state), base, index);
 	return EmitDsMaskedLaneRead(state, source, target, ctx.Arg(inst, 2));
 }

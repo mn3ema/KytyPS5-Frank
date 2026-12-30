@@ -191,6 +191,7 @@ constexpr MimgGatherInfo MIMG_GATHER_OPCODE_LIST[] = {
     {0x48u, Opcode::IMAGE_GATHER4_C, ImageSampleFlagCompare},
     {0x4fu, Opcode::IMAGE_GATHER4_C_LZ,
      ImageSampleFlagCompare | ImageSampleFlagLevelZero},
+    {0x54u, Opcode::IMAGE_GATHER4_L_O, ImageSampleFlagLod | ImageSampleFlagOffset},
     {0x57u, Opcode::IMAGE_GATHER4_LZ_O,
      ImageSampleFlagLevelZero | ImageSampleFlagOffset},
     {0x58u, Opcode::IMAGE_GATHER4_C_O,

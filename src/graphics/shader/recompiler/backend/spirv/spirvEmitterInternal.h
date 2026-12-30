@@ -2,6 +2,7 @@
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_SPIRVEMITTER_INTERNAL_H_
 
 #include "common/common.h"
+#include "common/cachedGetenv.h"
 #include "common/stringUtils.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvBuilder.h"
@@ -208,6 +209,7 @@ struct EmitterState {
 	// branch asks. wave_per_lane_all: every branch per-lane.
 	bool                                             wave_uniform_ready = false;
 	bool                                             wave_per_lane_all  = false;
+	int32_t rt_reads_quads = -1; // w135: a callable with DPP moves (-1: not looked yet)
 	std::unordered_set<const IR::Block*>             wave_per_lane_blocks;
 	DescriptorVariable                               gds_variable;
 	uint32_t                                         gds_length              = 0;
@@ -219,6 +221,8 @@ struct EmitterState {
 	// v440 callable split: the payload variable (CallableDataKHR in the ray-generation shader,
 	// IncomingCallableDataKHR in a callable) and the launch built-ins.
 	uint32_t                                         rt_payload_variable = 0;
+	uint32_t                                         rt_hw_query   = 0; // w31 (ir/RtHw.h)
+	uint32_t                                         rt_hw_results = 0;
 	uint32_t                                         rt_launch_id        = 0;
 	uint32_t                                         rt_launch_size      = 0;
 	uint32_t                                         lds_base_dwords         = 0;
@@ -270,6 +274,18 @@ struct EmitterState {
 	// v443 (a ray-generation module with loops, KYTY_RT_MISSING_CALL=0: none): function-local,
 	// set once a lane's call target was not in the pipeline's target table (EmitExecuteCallable).
 	uint32_t                   rt_missing_call_variable              = 0;
+	std::vector<std::pair<uint32_t, uint32_t>> rt_stack_variables; // w131: VGPR, its Private u32[32]
+	// w104 (RtBranchlessLoads): Private, 1 + the last page a lookup did not find (0: none).
+	uint32_t                   rt_fault_page_variable                = 0;
+	uint32_t                   rt_last_page_variable                 = 0; // w157: page + 1 (0: none)
+	uint32_t                   rt_slim_page_variable                 = 0; // w160: the highest page not there (0: none)
+	uint32_t                   rt_last_base_variable                 = 0;
+	// w106 (EmitLoadIfCondition): the condition the guest loads being emitted are under (0: none).
+	uint32_t                   rt_load_guard                         = 0;
+	// w101 (KYTY_RT_CALL_LIMIT): function-local, how often this lane came to the call site.
+	uint32_t                   rt_call_count_variable                = 0;
+	uint32_t                   rt_call_limit                         = 0;
+	bool                       rt_leave_on_missing_call              = false;
 	uint32_t                   loop_guard_report_function            = 0; // void(u32 decisions)
 	// v443e: a callable's loop cap (IR::RtCallableLoopLimit) uses the guard's counter with its own
 	// limit and report: void(u32 decisions, u32 pc) (DefineRtLoopCapReport, spirvEmitterRt.cpp).
@@ -277,6 +293,9 @@ struct EmitterState {
 	uint32_t                   rt_loop_cap_report_function           = 0;
 	uint32_t                   rt_entry_lanes_variable               = 0; // function-local: the subgroup's lanes at the callable's start
 	std::vector<uint32_t>      loop_guard_merges;
+	// w142 (RtCallSortRead): the first-lane reads that pick the material the guest's loop calls next.
+	bool                       rt_sort_reads_known = false;
+	std::vector<const IR::Inst*> rt_sort_reads;
 	std::vector<uint32_t>      rt_call_loop_merges; // v443: the merge blocks of the loops the call is in
 	uint32_t                   subgroup_local_invocation_id_variable = 0;
 	// KYTY_PROBE_TESS_LEVELS=1 with a probed evaluation shader: gl_TessLevelOuter / Inner inputs.
@@ -304,6 +323,10 @@ struct EmitterState {
 	bool                       rt_relocate        = false;
 	uint32_t                   rt_record_variable = 0;
 	std::vector<uint32_t>      rt_record_words;
+	// w99: while the callable's entry function is emitted, the value of each record word (0: not
+	// asked for there); DefineRtRecordAtEntry loads them all at the function's start.
+	bool                       rt_record_at_entry = false;
+	std::vector<uint32_t>      rt_record_ids;
 	std::map<std::pair<uint32_t, uint32_t>, uint32_t> rt_record_slots;
 	// The binding index of each memory binding as a value (EmitMemoryOffsets), by binding index.
 	std::array<uint32_t, IR::ShaderInfo::MaxBuffers> rt_buffer_index_ids {};
@@ -340,7 +363,7 @@ uint32_t TypeU32ElementPointer(EmitterState& state, spv::StorageClass storage_cl
 // appends its probed values to the bindless feedback buffer (EmitProbeAppend).
 inline bool ProbeTessLevelsWanted() {
 	static const bool wanted = [] {
-		const char* value = std::getenv("KYTY_PROBE_TESS_LEVELS");
+		const char* value = KYTY_ENV("KYTY_PROBE_TESS_LEVELS");
 		return value != nullptr && value[0] == '1';
 	}();
 	return wanted;
@@ -348,8 +371,8 @@ inline bool ProbeTessLevelsWanted() {
 
 inline bool ProbeAppendWanted(const EmitterState& state) {
 	static const uint64_t hash = [] {
-		const char* probe = std::getenv("KYTY_PROBE_PC");
-		return probe != nullptr && std::getenv("KYTY_PROBE_RECT") != nullptr
+		const char* probe = KYTY_ENV("KYTY_PROBE_PC");
+		return probe != nullptr && KYTY_ENV("KYTY_PROBE_RECT") != nullptr
 		           ? std::strtoull(probe, nullptr, 16)
 		           : 0ull;
 	}();
@@ -440,6 +463,7 @@ struct ValueEmitContext {
 	uint32_t              Arg(const IR::Inst& inst, size_t index);
 	uint32_t              HalfArg(const IR::Inst& inst, size_t index, uint32_t half);
 	uint32_t              Ballot(IR::Value predicate);
+	uint32_t SubgroupBallot(IR::Value predicate); // w135: of the host's subgroup, in a callable too
 	uint32_t              FirstLane(uint32_t ballot);
 	uint32_t              Shuffle(const IR::Inst& inst, size_t index, uint32_t lane);
 	uint32_t              Result(const IR::Inst& inst);
@@ -504,6 +528,8 @@ uint32_t OutputVariableForExport(const EmitterState& state, const IR::ExportInfo
 
 uint32_t ConstantU32(EmitterState& state, uint32_t value);
 
+uint32_t EmitHostLane(EmitterState& state); // w151
+[[nodiscard]] bool RtRaygenAlone(const EmitterState& state);
 uint32_t EmitSubgroupLocalInvocationId(EmitterState& state);
 
 [[noreturn]] void ExitDescriptorBindingFailure(const EmitterState&       state,
@@ -517,6 +543,13 @@ uint32_t DescriptorElementPointer(EmitterState& state, uint32_t result_ptr_type,
                                   uint32_t variable_id, uint32_t array_index,
                                   IR::DescriptorBindingKind kind, uint32_t resource,
                                   const char* variable_name);
+
+// w87: a shared callable's descriptor indices come from its shader record, and the lanes of one
+// subgroup can run the same callable for different binding-table entries (the same code at two
+// call targets is one module), so they are not dynamically uniform: every descriptor access through
+// one is NonUniform (Vulkan, like DXR's local root arguments). KYTY_RT_NONUNIFORM=0: as before.
+[[nodiscard]] bool RtRecordNonUniform(const EmitterState& state);
+void               MarkRtNonUniform(EmitterState& state, uint32_t id, spv::Capability array_capability);
 
 uint32_t ImageScalarType(EmitterState& state, Prospero::TextureNumericClass numeric_class);
 
@@ -641,12 +674,25 @@ enum class RtRecordSlot : uint32_t {
 	SamplerArray,   // the index of a sampler in the sampler array (key: sampler resource)
 	SamplerMapping, // the first flattened-SRT word of a bindless sampler (key: sampler resource)
 	UserData,       // the shader-data word of a user-data register (key: the register)
+	Cookie,         // w96: the callable's own code hash, checked at its entry (KYTY_RT_RECORD_COOKIE)
 };
 // A value equal to `value`: the constant, or in a shared callable a load of the shader record's
 // word for (kind, key), which the host fills with `value` for this split.
 uint32_t RtPlaced(EmitterState& state, RtRecordSlot kind, uint32_t key, uint32_t value);
+// w98: KYTY_RT_SAMPLE_PROBE: 0 off, 1 "image" (callables read bindless slot 0), 2 "sampler" (sampler 0).
+inline uint32_t RtSampleProbe() {
+	static const uint32_t mode = [] {
+		const char* value = KYTY_ENV("KYTY_RT_SAMPLE_PROBE");
+		if (value == nullptr) return 0u;
+		const std::string_view v(value);
+		return v == "image" ? 1u : v == "sampler" ? 2u : 0u;
+	}();
+	return mode;
+}
 // Declares the shader record a shared callable's code read (after the code).
 void     DefineRtRecord(EmitterState& state);
+// w99: the loads of the record words the entry function used, moved to `offset` (its start).
+void     DefineRtRecordAtEntry(EmitterState& state, size_t offset);
 void     DefineRtLoopCapReport(EmitterState& state);
 // KYTY_RT_TRACE_PC=1 in a callable (IR/RtCallable.h): the marks at its start, its end and the end
 // of each guest block.
@@ -697,6 +743,9 @@ struct MemoryResourceAccess {
 	uint32_t              write_base       = 0;
 	// The length is the descriptor range and the device bounds-checks it (GetRobustBufferAccess).
 	bool                  device_bounded   = false;
+	// w87: the buffer's index came from a callable's shader record (RtRecordNonUniform): its
+	// element pointers are NonUniform too.
+	bool                  non_uniform      = false;
 };
 
 // For a device_bounded access: the element index, clamped so that the device's 32-bit byte
@@ -815,6 +864,18 @@ uint32_t EmitF16BitsToF32(EmitterState& state, uint32_t bits);
 void EmitProgram(EmitterState& state);
 
 void DefineGetBdaPointer(EmitterState& state);
+// w103/w104: the module's guest lookups and loads have no control flow of their own.
+bool RtBranchlessLoads(const EmitterState& state);
+void EmitRtFaultPageReport(EmitterState& state);
+// w107: records the page `noted` - 1 when `noted` (a value) is not 0.
+void EmitRtRecordNotedPage(EmitterState& state, uint32_t noted);
+uint32_t EmitRtNotedPage(EmitterState& state); // w160
+// w110 (KYTY_RT_TEX_TALLY): adds 1 to a probe word where `condition` (0: always).
+bool RtTexTallyOn(const EmitterState& state);
+void EmitRtTally(EmitterState& state, uint32_t word, uint32_t condition);
+// w107: a callable leaves its noted page in the payload word after the guest's registers.
+void EmitRtFaultPageToPayload(EmitterState& state);
+void EmitRtNoopReturn(EmitterState& state); // w162
 void DefineBvhIntersect(EmitterState& state);
 void DefineIndirectFormattedFunction(ValueEmitContext& ctx);
 void DefineBoundFormattedFunctions(ValueEmitContext& ctx);
@@ -899,6 +960,28 @@ uint32_t EmitValueOrZeroIfCondition(EmitterState& state, uint32_t condition, Fn&
 	                                     std::forward<Fn>(fn));
 }
 
+// w106: a value that only loads (no stores, no atomics) under a condition. In a callable split's modules
+// (RtBranchlessLoads) it is made without a branch: the loads by guest address inside take a null address
+// where the condition is false (LoadBdaDword, rt_load_guard), and the default replaces the result.
+bool RtBranchlessLoads(const EmitterState& state);
+template <typename Fn>
+uint32_t EmitLoadIfCondition(EmitterState& state, uint32_t condition, uint32_t type, uint32_t default_value,
+                             Fn&& fn) {
+	if (!RtBranchlessLoads(state)) {
+		return EmitValueOrDefaultIfCondition(state, condition, type, default_value, std::forward<Fn>(fn));
+	}
+	const auto outer    = state.rt_load_guard;
+	state.rt_load_guard = outer == 0 ? condition
+	                                 : Binary(state, spv::OpLogicalAnd, TypeBool(state), outer, condition);
+	const auto value    = fn();
+	state.rt_load_guard = outer;
+	return Select(state, type, condition, value, default_value);
+}
+template <typename Fn>
+uint32_t EmitLoadOrZeroIfCondition(EmitterState& state, uint32_t condition, Fn&& fn) {
+	return EmitLoadIfCondition(state, condition, TypeU32(state), ConstantU32(state, 0), std::forward<Fn>(fn));
+}
+
 // The memory scope of LDS accesses: Workgroup, or Device in the ray-tracing stages of a callable
 // split (no Workgroup scope there; their LDS is a storage-buffer region, shared within a wave).
 inline spv::Scope LdsMemoryScope(const EmitterState& state) {
@@ -942,6 +1025,9 @@ uint32_t AtomicUpdate(EmitterState& state, uint32_t pointer, IR::ResourceKind ki
 
 // v446o (spirvEmitterFlow.cpp): whether the program may take per-lane EXEC/VCC branches.
 bool MayUsePerLaneBranches(EmitterState& state);
+// w135: in a callable every lane is a guest wave of its own (see EmitReadFirstLane).
+[[nodiscard]] bool RtLaneAlone(const EmitterState& state);
+[[nodiscard]] bool RtRaygenAlone(const EmitterState& state); // w151
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter
 

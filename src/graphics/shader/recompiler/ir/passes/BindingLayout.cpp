@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
+#include "common/cachedGetenv.h"
 
 #include "common/assert.h"
 #include "graphics/shader/recompiler/ir/LoopGuard.h"
@@ -67,6 +68,18 @@ void AddBinding(BindingLayout& layout, DescriptorBindingKind kind,
 } // namespace
 
 SharedMemoryResources CollectMemoryResources(const Program& program, std::vector<uint32_t>& buffers) {
+	if (program.layout_blocks != nullptr && program.layout_answers != nullptr) {
+		// w56: once for all the modules of a merged split.
+		auto& answers = *program.layout_answers;
+		if (!answers.collected) {
+			const auto shared = CollectMemoryResources(program, *program.layout_blocks, answers.buffers);
+			answers.lds       = shared.lds;
+			answers.gds       = shared.gds;
+			answers.collected = true;
+		}
+		buffers.insert(buffers.end(), answers.buffers.begin(), answers.buffers.end());
+		return {.lds = answers.lds, .gds = answers.gds};
+	}
 	return CollectMemoryResources(program, program.layout_blocks != nullptr ? *program.layout_blocks : program.blocks,
 	                              buffers);
 }
@@ -121,12 +134,26 @@ bool UsesFlattenedSrt(const Program& program) {
 	const auto uses_mapping = [](const auto& resource) {
 		return resource.indirect_search_iterations != 0u;
 	};
-	return std::ranges::any_of(program.layout_blocks != nullptr ? *program.layout_blocks : program.blocks,
-	                           [](const Block* block) {
-		return std::ranges::any_of(*block, [](const Inst& inst) {
-			return inst.GetOpcode() == ValueOpcode::ReadConst;
-		});
-	}) || std::ranges::any_of(program.info.buffers, uses_mapping) ||
+	const auto reads_const = [&] {
+		const auto walk = [&] {
+			return std::ranges::any_of(program.layout_blocks != nullptr ? *program.layout_blocks : program.blocks,
+			                           [](const Block* block) {
+				return std::ranges::any_of(*block, [](const Inst& inst) {
+					return inst.GetOpcode() == ValueOpcode::ReadConst;
+				});
+			});
+		};
+		if (program.layout_blocks != nullptr && program.layout_answers != nullptr) {
+			// w56: once for all the modules of a merged split.
+			auto& answers = *program.layout_answers;
+			if (answers.flattened < 0) {
+				answers.flattened = walk() ? 1 : 0;
+			}
+			return answers.flattened != 0;
+		}
+		return walk();
+	};
+	return reads_const() || std::ranges::any_of(program.info.buffers, uses_mapping) ||
 	       std::ranges::any_of(program.info.images, [&](const ImageResource& image) {
 		       return uses_mapping(image) || image.bindless;
 	       }) ||
@@ -146,7 +173,7 @@ void SetRtFixedLayoutSupported(bool supported) {
 
 bool RtFixedLayout() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_RT_FIXED_LAYOUT");
+		const char* value = KYTY_ENV("KYTY_RT_FIXED_LAYOUT");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled && g_rt_fixed_layout_supported.load(std::memory_order_relaxed);
@@ -154,7 +181,7 @@ bool RtFixedLayout() {
 
 bool RtSharedCallables() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_RT_SHARED_CALLABLES");
+		const char* value = KYTY_ENV("KYTY_RT_SHARED_CALLABLES");
 		return value == nullptr || value[0] != '0';
 	}();
 	// The shader record is addressed like the ShaderData storage buffer (dynamic dword indices).
@@ -171,7 +198,7 @@ uint64_t RtImageKinds(uint64_t add) {
 
 uint32_t RtCallableLoopLimit() {
 	static const uint32_t limit = [] {
-		const char* value = std::getenv("KYTY_RT_CALLABLE_LOOP_LIMIT");
+		const char* value = KYTY_ENV("KYTY_RT_CALLABLE_LOOP_LIMIT");
 		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 0)) : 2048u;
 	}();
 	return limit;
@@ -179,7 +206,7 @@ uint32_t RtCallableLoopLimit() {
 
 bool RtAddressTrapReport() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_RT_TRAP_REPORT");
+		const char* value = KYTY_ENV("KYTY_RT_TRAP_REPORT");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled && RtAddressTrap();
@@ -187,7 +214,7 @@ bool RtAddressTrapReport() {
 
 bool RtAddressTrap() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_RT_TRAP_ADDR");
+		const char* value = KYTY_ENV("KYTY_RT_TRAP_ADDR");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -195,7 +222,7 @@ bool RtAddressTrap() {
 
 bool ClipSpaceData() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_CLIP_SPACE_DATA");
+		const char* value = KYTY_ENV("KYTY_CLIP_SPACE_DATA");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -203,7 +230,7 @@ bool ClipSpaceData() {
 
 bool ExportMappingData() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_EXPORT_MAPPING_DATA");
+		const char* value = KYTY_ENV("KYTY_EXPORT_MAPPING_DATA");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -211,7 +238,7 @@ bool ExportMappingData() {
 
 bool PushDataEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_PUSH_DATA");
+		const char* value = KYTY_ENV("KYTY_PUSH_DATA");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -219,7 +246,7 @@ bool PushDataEnabled() {
 
 bool StageDescriptorSets() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_STAGE_SETS");
+		const char* value = KYTY_ENV("KYTY_STAGE_SETS");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -227,7 +254,7 @@ bool StageDescriptorSets() {
 
 bool ShaderDataUniform() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_SHADER_DATA_UBO");
+		const char* value = KYTY_ENV("KYTY_SHADER_DATA_UBO");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -238,7 +265,7 @@ bool BufferStrideAsData() {
 	// stages' shader data into a storage buffer (about 10% fewer fps). v428: on again; with 256
 	// bytes (v426) it costs nothing measurable (g6u_str64b 26.4 fps against 25.8-26.8 without).
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_BUFFER_STRIDE_DATA");
+		const char* value = KYTY_ENV("KYTY_BUFFER_STRIDE_DATA");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -266,7 +293,16 @@ void AllocateBindings(Program& program, uint32_t push_data_start_dword, bool lds
 	           });
 	next.srt_verify = SrtVerifyEnabled() && program.stage == ShaderType::Compute &&
 	                  !program.srt_reads.empty();
-	next.loop_guard = !program.dispatcher_fallback && LoopGuardApplies(program.shader_hash);
+	// w145: KYTY_LOOP_GUARD_CS=<blocks>: every compute shader up to that size (not the ray-tracing splits, which have their own
+	// caps). A loop over data that is half written or gone (a ray-tracing tree, a list) ran until Windows
+	// reset the graphics card: at the title (bad108e7) and while loading a level.
+	static const size_t guard_compute = [] { // the most blocks a guarded program has (large ones compile for 20 s with it)
+		const char* value = KYTY_ENV("KYTY_LOOP_GUARD_CS");
+		return value != nullptr ? static_cast<size_t>(std::strtoul(value, nullptr, 10)) : size_t {0};
+	}();
+	next.loop_guard = !program.dispatcher_fallback &&
+	                  (LoopGuardApplies(program.shader_hash) ||
+	                   (program.blocks.size() <= guard_compute && program.stage == ShaderType::Compute && program.rt_role == RtRole::None));
 	next.clip_space = clip_space && ClipSpaceData();
 	next.buffer_stride_count = BufferStrideAsData() ? static_cast<uint8_t>(std::min<size_t>(program.info.buffers.size(), 0xffu)) : uint8_t {0};
 	next.export_mapping = program.stage == ShaderType::Pixel && ExportMappingData() &&

@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
+#include "common/cachedGetenv.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/ir/BindlessBindings.h"
 
@@ -20,7 +21,7 @@ bool FloatControlsDisabled(uint64_t shader_hash) {
 			bool                  all = false;
 			std::vector<uint64_t> hashes;
 		} result;
-		const char* value = std::getenv("KYTY_NO_FLOAT_CONTROLS");
+		const char* value = KYTY_ENV("KYTY_NO_FLOAT_CONTROLS");
 		if (value == nullptr) {
 			return result;
 		}
@@ -244,7 +245,7 @@ uint32_t PushConstantBlockType(EmitterState& state) {
 // schedule the position math differently per pipeline. KYTY_INVARIANT_POSITION=0 leaves it out.
 static bool InvariantPosition() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_INVARIANT_POSITION");
+		const char* value = KYTY_ENV("KYTY_INVARIANT_POSITION");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -392,7 +393,7 @@ void DefineBindlessImages(EmitterState& state) {
 // an earlier command): NonWritable. KYTY_HOST_BUFFERS_NONWRITABLE=0 leaves them undecorated.
 bool HostBuffersNonWritable() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_HOST_BUFFERS_NONWRITABLE");
+		const char* value = KYTY_ENV("KYTY_HOST_BUFFERS_NONWRITABLE");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -626,9 +627,25 @@ void DefineUsedRtDescriptors(EmitterState& state) {
 		return id;
 	};
 	// The array lengths are the fixed set layout's (RtFixedDescriptorCount), not the program's counts.
+	// w91: the sampler and image arrays are runtime arrays. Their capacity grows with the merged
+	// program's count (RtArrayCapacity), but a shared callable's module is taken again in later
+	// generations and splits: one compiled at capacity 16 then indexed 16 or more from its shader
+	// record reads past its declared array (undefined; on the device a sampler or image read at GPU
+	// address 0, the RT device losses at rcall.*.spv's OpLoad from "samplers"). A runtime array has
+	// no length of its own: the index is checked against the host's set, whose slots up to the
+	// capacity are all written (descriptors.cpp, KYTY_RT_NULL_SLOTS). KYTY_RT_RUNTIME_ARRAYS=0: as before.
+	static const bool runtime_arrays = [] {
+		const char* value = KYTY_ENV("KYTY_RT_RUNTIME_ARRAYS");
+		return value == nullptr || value[0] != '0';
+	}();
 	const auto ArrayType = [&](Kind kind, uint32_t type) {
 		const auto* binding = IR::FindBinding(bindings, kind);
 		const auto  count   = binding != nullptr ? static_cast<uint32_t>(binding->resources.size()) : 0u;
+		if (runtime_arrays && kind != Kind::Buffers) {
+			state.builder.RequireExtension("SPV_EXT_descriptor_indexing");
+			state.builder.RequireCapability(spv::CapabilityRuntimeDescriptorArray);
+			return state.builder.Type(spv::OpTypeRuntimeArray, type);
+		}
 		return state.builder.Type(spv::OpTypeArray, type,
 		                          ConstantU32(state, IR::RtFixedDescriptorCount(kind, count)));
 	};
@@ -1007,6 +1024,10 @@ void DefineInputs(EmitterState& state) {
 		const auto variable = DefineInterfaceVariable(state, TypeU32(state), spv::StorageClassInput,
 		                                              "gl_SubgroupInvocationID");
 		state.subgroup_local_invocation_id_variable = variable;
+		if (state.program.rt_role == IR::RtRole::Raygen) {
+			// w131: it may change across a callable call, so Vulkan wants its loads volatile here.
+			state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationVolatile);
+		}
 		state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationBuiltIn,
 		                            spv::BuiltInSubgroupLocalInvocationId);
 		if (state.program.stage == ShaderType::Pixel) {
@@ -1034,7 +1055,7 @@ void DefineOutputs(EmitterState& state) {
 	// KYTY_ZERO_POSITION_GUARD=0 leaves the zero-position clip plane out (2026-10-08: prompt glyphs
 	// went missing in every new game whose session translated a vertex shader with it).
 	static const bool zero_position_guard = [] {
-		const char* value = std::getenv("KYTY_ZERO_POSITION_GUARD");
+		const char* value = KYTY_ENV("KYTY_ZERO_POSITION_GUARD");
 		return value == nullptr || value[0] != '0';
 	}();
 	// The tessellation evaluation shader is the last stage before rasterization in tessellated

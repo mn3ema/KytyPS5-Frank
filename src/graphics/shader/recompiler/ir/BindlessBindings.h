@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_SHADER_RECOMPILER_IR_BINDLESSBINDINGS_H_
 
 #include <array>
+#include "common/cachedGetenv.h"
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -27,7 +28,7 @@ inline constexpr uint32_t BindlessSamplers       = 7;
 inline std::atomic_bool g_bindless_storage_supported {false};
 inline bool BindlessStorageImagesEnabled() {
 	static const bool allowed = [] {
-		const char* value = std::getenv("KYTY_BINDLESS_STORAGE");
+		const char* value = KYTY_ENV("KYTY_BINDLESS_STORAGE");
 		return value == nullptr || value[0] != '0';
 	}();
 	return allowed && g_bindless_storage_supported.load(std::memory_order_relaxed);
@@ -111,6 +112,12 @@ inline constexpr uint32_t BindlessOutOfRangeSlotWord = 0xcfff0u;
 // word BindlessCaptureImages + (key & 0xffff) and every sampler key in BindlessCaptureSamplers +
 // (key & 0xffff); the host prints them ([key-capture]). Above any heap region.
 inline constexpr uint32_t BindlessCaptureImages   = 0xe0000u;
+// w95, KYTY_RT_CRUMBS=1 (diagnostics, shares the KYTY_KEY_CAPTURE area): word RtCrumbBase counts
+// callable image instructions; record n (8 words) at RtCrumbBase + 8 + (n % RtCrumbEntries) * 8:
+// sequence + 1, callable code hash, opcode << 16 | resource, slot, translation, sampler info,
+// done (0xd0e0d0e0 after the instruction), unused.
+inline constexpr uint32_t RtCrumbBase    = 0xe0000u;
+inline constexpr uint32_t RtCrumbEntries = 4096u; // a power of two; 32 K words
 // Diagnostics (KYTY_SLOT_CAPTURE=1, v376): the translation value each bindless lookup read, at
 // BindlessSlotCaptureBase + its translation index (indices below BindlessSlotCaptureEntries; the
 // word after them takes the rest). Between the heap regions and the out-of-range word.
@@ -150,7 +157,7 @@ inline constexpr uint32_t IndirectOutOfRangeWord  = 0xcfff6u;
 inline constexpr uint32_t BindlessProbeActiveWord = 0xcfff8u;
 inline bool BindlessRuntimeProbeEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_BINDLESS_PROBE_RUNTIME");
+		const char* value = KYTY_ENV("KYTY_BINDLESS_PROBE_RUNTIME");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;

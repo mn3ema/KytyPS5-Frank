@@ -92,7 +92,7 @@ DppTargetLane EmitDppMirrorTargetLane(EmitterState& state, uint32_t subid, bool 
 }
 
 DppTargetLane EmitDppTargetLane(EmitterState& state, const IR::DppMoveFlags& flags) {
-	const auto subid = EmitSubgroupLocalInvocationId(state);
+	const auto subid = EmitHostLane(state);
 	const auto control = flags.control;
 	if (flags.dpp8) {
 		return EmitDppPermTargetLane(state, subid, control, 3u);
@@ -124,7 +124,16 @@ DppTargetLane EmitDppTargetLane(EmitterState& state, const IR::DppMoveFlags& fla
 	return {subid, ConstantBool(state, true)};
 }
 
+// w151: in a ray generation whose lanes are waves of their own (RtRaygenAlone) the lane keeps its guest lane
+// number, whatever host lane it runs on after its threads were regrouped (KYTY_RT_SER).
 uint32_t EmitSubgroupLocalInvocationId(EmitterState& state) {
+	if (RtRaygenAlone(state)) {
+		return Binary(state, spv::OpBitwiseAnd, TypeU32(state), EmitLocalInvocationIndex(state), ConstantU32(state, 31u));
+	}
+	return EmitHostLane(state);
+}
+
+uint32_t EmitHostLane(EmitterState& state) {
 	if (state.subgroup_local_invocation_id_variable == 0) {
 		EXIT("SubgroupLocalInvocationId was not declared before SPIR-V function emission\n");
 	}

@@ -17,8 +17,18 @@ VALUE_OPCODE(ReadClockRealtime64, U64)
 VALUE_OPCODE(PayloadLoad, U32, U32)
 VALUE_OPCODE(PayloadStore, Void, U32, U32)
 VALUE_OPCODE(ExecuteCallable, Void, U32, U1)
+// w108 (KYTY_RT_PROBE): probe index, value, guest exec.
+VALUE_OPCODE(RtProbe, Void, U32, U32, U1)
+// w131: a wave-wide stack a ray generation shader keeps in a VGPR's lanes (v_writelane / v_readlane with an
+// SGPR lane): VGPR, slot(, value).
+VALUE_OPCODE(RtStackLoad, U32, U32, U32)
+VALUE_OPCODE(RtStackStore, Void, U32, U32, U32)
 // The callable index of a call target (address low, high) from the pipeline's target table.
 VALUE_OPCODE(RtCallableIndex, U32, U32, U32)
+// w31 hardware RT (ir/RtHw.h): a ray query (origin xyz, direction xyz, t max as f32 bits) and its
+// results by index (0 leaf flags or -1, 1/2 instance address, 3 triangle node, 4 t, 5/6 barycentrics).
+VALUE_OPCODE(RtHwTrace, Void, U32, U32, U32, U32, U32, U32, U32)
+VALUE_OPCODE(RtHwResult, U32, U32)
 VALUE_OPCODE(MeshDrawParameter, U32, U32)
 VALUE_OPCODE(MeshAllocate, Void, U32)
 VALUE_OPCODE(TessellationBase, U32, U32)
@@ -337,6 +347,7 @@ VALUE_OPCODE(ImageAtomicXor64, U64, ImageResource, ImageAddress, U64, U1)
 VALUE_OPCODE(ImageAtomicFMin32, U32, ImageResource, ImageAddress, U32, U1)
 VALUE_OPCODE(ImageAtomicFMax32, U32, ImageResource, ImageAddress, U32, U1)
 VALUE_OPCODE(GetAttribute, U32, U32, U32)
+VALUE_OPCODE(GetAttributeF16, F32, U32, U32, U32)
 VALUE_OPCODE(GetInterpolationParameter, U32, U32, U32, U32)
 VALUE_OPCODE(SetAttribute, Void, U32x4, U1)
 

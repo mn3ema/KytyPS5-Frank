@@ -1,6 +1,8 @@
 #include "graphics/host_gpu/renderer/gpuTiming.h"
+#include "common/cachedGetenv.h"
 
 #include "common/assert.h"
+#include "common/floorStats.h"
 #include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -8,6 +10,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/renderStats.h"
 
+#include <filesystem>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -53,6 +56,8 @@ struct Pair {
 	uint32_t queue  = 0;
 	uint32_t gap_mask     = 0; // what was recorded between the previous timed command and this one
 	uint32_t gap_barriers = 0;
+	uint32_t groups       = 0; // v454: guest dispatch workgroups (0: indirect or not a dispatch)
+	uint32_t threads      = 0; // v460: threads per workgroup (0: not known)
 };
 
 struct Block {
@@ -69,6 +74,9 @@ struct Stat {
 	double   ms    = 0.0;
 	uint64_t count = 0;
 	uint32_t kind  = 0;
+	uint64_t invocations = 0; // v460: dispatches with known groups and threads
+	uint64_t unknown     = 0; // v460: dispatches without (indirect)
+	double   known_ms    = 0.0; // v460: GPU time of the dispatches counted in invocations
 };
 
 // v445m, the whole window ("GpuWindow", "GpuGapPair", "GpuKey" lines when it closes): every
@@ -117,6 +125,11 @@ struct State {
 	// The window's summary (GapPair).
 	std::unordered_map<uint64_t, GapPair>  window_pairs;
 	std::unordered_map<uint64_t, Stat>     window_stats; // by key; key 0: all gaps inside command buffers
+	// v454 ("GpuGroups"): guest dispatches by workgroup count (bucket 0: indirect; b >= 1: groups in
+	// [2^(b-1), 2^b)), their GPU time, and the shortest one; the small buckets bound the fixed cost.
+	std::array<double, 20>                 groups_ms {};
+	std::array<uint64_t, 20>               groups_n {};
+	std::array<double, 20>                 groups_min {};
 	double                                 window_span_ms    = 0.0;
 	double                                 window_short_ms   = 0.0; // gaps under 2 us: not attributed
 	uint64_t                               window_short_n    = 0;
@@ -153,10 +166,10 @@ struct Window {
 	uint64_t count = 0;
 };
 
-const Window& GetWindow() {
-	static const Window window = [] {
+Window& GetWindow() {
+	static Window window = [] {
 		Window result;
-		const char* value = std::getenv("KYTY_GPU_TIMING");
+		const char* value = KYTY_ENV("KYTY_GPU_TIMING");
 		if (value != nullptr) {
 			char* end    = nullptr;
 			result.first = std::strtoull(value, &end, 10);
@@ -190,6 +203,23 @@ void ReadBlock(State& state, Block& block) {
 					window.ms += static_cast<double>(after - before) * state.period_ns / 1e6;
 					window.count++;
 					window.kind = pair.kind;
+					if (pair.kind == Dispatch) {
+						if (pair.groups != 0 && pair.threads != 0) {
+							window.invocations += uint64_t {pair.groups} * pair.threads;
+							window.known_ms += static_cast<double>(after - before) * state.period_ns / 1e6;
+						} else {
+							window.unknown++;
+						}
+						size_t bucket = 0;
+						if (pair.groups != 0) {
+							bucket = 1;
+							for (uint32_t g = pair.groups; g > 1u && bucket < 19u; g >>= 1u) bucket++;
+						}
+						const double ms = static_cast<double>(after - before) * state.period_ns / 1e6;
+						if (state.groups_n[bucket] == 0 || ms < state.groups_min[bucket]) state.groups_min[bucket] = ms;
+						state.groups_ms[bucket] += ms;
+						state.groups_n[bucket]++;
+					}
 					if (pair.kind < WorkKindBase) {
 						const auto q = (std::min)(pair.queue, QueueSlots - 1);
 						state.queue_ms[q] += static_cast<double>(after - before) * state.period_ns / 1e6;
@@ -379,10 +409,25 @@ void AfterSlow(RenderContext& context, CommandBuffer& buffer, uint64_t key, uint
 		return;
 	}
 	const auto base = static_cast<uint32_t>(block - state.blocks.data()) * BlockQueries;
+	// v499 (KYTY_GPU_TIMING_SERIAL=1, diagnostics): a full barrier before a timed dispatch's closing
+	// timestamp, so the timestamp cannot be written while the dispatch's waves still run. The long
+	// "gaps" after dispatches followed by a guest barrier (v497 [gap-dump]) may be the tail of the
+	// dispatch itself; with this they move into the dispatch's own time if so.
+	static const bool serial = [] {
+		const char* value = KYTY_ENV("KYTY_GPU_TIMING_SERIAL");
+		return value != nullptr && value[0] == '1';
+	}();
+	if (serial && kind == Dispatch) {
+		vk::MemoryBarrier full {};
+		full.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+		full.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+		buffer.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eAllCommands,
+		                                {}, 1, &full, 0, nullptr, 0, nullptr);
+	}
 	buffer.Handle().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, state.pool,
 	                               base + block->used);
 	block->pairs.push_back({static_cast<uint32_t>(block->open), block->used, key, kind, t_queue,
-	                        block->open_mask, block->open_barriers});
+	                        block->open_mask, block->open_barriers, kind == Dispatch ? t_dispatch_groups : 0u, kind == Dispatch ? t_dispatch_threads : 0u});
 	block->used++;
 	block->open = -1;
 }
@@ -399,6 +444,8 @@ static void ReportWindow(State& state, uint64_t first_frame, uint64_t frames) {
 	std::unordered_map<uint64_t, std::string> work_names;
 	std::unordered_map<uint64_t, uint32_t>    lanes;
 	double                                    span = 0.0, short_ms = 0.0, cross_ms = 0.0;
+	std::array<double, 20>                    groups_ms {}, groups_min {};
+	std::array<uint64_t, 20>                  groups_n {};
 	uint64_t                                  short_n = 0, cross_n = 0;
 	{
 		std::lock_guard lock(state.stats_mutex);
@@ -418,6 +465,12 @@ static void ReportWindow(State& state, uint64_t first_frame, uint64_t frames) {
 		cross_n  = state.window_cross_n;
 		state.window_pairs.clear();
 		state.window_stats.clear();
+		groups_ms  = state.groups_ms;
+		groups_n   = state.groups_n;
+		groups_min = state.groups_min;
+		state.groups_ms  = {};
+		state.groups_n   = {};
+		state.groups_min = {};
 	}
 	const auto name_of = [&](uint64_t key, uint32_t kind) -> std::string {
 		char text[96];
@@ -461,8 +514,21 @@ static void ReportWindow(State& state, uint64_t first_frame, uint64_t frames) {
 	              static_cast<double>(attributed_n) * per, short_ms * per, static_cast<double>(short_n) * per,
 	              cross_ms * per, static_cast<double>(cross_n) * per);
 	out += line;
+	for (size_t b = 0; b < groups_n.size(); b++) {
+		if (groups_n[b] == 0) continue;
+		char range[48];
+		if (b == 0) {
+			std::snprintf(range, sizeof(range), "indirect");
+		} else {
+			std::snprintf(range, sizeof(range), "%u-%u groups", 1u << (b - 1u), (1u << b) - 1u);
+		}
+		std::snprintf(line, sizeof(line), "GpuGroups %-20s %8.1f/f %8.3fms/f avg %8.2fus min %8.2fus\n", range,
+		              static_cast<double>(groups_n[b]) * per, groups_ms[b] * per,
+		              1000.0 * groups_ms[b] / static_cast<double>(groups_n[b]), 1000.0 * groups_min[b]);
+		out += line;
+	}
 	static const size_t top = [] {
-		const char* value = std::getenv("KYTY_GPU_GAP_PAIRS_TOP");
+		const char* value = KYTY_ENV("KYTY_GPU_GAP_PAIRS_TOP");
 		return value != nullptr ? static_cast<size_t>(std::strtoull(value, nullptr, 10)) : size_t {60};
 	}();
 	std::sort(pairs.begin(), pairs.end(), [](const GapPair& a, const GapPair& b) { return a.ms > b.ms; });
@@ -510,10 +576,13 @@ static void ReportWindow(State& state, uint64_t first_frame, uint64_t frames) {
 	              keys.size());
 	out += line;
 	for (const auto& [key, stat]: keys) {
-		std::snprintf(line, sizeof(line), "GpuKey  %8.3fms/f %8.1f/f avg %8.1fus | %s\n", stat.ms * per,
-		              static_cast<double>(stat.count) * per,
+		std::snprintf(line, sizeof(line), "GpuKey  %8.3fms/f %8.1f/f avg %8.1fus | %s | inv %.0f/f ns/inv %.3f indirect %.1f/f\n",
+		              stat.ms * per, static_cast<double>(stat.count) * per,
 		              stat.count != 0 ? stat.ms * 1e3 / static_cast<double>(stat.count) : 0.0,
-		              key == 0 ? "between (all gaps inside command buffers)" : name_of(key, stat.kind).c_str());
+		              key == 0 ? "between (all gaps inside command buffers)" : name_of(key, stat.kind).c_str(),
+		              static_cast<double>(stat.invocations) * per,
+		              stat.invocations != 0 ? stat.known_ms * 1e6 / static_cast<double>(stat.invocations) : 0.0,
+		              static_cast<double>(stat.unknown) * per);
 		out += line;
 		if (out.size() > (1u << 16u)) {
 			std::fputs(out.c_str(), stderr);
@@ -583,7 +652,8 @@ static void ReportWork(State& state) {
 
 void Present(uint64_t frame) {
 	BarrierReason::NoteFrame(); // KYTY_BARRIER_REASON_STATS
-	const auto& window = GetWindow();
+	Detail::g_frames.fetch_add(1, std::memory_order_relaxed); // v462: KYTY_UPLOAD_STATS
+	auto& window = GetWindow();
 	static const bool census = [&window] {
 		const bool on = window.count != 0 || RenderStats::Enabled();
 		Detail::g_census.store(on, std::memory_order_relaxed);
@@ -723,7 +793,7 @@ void Present(uint64_t frame) {
 		std::fprintf(stderr, "GpuTiming frame %" PRIu64 ": span=%.1fms commands=%.1fms\n", frame,
 		             total, timed);
 		static const size_t top = [] {
-			const char* value = std::getenv("KYTY_GPU_TIMING_TOP");
+			const char* value = KYTY_ENV("KYTY_GPU_TIMING_TOP");
 			return value != nullptr ? static_cast<size_t>(std::strtoull(value, nullptr, 10)) : size_t {20};
 		}();
 		for (size_t i = 0; i < sorted.size() && i < top; i++) {
@@ -740,6 +810,63 @@ void Present(uint64_t frame) {
 			             key, stat.ms, stat.count);
 		}
 		std::fflush(stderr);
+	}
+	// w152, KYTY_GPU_TIMING_FILE=<path>: whenever that file appears a window starts (the file is removed), so
+	// a test script can time the same place in every run. KYTY_GPU_TIMING still gives the frame count.
+	static const char* const go_file = KYTY_ENV("KYTY_GPU_TIMING_FILE");
+	// w209, KYTY_GPU_TIMING_AUTO=<ms>: a window starts by itself after a second in which the GPU thread waited at
+	// least that long for the host GPU and the game flipped fewer than KYTY_GPU_TIMING_AUTO_FPS times (needs
+	// KYTY_FLOOR_LOG=1, whose counters it reads).
+	static const double auto_ms = [] {
+		const char* value = KYTY_ENV("KYTY_GPU_TIMING_AUTO");
+		return value != nullptr ? std::strtod(value, nullptr) : 0.0;
+	}();
+	bool auto_go = false;
+	if (auto_ms > 0.0 && Common::FloorStats::Enabled()) {
+		static const double auto_fps = [] {
+			const char* value = KYTY_ENV("KYTY_GPU_TIMING_AUTO_FPS");
+			return value != nullptr ? std::strtod(value, nullptr) : 12.0;
+		}();
+		static auto     since = std::chrono::steady_clock::now();
+		static auto     fired = since - std::chrono::seconds(20);
+		static uint64_t wait_before = 0, flips_before = 0;
+		static uint32_t windows     = 0;
+		const auto      now         = std::chrono::steady_clock::now();
+		const double    seconds     = std::chrono::duration<double>(now - since).count();
+		if (seconds >= 1.0) {
+			const auto&    floor = Common::FloorStats::Get();
+			const uint64_t wait  = floor.gpu_wait_ns.load(std::memory_order_relaxed);
+			const uint64_t flips = floor.flip_requests.load(std::memory_order_relaxed);
+			const double   waited = static_cast<double>(wait - wait_before) * 1e-6 / seconds;
+			const double   fps    = static_cast<double>(flips - flips_before) / seconds;
+			// (below 2 fps it is loading or a build, not a slow picture)
+			if (waited >= auto_ms && fps < auto_fps && fps >= 2.0 && windows < 5 &&
+			    now - fired >= std::chrono::seconds(20) &&
+			    (frame < window.first || frame >= window.first + window.count + 9u)) {
+				auto_go = true;
+				fired   = now;
+				windows++;
+				std::fprintf(stderr, "[gpu-spell] #%u: %.1f fps, GPU waits %.0f ms/s: timing the next %llu frames\n",
+				             windows, fps, waited, static_cast<unsigned long long>(window.count));
+			}
+			wait_before  = wait;
+			flips_before = flips;
+			since        = now;
+		}
+	}
+	if (auto_go ||
+	    (go_file != nullptr && frame % 16u == 0 && (frame < window.first || frame >= window.first + window.count + 9u))) {
+		std::error_code error;
+		if (auto_go || std::filesystem::remove(go_file, error)) {
+			window.first         = frame + 1u;
+			state.window_frames  = 0;
+			state.window_printed = false;
+			std::lock_guard lock(state.stats_mutex);
+			state.window_pairs.clear();
+			state.window_stats.clear();
+			state.window_span_ms = state.window_short_ms = state.window_cross_ms = 0.0;
+			state.window_short_n = state.window_cross_n = 0;
+		}
 	}
 	const bool active = frame >= window.first && frame - window.first < window.count;
 	Detail::g_active.store(active, std::memory_order_relaxed);

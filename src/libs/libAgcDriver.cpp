@@ -11,7 +11,26 @@ LIB_VERSION("Graphics5", 1, "Graphics5", 1, 1);
 
 namespace Gen5 = Graphics::Gen5;
 
+// Packet sizes GTA VI asks for (upstream 30a7b130).
+static uint64_t KYTY_SYSV_ABI AgcDcbAtomicMemGetSize() {
+	return 9 * sizeof(uint32_t);
+}
+static uint64_t KYTY_SYSV_ABI AgcAcbEventWriteGetSize() {
+	return 2 * sizeof(uint32_t);
+}
+static uint64_t KYTY_SYSV_ABI AgcAcbRewindGetSize() {
+	return Gen5::AgcDcbRewindGetSize();
+}
+static uint64_t KYTY_SYSV_ABI AgcDcbStallCommandBufferParserGetSize() {
+	return 2 * sizeof(uint32_t);
+}
+
 LIB_DEFINE(InitAgcDriver_1) {
+	LIB_FUNC("da1Sm8-QDoU", AgcDcbAtomicMemGetSize); // sceAgcAcbAtomicMemGetSize
+	LIB_FUNC("oz6zQq1JwCE", AgcDcbAtomicMemGetSize);
+	LIB_FUNC("Y-5vneiBtzk", AgcAcbEventWriteGetSize);
+	LIB_FUNC("0ZOG0jc9nRg", AgcAcbRewindGetSize);
+	LIB_FUNC("+u6dKSLWM2o", AgcDcbStallCommandBufferParserGetSize);
 	PRINT_NAME_ENABLE(true);
 
 	LIB_FUNC("23LRUSvYu1M", Gen5::AgcInit);
@@ -155,6 +174,7 @@ LIB_DEFINE(InitAgcDriver_1) {
 	LIB_FUNC("k-JpyR2dYAM", Gen5::AgcCondExecPatchSetEnd);
 	LIB_FUNC("3ZWa3AoyWZQ", Gen5::AgcCondExecPatchSetCommandAddress);
 	LIB_FUNC("ziVA3whp3p4", Gen5::AgcRewindPatchSetRewindState);
+	LIB_FUNC("W0WEyog0f74", Gen5::AgcAcquireMemSetEngine);
 	LIB_FUNC("YUeqkyT7mEQ", Gen5::AgcDcbSetFlip);
 }
 

@@ -1,4 +1,5 @@
 #include "graphics/presentation/videoOut.h"
+#include "common/cachedGetenv.h"
 #include "graphics/host_gpu/renderer/syncToggle.h"
 #include "common/floorStats.h"
 #include "common/fpsLog.h"
@@ -923,7 +924,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 	// vs 91%, 28.9 vs 28.0 fps, 1% low 24.0 vs 23.2, frames >= 50 ms 0.5 vs 3.6 per minute);
 	// KYTY_FLIP_IMMEDIATE=0 turns it off.
 	static const bool flip_immediate = [] {
-		const char* value = std::getenv("KYTY_FLIP_IMMEDIATE");
+		const char* value = KYTY_ENV("KYTY_FLIP_IMMEDIATE");
 		return value == nullptr || value[0] != '0';
 	}();
 	int64_t total_wait = 0;
@@ -1735,7 +1736,7 @@ namespace {
 void ScanDwordAtFlip() {
 	static const std::array<uint64_t, 3> setting = [] {
 		std::array<uint64_t, 3> result {0, 0, 0};
-		if (const char* value = std::getenv("KYTY_SCAN_DWORD"); value != nullptr) {
+		if (const char* value = KYTY_ENV("KYTY_SCAN_DWORD"); value != nullptr) {
 			char* end = nullptr;
 			result[0] = std::strtoull(value, &end, 16);
 			if (end != nullptr && *end == ':') result[1] = std::strtoull(end + 1, &end, 10);
@@ -1996,7 +1997,7 @@ KYTY_SYSV_ABI int VideoOutWaitVblank(int handle) {
 // VideoOutGetOutputStatus reports, whatever the window or param.json say. 0: not forced.
 static uint32_t ForcedOutputResolution() {
 	static const uint32_t value = [] {
-		const char* text = std::getenv("KYTY_OUTPUT_RESOLUTION");
+		const char* text = KYTY_ENV("KYTY_OUTPUT_RESOLUTION");
 		if (text == nullptr) return 0u;
 		const std::string v(text);
 		if (v == "1080" || v == "1080p") return 1u;

@@ -127,6 +127,8 @@ bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t
 // GPU thread: IsGpuBufferWritten, or some byte is downloading (its download not yet published), so
 // a host read would wait for the GPU either way (v446p, SRT diagnostics).
 [[nodiscard]] bool     IsGpuBufferPending(uint64_t vaddr, uint64_t size);
+// GPU thread: some byte of [vaddr, vaddr + size) is downloading (its download not yet published).
+[[nodiscard]] bool     IsGpuBufferDownloading(uint64_t vaddr, uint64_t size);
 // GPU thread: starts the download of the GPU-written bytes of [vaddr, vaddr + size) without
 // waiting for it (KYTY_SRT_DEFER). Returns the scheduler tick whose completion (and priority
 // operations) publish them, or 0 when nothing is pending and an ordinary read may proceed.
@@ -139,6 +141,11 @@ bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t
 // work has written any of them, else nullptr. Current until the GPU thread marks them
 // GPU-written or the guest remaps them.
 [[nodiscard]] const uint8_t* FindGpuCleanBacking(uint64_t vaddr, uint64_t size);
+// w239: where the emulation of a trapped load of [vaddr, vaddr + size) would read its bytes
+// (TryReadCleanFaultingBytes), or nullptr when that load has to go through the fault handler.
+[[nodiscard]] const uint8_t* FindCleanWatchedBacking(uint64_t vaddr, uint64_t size);
+// v495 W4: the backing alone, without the GPU-dirty question (the caller knows the range is clean).
+[[nodiscard]] const uint8_t* FindBackingUnchecked(uint64_t vaddr, uint64_t size);
 // Lets the calling thread make the GPU thread's clean-backing queries (FindGpuCleanBacking,
 // TryReadGpuCleanBacking) while the GPU thread waits for it and makes only the same read-only
 // queries itself: the stage-preparation helper (pipelineCache.cpp, StagePrepWorker).

@@ -1,6 +1,15 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 
 #include "common/assert.h"
+#include "common/cachedGetenv.h"
+#include "common/frameSkips.h"
+#include "common/virtualMemory.h"
+#include "graphics/host_gpu/renderer/commandScheduler.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/imageHistory.h"
@@ -310,6 +319,59 @@ bool FormatsCompatible(vk::Format base, vk::Format view) noexcept {
 
 } // namespace ImageViewOps
 
+// w198 (Mac, 12-25: 10 GB of PC memory gone in 35 minutes of play): the game fades a streamed texture's minimum LOD in
+// steps of 1/256 and every step was a view of its own, kept until the texture went away (320,000 texture updates in
+// that hour; the memory followed them, about 30 KB each, and came back only at the title). And each lookup walked them
+// all. Now the clamp goes in steps of KYTY_VIEW_LOD_STEP/256 (16; 1 = as before), rounded down, so the whole part (the
+// finest level the game has loaded) stays; and a clamped view nobody asked for in KYTY_VIEW_KEEP_FRAMES frames (600;
+// 0 = never dropped) that no bindless slot holds is destroyed once the GPU is past it.
+static std::atomic<uint64_t> g_views_made {0}, g_views_freed {0}, g_views_trimmed {0}, g_views_most {0};
+
+void NoteViewsFreed(uint64_t count) { g_views_freed.fetch_add(count, std::memory_order_relaxed); }
+
+static void ReportViews() {
+	static std::atomic<int64_t> next {0};
+	const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	auto       due = next.load(std::memory_order_relaxed);
+	if (now < due || !next.compare_exchange_strong(due, now + 20, std::memory_order_relaxed)) {
+		return;
+	}
+	const auto made = g_views_made.load(std::memory_order_relaxed), freed = g_views_freed.load(std::memory_order_relaxed);
+	std::fprintf(stderr, "[views] made %llu, there now %llu, dropped as unused %llu, most of one image %llu\n", static_cast<unsigned long long>(made),
+	             static_cast<unsigned long long>(made - std::min(made, freed)), static_cast<unsigned long long>(g_views_trimmed.load(std::memory_order_relaxed)),
+	             static_cast<unsigned long long>(g_views_most.load(std::memory_order_relaxed)));
+}
+
+void Image::TrimViews(uint64_t frame) {
+	static const uint64_t keep = [] {
+		const char* value = KYTY_ENV("KYTY_VIEW_KEEP_FRAMES");
+		return value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {600};
+	}();
+	if (keep == 0 || views.size() < 4 || g_image_view_in_slot == nullptr) {
+		return;
+	}
+	std::vector<vk::ImageView> gone;
+	std::erase_if(views, [&](const CachedImageView& cached) {
+		if (cached.info.min_lod == 0 || static_cast<bool>(cached.info.usage & vk::ImageUsageFlagBits::eStorage) ||
+		    frame - std::min(frame, cached.used) < keep || g_image_view_in_slot(cached.view)) {
+			return false;
+		}
+		NoteImageView(cached.view, *this, false);
+		gone.push_back(cached.view);
+		return true;
+	});
+	if (gone.empty()) {
+		return;
+	}
+	g_views_trimmed.fetch_add(gone.size(), std::memory_order_relaxed);
+	NoteViewsFreed(gone.size());
+	m_scheduler.DeferRelease([device = m_graphics.device, gone = std::move(gone)] {
+		for (const auto view: gone) {
+			device.destroyImageView(view, nullptr);
+		}
+	});
+}
+
 vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 	latest_view_level = static_cast<uint8_t>(std::min<uint32_t>(view_info.base_level, 0xfeu));
 	lowest_view_level = std::min(lowest_view_level, latest_view_level);
@@ -348,8 +410,16 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 		normalized.aspect = vk::ImageAspectFlagBits::eStencil;
 	}
 	normalized.usage = is_storage ? vk::ImageUsageFlagBits::eStorage : vk::ImageUsageFlags {};
-	for (const auto& cached: views) {
+	static const uint32_t lod_step = [] {
+		const char* value = KYTY_ENV("KYTY_VIEW_LOD_STEP");
+		const auto  step  = value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 16u;
+		return step != 0 && step <= 256u && (step & (step - 1u)) == 0 ? step : 16u;
+	}();
+	normalized.min_lod &= ~(lod_step - 1u); // w198
+	const uint64_t frame = Common::FrameSkips::g_guest_flips.load(std::memory_order_relaxed);
+	for (auto& cached: views) {
 		if (cached.info == normalized) {
+			cached.used = frame;
 			return cached.view;
 		}
 	}
@@ -383,6 +453,20 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 		     image.layers);
 	}
 
+	// w89: a sampled 2D or 2D-array view of a 3D image is undefined without sampler2DViewOf3D (not
+	// enabled): named in the log, wherever it is asked for.
+	if (slice_view && !is_storage && (image.usage & vk::ImageUsageFlagBits::eSampled)) {
+		static std::atomic<uint32_t> told {0};
+		if (const auto n = told.fetch_add(1, std::memory_order_relaxed); n < 32u || (n & (n + 1u)) == 0) {
+			std::fprintf(stderr,
+			             "[slice-view] #%u: sampled view type %d of a 3D image (guest 0x%016llx %ux%ux%u, "
+			             "levels %u+%u, layers %u+%u)\n",
+			             n + 1u, static_cast<int>(normalized.type),
+			             static_cast<unsigned long long>(info.data.address), image.extent.width,
+			             image.extent.height, image.extent.depth, normalized.base_level, normalized.level_count,
+			             normalized.base_layer, normalized.layer_count);
+		}
+	}
 	vk::ImageViewUsageCreateInfo usage {};
 	usage.usage = is_storage ? vk::ImageUsageFlagBits::eStorage
 	                         : image.usage & ~vk::ImageUsageFlagBits::eStorage;
@@ -422,7 +506,37 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 	    info.data.address, static_cast<uint32_t>(normalized.format),
 	    static_cast<vk::ImageAspectFlags::MaskType>(normalized.aspect), normalized.base_level,
 	    normalized.level_count, normalized.base_layer, normalized.layer_count);
-	views.push_back({normalized, view});
+	{ // w199, KYTY_VIEW_TEST=<n>: once, at frame 3000: what n views of one texture cost the PC's memory, made and destroyed.
+		static const uint32_t test = [] {
+			const char* value = KYTY_ENV("KYTY_VIEW_TEST");
+			return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
+		}();
+		static std::atomic<bool> tested {false};
+		if (test != 0 && frame > 3000 && normalized.min_lod != 0 && normalized.level_count > 4 && !tested.exchange(true)) {
+			uint64_t limit = 0, before = 0, with = 0, after = 0;
+			(void)Common::VirtualMemory::QueryCommit(limit, before);
+			std::vector<vk::ImageView> made;
+			made.reserve(test);
+			for (uint32_t i = 0; i < test; i++) {
+				min_lod.minLod = static_cast<float>(normalized.base_level) + static_cast<float>(1u + i % 1000u) / 256.0f;
+				vk::ImageView one = nullptr;
+				if (m_graphics.device.createImageView(&create, nullptr, &one) != vk::Result::eSuccess) break;
+				made.push_back(one);
+			}
+			(void)Common::VirtualMemory::QueryCommit(limit, with);
+			for (const auto one: made) m_graphics.device.destroyImageView(one, nullptr);
+			(void)Common::VirtualMemory::QueryCommit(limit, after);
+			std::fprintf(stderr, "[view-test] %zu views took %lld MB; destroyed: %lld MB came back\n", made.size(),
+			             static_cast<long long>(before - with) / (1 << 20), static_cast<long long>(after - with) / (1 << 20));
+		}
+	}
+	TrimViews(frame); // w198
+	views.push_back({normalized, view, frame});
+	g_views_made.fetch_add(1, std::memory_order_relaxed);
+	if (views.size() > g_views_most.load(std::memory_order_relaxed)) {
+		g_views_most.store(views.size(), std::memory_order_relaxed);
+	}
+	ReportViews();
 	NoteImageView(view, *this, true);
 	return view;
 }

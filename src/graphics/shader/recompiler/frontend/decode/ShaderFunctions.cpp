@@ -1,7 +1,14 @@
 #include "graphics/shader/recompiler/frontend/decode/ShaderFunctions.h"
+#include "common/cachedGetenv.h"
 
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/shaderBindings.h"
+#include "graphics/shader/recompiler/ir/RtCallable.h"
+#include <mutex>
+#include <atomic>
+#include <fstream>
+#include <string>
+#include <unordered_set>
 
 #include <algorithm>
 #include <fmt/format.h>
@@ -27,7 +34,7 @@ constexpr uint32_t MaxFunctionWords  = 4096;
 // expansions out. KYTY_MAX_EXPANDED_WORDS=<n> overrides it.
 uint32_t MaxExpandedWordsLimit() {
 	static const uint32_t limit = [] {
-		const char* value = std::getenv("KYTY_MAX_EXPANDED_WORDS");
+		const char* value = KYTY_ENV("KYTY_MAX_EXPANDED_WORDS");
 		const auto  n     = value != nullptr ? std::strtoul(value, nullptr, 10) : 262144ul;
 		return static_cast<uint32_t>(std::clamp<unsigned long>(n, 4096ul, 1ul << 22u));
 	}();
@@ -35,6 +42,10 @@ uint32_t MaxExpandedWordsLimit() {
 }
 constexpr uint64_t MaxCallTableBytes = 16u * 1024u * 1024u;
 constexpr size_t   MaxCallTargets    = 256;
+// w102: a callable split does not inline its targets, so the inliner's bound does not apply (the target
+// table has 4096 slots). The war room's material table went past 256 (Mac, 12-19 04:24).
+constexpr size_t   MaxSplitTargets   = 2048;
+thread_local size_t t_max_call_targets = MaxCallTargets;
 
 bool IsCall(uint32_t word) {
 	return (word & 0xff80ff00u) == 0xbe802100u && ((word >> 16u) & 127u) != 125u;
@@ -554,7 +565,11 @@ bool ResolveCalls(const ShaderAnalysis& analysis, uint64_t base,
 				reason = "shader call table needs unsupported bounds or addressing";
 				return false;
 			}
-			std::vector<uint32_t> table(size / 4u);
+			// w218: kept between calls (5.8 MB for the title's material table: zeroed and faulted in every time).
+			thread_local std::vector<uint32_t> table_words;
+			if (table_words.size() < size / 4u) table_words.resize(size / 4u);
+			const std::span<uint32_t> table(table_words.data(), static_cast<size_t>(size / 4u));
+			std::array<uint64_t, 1024> seen {}; // addresses already in the set (0 never is)
 			if (!read(descriptor.Base48(), table)) {
 				reason = "shader call table is not fully mapped";
 				return false;
@@ -565,8 +580,11 @@ bool ResolveCalls(const ShaderAnalysis& analysis, uint64_t base,
 				const uint64_t address =
 				    table[offset / 4u] | (uint64_t {table[offset / 4u + 1u]} << 32u);
 				if (address == 0) continue; // A runtime null target takes the explicit trap path.
+				auto& last = seen[(address * 0x9e3779b97f4a7c15ull) >> 54u];
+				if (last == address) continue;
+				last = address;
 				addresses.insert(address);
-				if (addresses.size() > MaxCallTargets) {
+				if (addresses.size() > t_max_call_targets) {
 					reason = "shader call table exceeds the bounded target count";
 					return false;
 				}
@@ -844,17 +862,87 @@ bool InlineShaderFunctions(std::span<const uint32_t> code, uint64_t base,
 	return ok;
 }
 
+// w216: a split shader's decoded form, kept while its code is the same (there are four such shaders).
+static std::shared_ptr<const ShaderAnalysis> SplitAnalysis(std::span<const uint32_t> code) {
+	static std::mutex                                          mutex;
+	static std::vector<std::shared_ptr<const ShaderAnalysis>> kept;
+	std::lock_guard                                            lock(mutex);
+	for (const auto& analysis: kept) {
+		if (std::ranges::equal(analysis->code, code)) return analysis;
+	}
+	auto analysis = std::make_shared<ShaderAnalysis>();
+	AnalyzeShader(code, *analysis);
+	if (kept.size() >= 32u) kept.erase(kept.begin());
+	kept.push_back(analysis);
+	return analysis;
+}
+
+// w218: what ReadFunction made of the guest's code at an address, for every split of the session. `raw` is every word it read;
+// it depends on nothing else but the return register and the wave size (both in the key).
+struct SplitDecoded {
+	IR::RtCode  raw;
+	IR::RtCode  code; // returns replaced by s_endpgm; empty: not a callable function
+	std::string reason;
+};
+static std::mutex                                                       g_split_decoded_mutex;
+static std::unordered_map<uint64_t, std::shared_ptr<const SplitDecoded>> g_split_decoded;
+static uint64_t SplitDecodedKey(uint64_t address, uint32_t return_reg, uint32_t wave_size) {
+	return address ^ (uint64_t {return_reg} << 56u) ^ (uint64_t {wave_size} << 49u); // (guest addresses have 48 bits)
+}
+static std::shared_ptr<const SplitDecoded> FindSplitDecoded(uint64_t key) {
+	std::lock_guard lock(g_split_decoded_mutex);
+	const auto      found = g_split_decoded.find(key);
+	return found != g_split_decoded.end() ? found->second : nullptr;
+}
+static void KeepSplitDecoded(uint64_t key, SplitDecoded decoded) {
+	std::lock_guard lock(g_split_decoded_mutex);
+	if (g_split_decoded.size() >= 8192u) g_split_decoded.clear();
+	g_split_decoded[key] = std::make_shared<const SplitDecoded>(std::move(decoded));
+}
+
+SplitTimes& LastSplitTimes() {
+	thread_local SplitTimes times;
+	return times;
+}
+
 bool SplitShaderCalls(std::span<const uint32_t> code, uint64_t base,
-                      std::span<const uint32_t> user_data, const ShaderCodeReader& read,
-                      uint32_t wave_size, ShaderCallSplit& split, std::string& reason) {
+                      std::span<const uint32_t> user_data, const ShaderCodeReader& guest_read,
+                      uint32_t wave_size, ShaderCallSplit& split, std::string& reason,
+                      const ShaderCallSplit* previous) {
 	split = {};
 	reason.clear();
+	auto& times = LastSplitTimes(); // w217
+	times       = {};
+	const auto us_since = [](std::chrono::steady_clock::time_point start) {
+		return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+	};
+	int    stage = 0; // 0: resolving, 1: comparing known code, 2: decoding
+	const ShaderCodeReader read = [&](uint64_t address, std::span<uint32_t> words) {
+		const auto   start = std::chrono::steady_clock::now();
+		const bool   ok    = guest_read(address, words);
+		const double us    = us_since(start);
+		if (stage == 0) {
+			times.table_read += us;
+			times.resolve_reads++;
+			times.table_words = std::max(times.table_words, static_cast<uint32_t>(words.size()));
+		} else if (stage == 1) {
+			times.known_read += us;
+			times.known_words += words.size();
+		}
+		if (us > times.worst_read) {
+			times.worst_read    = us;
+			times.worst_address = address;
+			times.worst_words   = static_cast<uint32_t>(words.size());
+		}
+		return ok;
+	};
+	const auto analysis_start = std::chrono::steady_clock::now();
 	if (wave_size != 32u) {
 		reason = "callable split requires wave32";
 		return false;
 	}
-	ShaderAnalysis analysis;
-	AnalyzeShader(code, analysis);
+	const auto  kept_analysis = SplitAnalysis(code); // w216
+	const auto& analysis      = *kept_analysis;
 	if (!analysis.has_calls) {
 		reason = "no calls";
 		return false;
@@ -865,7 +953,13 @@ bool SplitShaderCalls(std::span<const uint32_t> code, uint64_t base,
 	}
 	std::vector<CallSite> sites;
 	std::set<uint32_t>    dependencies;
-	if (!ResolveCalls(analysis, base, user_data, read, wave_size, sites, dependencies, reason)) {
+	times.analysis = us_since(analysis_start);
+	const auto resolve_start = std::chrono::steady_clock::now();
+	t_max_call_targets  = MaxSplitTargets;
+	const bool resolved = ResolveCalls(analysis, base, user_data, read, wave_size, sites, dependencies, reason);
+	t_max_call_targets  = MaxCallTargets;
+	times.resolve = us_since(resolve_start);
+	if (!resolved) {
 		return false;
 	}
 	if (sites.size() != 1u) {
@@ -886,34 +980,206 @@ bool SplitShaderCalls(std::span<const uint32_t> code, uint64_t base,
 	// game has not streamed in, or another material's data) is left out instead of failing the whole
 	// split: calls to it call nothing (KYTY_RT_SKIP_BAD_TARGETS=0: the split fails, as before).
 	static const bool skip_bad = [] {
-		const char* value = std::getenv("KYTY_RT_SKIP_BAD_TARGETS");
+		const char* value = KYTY_ENV("KYTY_RT_SKIP_BAD_TARGETS");
 		return value == nullptr || value[0] != '0';
 	}();
 	split.skipped_targets = 0;
 	split.skipped_reason.clear();
+	// w57: the previous split's targets by address (only one made with the same raw records).
+	std::unordered_map<uint64_t, size_t> known;
+	if (previous != nullptr && previous->raw.size() == previous->targets.size()) {
+		known.reserve(previous->targets.size());
+		for (size_t index = 0; index < previous->targets.size(); index++) {
+			known.emplace(previous->targets[index].address, index);
+		}
+	}
+	std::unordered_map<uint64_t, const ShaderCallSplit::BadTarget*> known_bad; // w164
+	if (previous != nullptr) {
+		for (const auto& target: previous->bad) {
+			known_bad.emplace(target.address, &target);
+		}
+	}
+	const auto leave_out = [&](uint64_t address, const ShaderCallSplit::RawCode& raw, const std::string& why) {
+		if (split.skipped_targets++ == 0) {
+			split.skipped_reason = why;
+		}
+		if (!raw.empty()) {
+			split.bad.push_back({address, raw, why});
+		}
+	};
+	std::vector<uint32_t> raw_words;
 	for (const auto address: site.addresses) {
-		Function function;
-		if (!ReadFunction(address, site.return_reg, read, function, reason, wave_size)) {
+		stage = 1;
+		if (const auto found = known_bad.find(address); skip_bad && found != known_bad.end()) {
+			const auto& was = found->second->raw;
+			raw_words.resize(was.size());
+			if (read(address, raw_words) && was.Same(raw_words)) {
+				leave_out(address, was, found->second->reason);
+				times.bad++;
+				continue;
+			}
+			times.bad_changed++;
+		}
+		if (const auto found = known.find(address); found != known.end()) {
+			const auto& was = previous->raw[found->second];
+			raw_words.resize(was.size());
+			if (!was.empty() && read(address, raw_words) && was.Same(raw_words)) {
+				split.targets.push_back(previous->targets[found->second]);
+				split.raw.push_back(was);
+				times.known++;
+				continue;
+			}
+			times.known_changed++;
+		}
+		const uint64_t decoded_key = SplitDecodedKey(address, site.return_reg, wave_size); // w218
+		if (const auto kept = skip_bad ? FindSplitDecoded(decoded_key) : nullptr; kept != nullptr) {
+			raw_words.resize(kept->raw.size());
+			if (read(address, raw_words) && kept->raw.Same(raw_words)) {
+				times.kept++;
+				if (kept->code.empty()) {
+					leave_out(address, kept->raw, kept->reason);
+				} else if (RtCallableBlocked(kept->code.Hash())) {
+					leave_out(address, kept->raw, "blocked: the driver crashed compiling it");
+				} else {
+					split.targets.push_back({address, kept->code});
+					split.raw.push_back(kept->raw);
+				}
+				continue;
+			}
+		}
+		stage = 2;
+		const auto decode_start = std::chrono::steady_clock::now();
+		Function   function;
+		const bool decoded = ReadFunction(address, site.return_reg, read, function, reason, wave_size);
+		times.decode += us_since(decode_start);
+		times.decoded++;
+		times.decoded_bad += decoded ? 0u : 1u;
+		if (!decoded) {
 			if (!skip_bad) {
 				return false;
 			}
-			if (split.skipped_targets++ == 0) {
-				split.skipped_reason = reason;
-			}
+			// (All the words read: whether they are code depends on nothing else. None when not mapped.)
+			const bool mapped = reason != "shader function code is not mapped";
+			const auto bad_code = mapped ? ShaderCallSplit::RawCode(function.code) : ShaderCallSplit::RawCode();
+			if (!bad_code.empty()) KeepSplitDecoded(decoded_key, {bad_code, {}, reason});
+			leave_out(address, bad_code, reason);
 			reason.clear();
 			continue;
 		}
+		const ShaderCallSplit::RawCode raw_code(function.code);
 		for (const auto& inst: function.instructions) {
 			if (inst.opcode == Opcode::S_SETPC_B64) {
 				function.code[inst.pc / 4u] = 0xbf810000u; // s_endpgm
 			}
 		}
-		split.targets.push_back({address, std::move(function.code)});
+		const IR::RtCode shared_code(std::move(function.code));
+		KeepSplitDecoded(decoded_key, {raw_code, shared_code, {}});
+		if (RtCallableBlocked(shared_code.Hash())) { // w25
+			leave_out(address, raw_code, "blocked: the driver crashed compiling it");
+			continue;
+		}
+		split.targets.push_back({address, shared_code});
+		split.raw.push_back(raw_code);
 	}
 	if (split.targets.empty() && split.skipped_targets != 0) {
 		reason = split.skipped_reason;
 	}
 	return !split.targets.empty();
+}
+
+// w25 KYTY_RT_BLOCK_CRASHERS (default on): callables the driver crashed compiling (in flight at two session
+// ends, _ShaderCache/rt_inflight.txt -> rt_suspects.txt) are left out like an unreadable target.
+struct RtCrashers {
+	std::unordered_set<uint32_t> blocked;
+	std::unordered_set<uint32_t> unoptimized; // w138
+};
+static const RtCrashers& RtBlockedSet() {
+static const RtCrashers blocked = [] {
+	RtCrashers result;
+	const char* value = KYTY_ENV("KYTY_RT_BLOCK_CRASHERS");
+	if (value != nullptr && value[0] == '0') {
+		return result;
+	}
+	const char* inflight = "_ShaderCache/rt_inflight.txt";
+	const char* suspects = "_ShaderCache/rt_suspects.txt";
+	std::vector<std::string> ended;
+	{
+		std::ifstream in(inflight);
+		for (std::string line; std::getline(in, line);) {
+			if (!line.empty()) ended.push_back(line);
+		}
+	}
+	if (!ended.empty()) {
+		std::ofstream out(suspects, std::ios::app);
+		for (const auto& line: ended) out << line << "\n";
+		std::fprintf(stderr, "[rt-block] %zu callable compile(s) were running when the last session ended\n", ended.size());
+	}
+	std::remove(inflight);
+	std::unordered_map<uint32_t, uint32_t> seen;
+	{
+		std::ifstream in(suspects);
+		for (std::string line; std::getline(in, line);) {
+			if (!line.empty()) seen[static_cast<uint32_t>(std::strtoul(line.c_str(), nullptr, 16))]++;
+		}
+	}
+	for (const auto& [hash, count]: seen) {
+		if (count >= 4u) {
+			result.blocked.insert(hash);
+			std::fprintf(stderr, "[rt-block] callable %08x blocked (the driver crashed compiling it)\n", hash);
+		} else if (count >= 2u) {
+			result.unoptimized.insert(hash);
+			std::fprintf(stderr, "[rt-block] callable %08x compiled without the driver's optimizer (it crashed in it)\n", hash);
+		}
+	}
+	return result;
+}();
+return blocked;
+}
+
+static std::mutex                   g_rt_session_mutex;
+static std::unordered_set<uint32_t> g_rt_session_blocked;
+static std::unordered_set<uint64_t> g_rt_refused;
+static std::atomic<bool>            g_rt_any_blocked {false}, g_rt_any_refused {false};
+void RtBlockCallable(uint32_t code_hash) {
+	std::lock_guard lock(g_rt_session_mutex);
+	g_rt_session_blocked.insert(code_hash);
+	g_rt_any_blocked = true;
+}
+void RtNoteRefused(uint64_t shader_hash) {
+	std::lock_guard lock(g_rt_session_mutex);
+	g_rt_refused.insert(shader_hash);
+	g_rt_any_refused = true;
+}
+static std::unordered_set<uint64_t> g_rt_crowded;
+void RtNoteCrowded(uint64_t shader_hash, bool crowded) {
+	std::lock_guard lock(g_rt_session_mutex);
+	if (crowded) g_rt_crowded.insert(shader_hash);
+	else g_rt_crowded.erase(shader_hash);
+}
+bool RtIsCrowded(uint64_t shader_hash) {
+	std::lock_guard lock(g_rt_session_mutex);
+	return g_rt_crowded.contains(shader_hash);
+}
+bool RtTakeRefused(uint64_t shader_hash) {
+	if (!g_rt_any_refused.load(std::memory_order_relaxed)) return false;
+	std::lock_guard lock(g_rt_session_mutex);
+	const bool found = g_rt_refused.erase(shader_hash) != 0;
+	g_rt_any_refused = !g_rt_refused.empty();
+	return found;
+}
+
+bool RtCallableBlocked(uint32_t code_hash) {
+if (g_rt_any_blocked.load(std::memory_order_relaxed)) {
+	std::lock_guard lock(g_rt_session_mutex);
+	if (g_rt_session_blocked.contains(code_hash)) return true;
+}
+const auto& blocked = RtBlockedSet().blocked;
+return !blocked.empty() && blocked.contains(code_hash);
+}
+
+bool RtCallableUnoptimized(uint32_t code_hash) {
+	const auto& set = RtBlockedSet().unoptimized;
+	return !set.empty() && set.contains(code_hash);
 }
 
 struct ShaderFunctionExpander::Impl {
@@ -949,7 +1215,7 @@ struct ShaderFunctionExpander::Impl {
 	// while turning on the env3 roof, 2026-10-21); 256 still filled up (shader fc0537b7278db60c).
 	static size_t MaxExpansions() {
 		static const size_t keep = [] {
-			const char* value = std::getenv("KYTY_EXPAND_KEEP");
+			const char* value = KYTY_ENV("KYTY_EXPAND_KEEP");
 			const auto  n     = value != nullptr ? std::strtoull(value, nullptr, 10) : 2048ull;
 			return static_cast<size_t>(n < 1 ? 1 : n);
 		}();
@@ -1049,7 +1315,7 @@ bool ShaderFunctionExpander::Expand(std::span<const uint32_t> code, uint64_t bas
 	// dispatches a second, all with different user data): once confirmed, the same targets reuse
 	// it for KYTY_EXPAND_REUSE_MS (default 50) before the callees are read again.
 	static const auto reuse = std::chrono::milliseconds([] {
-		const char* value = std::getenv("KYTY_EXPAND_REUSE_MS");
+		const char* value = KYTY_ENV("KYTY_EXPAND_REUSE_MS");
 		return value != nullptr ? std::strtoul(value, nullptr, 10) : 50ul;
 	}());
 	const auto now        = std::chrono::steady_clock::now();
@@ -1099,7 +1365,7 @@ bool ShaderFunctionExpander::Expand(std::span<const uint32_t> code, uint64_t bas
 		}
 	}
 	// KYTY_FPS_LOG: how often expansions are built ([expand], every 256 builds).
-	if (static const bool log = std::getenv("KYTY_FPS_LOG") != nullptr; log && (++m_impl->builds % 256) == 0) {
+	if (static const bool log = KYTY_ENV("KYTY_FPS_LOG") != nullptr; log && (++m_impl->builds % 256) == 0) {
 		std::fprintf(stderr, "[expand] %llu built; shader %016llx keeps %zu\n",
 		             static_cast<unsigned long long>(m_impl->builds),
 		             static_cast<unsigned long long>(code_hash), shader.expansions.size());

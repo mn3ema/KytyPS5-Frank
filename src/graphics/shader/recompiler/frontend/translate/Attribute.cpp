@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/cachedGetenv.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/frontend/translate/Translator.h"
 
@@ -107,7 +108,7 @@ void Translator::ForceVectorRegisters(uint32_t first, const std::vector<uint32_t
 const ProbePc& ProbePcSetting() {
 	static const ProbePc setting = [] {
 		ProbePc result;
-		const char* value = std::getenv("KYTY_PROBE_PC");
+		const char* value = KYTY_ENV("KYTY_PROBE_PC");
 		if (value == nullptr) {
 			return result;
 		}
@@ -138,7 +139,7 @@ const ProbePc& ProbePcSetting() {
 const ExportPatchUv& ExportPatchUvSetting() {
 	static const ExportPatchUv setting = [] {
 		ExportPatchUv result;
-		const char*   value = std::getenv("KYTY_EXPORT_PATCH_UV");
+		const char*   value = KYTY_ENV("KYTY_EXPORT_PATCH_UV");
 		if (value == nullptr) {
 			return result;
 		}
@@ -236,6 +237,14 @@ void Translator::V_INTERP_P2_F32(const Decoder::Instruction& inst) {
 	WriteOperand(inst.dst, value);
 }
 
+void Translator::V_INTERP_P2_F16(const Decoder::Instruction& inst) {
+	// FP16_INTERP_MODE packs two halves per attribute dword; args are attr, chan, half.
+	const auto value = ir.Emit(IR::ValueOpcode::GetAttributeF16,
+	                           {IR::Value(inst.src1.value), IR::Value(inst.src2.value),
+	                            IR::Value(uint32_t {inst.src1.op_sel ? 1u : 0u})});
+	WriteF16(inst.dst, IR::F32(value));
+}
+
 void Translator::V_INTERP_MOV_F32(const Decoder::Instruction& inst) {
 	if (inst.src0.value >= 3u) {
 		EXIT("v_interp_mov_f32 mode %u is reserved at pc 0x%08x", inst.src0.value, inst.pc);
@@ -266,7 +275,7 @@ void Translator::EXP(const Decoder::Instruction& inst) {
 	};
 	static const ForcedExport forced = [] {
 		ForcedExport result;
-		const char*  value = std::getenv("KYTY_FORCE_EXPORT");
+		const char*  value = KYTY_ENV("KYTY_FORCE_EXPORT");
 		if (value != nullptr) {
 			char* end        = nullptr;
 			result.hash      = std::strtoull(value, &end, 16);
@@ -318,6 +327,9 @@ void Translator::EXP(const Decoder::Instruction& inst) {
 void Translator::EmitInterpolation(const Decoder::Instruction& inst) {
 	switch (inst.opcode) {
 		case Decoder::Opcode::V_INTERP_P1_F32: V_INTERP_P1_F32(); return;
+		// P2 interpolates the whole attribute, so the P1 half has nothing to compute.
+		case Decoder::Opcode::V_INTERP_P1LL_F16: return;
+		case Decoder::Opcode::V_INTERP_P2_F16: V_INTERP_P2_F16(inst); return;
 		case Decoder::Opcode::V_INTERP_P2_F32: V_INTERP_P2_F32(inst); return;
 		case Decoder::Opcode::V_INTERP_MOV_F32: V_INTERP_MOV_F32(inst); return;
 		default: return FailMissingTranslation(inst);

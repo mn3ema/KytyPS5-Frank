@@ -46,7 +46,13 @@ public:
 	// Whether any label write has been deferred (so ReadLabel must consult the pending ones).
 	[[nodiscard]] static bool LabelsDeferred() noexcept;
 	// GPU thread.
-	void DeferLabelWrite(uint64_t address, uint64_t value, uint32_t size);
+	void DeferLabelWrite(uint64_t address, uint64_t value, uint32_t size, int interrupt_event_id = -1,
+	                     uint32_t interrupt_context_id = 0);
+	// w149 (KYTY_LABELS_STRICT)
+	enum class LabelKind { Plain, Interrupt, Flip, WriteData };
+	[[nodiscard]] static int  LabelsStrict();
+	[[nodiscard]] bool        LabelPending(uint64_t address) const;
+	void                      NoteLabelKind(LabelKind kind, uint64_t address, uint64_t bytes);
 	template <typename T>
 	[[nodiscard]] T ReadLabel(const volatile T* address) const;
 
@@ -148,6 +154,22 @@ private:
 	// Label writes recorded but not yet visible to the CPU. GPU thread only.
 	std::unordered_map<uint64_t, PendingLabel> m_pending_labels;
 	uint64_t                                   m_label_sequence = 0;
+	// w264: labels waiting for the same ray trace go to the game together, in their order (GPU thread only).
+	struct LateLabel {
+		uint64_t address              = 0;
+		uint64_t value                = 0;
+		uint64_t sequence             = 0;
+		uint32_t size                 = 0;
+		int      interrupt_event_id   = -1;
+		uint32_t interrupt_context_id = 0;
+	};
+	struct LateLabels {
+		uint64_t               tick = 0;
+		std::vector<LateLabel> labels;
+	};
+	std::deque<LateLabels> m_late_labels;
+	std::vector<LateLabel> m_late_spare;
+	void                   DeliverLateLabels();
 
 	std::unique_ptr<CommandProcessor>                                m_gfx_cp;
 	std::array<std::unique_ptr<CommandProcessor>, ComputeQueueCount> m_compute_cp;

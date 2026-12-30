@@ -1,4 +1,13 @@
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/addrWatch.h"
+#include "common/cachedGetenv.h"
+#include "graphics/host_gpu/renderer/asyncStream.h"
+#include "graphics/host_gpu/renderer/segRun.h"
+#include "graphics/host_gpu/renderer/markJournal.h"
+#include "graphics/host_gpu/renderer/bookStats.h"
+#include "graphics/guest_gpu/cpuCensus.h"
+#include "graphics/host_gpu/renderer/segCensus.h"
+#include "graphics/host_gpu/renderer/gapDump.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "common/floorStats.h"
@@ -27,6 +36,8 @@
 #include "graphics/host_gpu/renderer/barrierSink.h"
 #include "graphics/host_gpu/renderer/barrierReason.h"
 #include "graphics/host_gpu/renderer/dispatchRun.h"
+#include "graphics/host_gpu/renderer/emptyDraws.h"
+#include "graphics/host_gpu/renderer/emptySkip.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderPrecompileProgress.h"
@@ -40,6 +51,7 @@
 #include "graphics/shader/shader.h"
 #include "kernel/guestWait.h"
 #include "kernel/memory.h"
+#include "graphics/host_gpu/renderer/rbLat.h"
 #include "libs/agc.h"
 #include "libs/errno.h"
 
@@ -107,7 +119,7 @@ static thread_local bool              g_draw_pipe_thread  = false; // KYTY_DRAW_
 // toggle's on windows only.
 static bool GfxPriority() {
 	static const bool always = [] {
-		const char* value = std::getenv("KYTY_GFX_PRIORITY");
+		const char* value = KYTY_ENV("KYTY_GFX_PRIORITY");
 		return value != nullptr && value[0] == '1';
 	}();
 	return always || SyncToggle::GfxPriorityWindow();
@@ -115,7 +127,7 @@ static bool GfxPriority() {
 
 static bool AsyncThreadAlways() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_ASYNC_THREAD");
+		const char* value = KYTY_ENV("KYTY_ASYNC_THREAD");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -135,9 +147,20 @@ static bool AsyncThreadActive() {
 // prepared without the renderer mutex and queued; the mutex is taken once for each run of other
 // packets (a segment), which first records the queued dispatches. KYTY_ASYNC_BATCH=0: every
 // non-register packet takes the mutex, as in the prototype.
+// v482 (KYTY_P3B=1, P3b on the graphics thread): the graphics thread queues runs of one shader's direct
+// dispatches as the async thread does (KYTY_ASYNC_BATCH) and records them before the next packet that is
+// not a register write, before another shader's dispatch, at 16 queued, and at the end of the
+// submission; CommitQueuedDispatches then gives the second half of a run to the P3b worker.
+static bool GfxBatchEnabled() {
+	static const bool enabled = [] {
+		const char* value = KYTY_ENV("KYTY_P3B");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
 static bool AsyncBatchEnabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_ASYNC_BATCH");
+		const char* value = KYTY_ENV("KYTY_ASYNC_BATCH");
 		return !(value != nullptr && value[0] == '0');
 	}();
 	return enabled;
@@ -145,18 +168,51 @@ static bool AsyncBatchEnabled() {
 // KYTY_ASYNC_BATCH_INDIRECT=1 (with the batch): DISPATCH_INDIRECT is queued the same way.
 static bool AsyncBatchIndirect() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_ASYNC_BATCH_INDIRECT");
+		const char* value = KYTY_ENV("KYTY_ASYNC_BATCH_INDIRECT");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
 }
 // The async thread holds the renderer mutex for a segment.
 static thread_local bool t_segment_held = false;
+// w20 KYTY_ASYNC_INDIRECT_COMMIT (default on): a queued indirect dispatch first records the queue, so its
+// SRT walk (done at queue time) sees the writes of the dispatches before it as GPU-written.
+static bool AsyncIndirectCommit() {
+	static const bool on = [] {
+		const char* value = KYTY_ENV("KYTY_ASYNC_INDIRECT_COMMIT");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on;
+}
+// w20b KYTY_ASYNC_COMMIT_EACH=1 (diagnostic): every queued dispatch first records the queue.
+static bool AsyncCommitEach() {
+	static const bool on = [] {
+		const char* value = KYTY_ENV("KYTY_ASYNC_COMMIT_EACH");
+		return value != nullptr && value[0] == '1';
+	}();
+	return on;
+}
+// w18 KYTY_ASYNC_EOP_FLUSH (default on): the async thread submits its unsubmitted interrupts at the end of each IB.
+static bool AsyncEopFlush() {
+	static const bool on = [] {
+		const char* value = KYTY_ENV("KYTY_ASYNC_EOP_FLUSH");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on;
+}
+// w15b KYTY_ASYNC_SHORT_HOLD (default on): the async thread lets the mutex go after each packet it handled under it.
+static bool AsyncShortHold() {
+	static const bool on = [] {
+		const char* value = KYTY_ENV("KYTY_ASYNC_SHORT_HOLD");
+		return value == nullptr || value[0] != '0';
+	}();
+	return on;
+}
 // Dispatches queued before they are recorded, at most (KYTY_ASYNC_BATCH_MAX, default 128): with
 // graphics right of way the queue is recorded in one go, which the graphics thread waits out.
 static size_t AsyncBatchMaxValue() {
 	static const size_t value = [] {
-		const char* env = std::getenv("KYTY_ASYNC_BATCH_MAX");
+		const char* env = KYTY_ENV("KYTY_ASYNC_BATCH_MAX");
 		const size_t n  = env != nullptr ? std::strtoull(env, nullptr, 10) : 128u;
 		return n == 0 ? size_t {1} : n;
 	}();
@@ -427,7 +483,7 @@ static bool GraphicsRunDebugDumpEnabled() {
 // KYTY_GPU_INDIRECT_DRAWS=0 reads every DRAW_INDIRECT's arguments on the CPU, as before.
 static bool GpuIndirectDraws() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_GPU_INDIRECT_DRAWS");
+		const char* value = KYTY_ENV("KYTY_GPU_INDIRECT_DRAWS");
 		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
@@ -435,14 +491,14 @@ static bool GpuIndirectDraws() {
 
 static bool LogIndirectDraw() {
 	static const uint32_t budget = [] {
-		const char* value = std::getenv("KYTY_LOG_INDIRECT_DRAWS");
+		const char* value = KYTY_ENV("KYTY_LOG_INDIRECT_DRAWS");
 		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
 	}();
 	if (budget == 0) {
 		return false;
 	}
 	// With KYTY_LOG_DRAWS_TRIGGER=<file>, start once that file exists (checked every 256 draws).
-	static const char*           trigger   = std::getenv("KYTY_LOG_DRAWS_TRIGGER");
+	static const char*           trigger   = KYTY_ENV("KYTY_LOG_DRAWS_TRIGGER");
 	static std::atomic_bool      triggered = trigger == nullptr;
 	static std::atomic<uint32_t> polls {0};
 	if (!triggered) {
@@ -552,24 +608,117 @@ bool GuestGpu::LabelsDeferred() noexcept {
 
 bool GuestGpu::LabelsAtCompletion() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_LABELS_AT_COMPLETION");
+		const char* value = KYTY_ENV("KYTY_LABELS_AT_COMPLETION");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled || SyncToggle::LabelsAtCompletion();
 }
 
-void GuestGpu::DeferLabelWrite(uint64_t address, uint64_t value, uint32_t size) {
+// w149, KYTY_LABELS_STRICT=<1|2>, with labels at completion only: 1: also the labels written with an
+// interrupt (the interrupt follows its label) and with a flip, and writes to an address whose older label
+// is still pending; 2: also every WRITE_DATA of 4 or 8 bytes. Those reached the game at translation, while
+// the host GPU still read the frame's data. "[labels-strict]" counts them every 10 s.
+int GuestGpu::LabelsStrict() {
+	static const int level = [] {
+		const char* value = KYTY_ENV("KYTY_LABELS_STRICT");
+		return value != nullptr && value[0] >= '0' && value[0] <= '2' ? value[0] - '0' : 0;
+	}();
+	return level;
+}
+
+bool GuestGpu::LabelPending(uint64_t address) const {
+	return !m_pending_labels.empty() && m_pending_labels.contains(address);
+}
+
+void GuestGpu::NoteLabelKind(LabelKind kind, uint64_t address, uint64_t bytes) {
+	if (LabelsStrict() == 0) {
+		return;
+	}
+	static uint64_t counts[4] {};
+	static uint64_t big    = 0;
+	static uint64_t sample = 0;
+	static auto     told   = std::chrono::steady_clock::now();
+	counts[static_cast<int>(kind)]++;
+	if (kind == LabelKind::WriteData) {
+		if (bytes != 4 && bytes != 8) big++;
+		sample = address;
+	}
+	if (const auto now = std::chrono::steady_clock::now(); now - told >= std::chrono::seconds(10)) {
+		told = now;
+		std::fprintf(stderr,
+		             "[labels-strict] 10 s: plain %llu, interrupt %llu, flip %llu, write-data %llu (%llu longer than 8 "
+		             "bytes), last write-data 0x%llx\n",
+		             (unsigned long long)counts[0], (unsigned long long)counts[1], (unsigned long long)counts[2],
+		             (unsigned long long)counts[3], (unsigned long long)big, (unsigned long long)sample);
+		for (auto& c: counts) c = 0;
+		big = 0;
+	}
+}
+
+void GuestGpu::DeferLabelWrite(uint64_t address, uint64_t value, uint32_t size, int interrupt_event_id,
+                               uint32_t interrupt_context_id) {
 	EXIT_IF(!IsGpuThread() || (size != 4 && size != 8));
+	// w262, KYTY_LABELS_AFTER_RT=1 (KYTY_AB=rtlabels: in the on windows only): the label reaches the game once the last ray
+	// trace recorded before it has finished, not everything recorded before it. Only the ray shaders read guest memory by
+	// address, so only they can still read what the game overwrites after a label. With no trace unfinished it is written now.
+	static const bool ab_rt   = SyncToggle::AbNamed("rtlabels");
+	static const bool with_rt = [] {
+		const char* value = KYTY_ENV("KYTY_LABELS_AFTER_RT");
+		return value != nullptr && value[0] == '1';
+	}();
+	static bool after_rt = false;
+	auto&       scheduler = m_renderer.GetCommandScheduler();
+	if (m_pending_labels.empty()) { // labels reach the game in their order: the way changes only with none on its way
+		after_rt = ab_rt ? SyncToggle::State().load(std::memory_order_relaxed) : with_rt;
+	}
+	if (ab_rt || with_rt) {
+		static uint64_t at_once = 0, traced = 0, full = 0, behind = 0;
+		static auto     told = std::chrono::steady_clock::now();
+		const auto      tick = SyncToggle::g_rt_trace_tick.load(std::memory_order_relaxed);
+		const bool      now  = after_rt && m_pending_labels.empty() && interrupt_event_id < 0 && (tick == 0 || scheduler.IsFree(tick));
+		(now ? at_once : after_rt ? traced : full)++;
+		if (after_rt) {
+			behind += scheduler.CurrentTick() - tick;
+		}
+		if (const auto time = std::chrono::steady_clock::now(); time - told >= std::chrono::seconds(10)) {
+			std::fprintf(stderr, "[rt-labels] 10 s: at once %llu, after the last trace %llu (%.1f submissions behind), after everything %llu\n",
+			             (unsigned long long)at_once, (unsigned long long)traced,
+			             static_cast<double>(behind) / static_cast<double>(std::max<uint64_t>(at_once + traced, 1)), (unsigned long long)full);
+			at_once = traced = full = behind = 0;
+			told = time;
+		}
+		if (after_rt) {
+			SettleUploadReads();
+		}
+		if (now) {
+			std::memcpy(reinterpret_cast<void*>(address), &value, size);
+			LibKernel::GuestWait::NoteEvent(LibKernel::GuestWait::Event::Label);
+			return;
+		}
+	}
 	g_labels_deferred.store(true, std::memory_order_relaxed);
 	const auto sequence        = ++m_label_sequence;
 	m_pending_labels[address] = {value, size, sequence};
+	if (after_rt) { // w264
+		const auto tick = SyncToggle::g_rt_trace_tick.load(std::memory_order_relaxed);
+		if (!m_late_labels.empty() && m_late_labels.back().tick == tick) {
+			m_late_labels.back().labels.push_back({address, value, sequence, size, interrupt_event_id, interrupt_context_id});
+			return;
+		}
+		m_late_spare.clear();
+		m_late_labels.push_back({tick, std::move(m_late_spare)});
+		m_late_spare = {};
+		m_late_labels.back().labels.push_back({address, value, sequence, size, interrupt_event_id, interrupt_context_id});
+		scheduler.DeferLabelOperation([this] { (void)TrySendCommand([this] { DeliverLateLabels(); }); }, tick);
+		return;
+	}
 	// The completion runs on the scheduler's priority thread, which must not fault on guest
 	// memory the GPU wrote to; the write itself goes back to the GPU thread.
-	m_renderer.GetCommandScheduler().DeferPriorityOperation([this, address, value, size,
-	                                                         sequence] {
+	auto deliver = [this, address, value, size, sequence, interrupt_event_id, interrupt_context_id] {
 		// KYTY_QUEUE_STATS ([op-latency]): when the label's tick was seen finished (0: stats off).
 		const auto done_ns = CommandScheduler::OperationDoneNs();
-		(void)TrySendCommand([this, address, value, size, sequence, done_ns] {
+		(void)TrySendCommand([this, address, value, size, sequence, done_ns, interrupt_event_id,
+		                      interrupt_context_id] {
 			DrainProtectionHelper(ProtectDrainReason::GuestWrite);
 			Timeline::Mark("label", address, value);
 			std::memcpy(reinterpret_cast<void*>(address), &value, size);
@@ -579,8 +728,31 @@ void GuestGpu::DeferLabelWrite(uint64_t address, uint64_t value, uint32_t size) 
 			if (pending != m_pending_labels.end() && pending->second.sequence == sequence) {
 				m_pending_labels.erase(pending);
 			}
+			if (interrupt_event_id >= 0) {
+				m_renderer.TriggerInterrupt(interrupt_event_id, interrupt_context_id);
+			}
 		});
-	});
+	};
+	scheduler.DeferPriorityOperation(std::move(deliver));
+}
+
+void GuestGpu::DeliverLateLabels() {
+	EXIT_IF(!IsGpuThread() || m_late_labels.empty());
+	auto batch = std::move(m_late_labels.front());
+	m_late_labels.pop_front();
+	DrainProtectionHelper(ProtectDrainReason::GuestWrite);
+	for (const auto& label: batch.labels) {
+		std::memcpy(reinterpret_cast<void*>(label.address), &label.value, label.size);
+		if (const auto pending = m_pending_labels.find(label.address);
+		    pending != m_pending_labels.end() && pending->second.sequence == label.sequence) {
+			m_pending_labels.erase(pending);
+		}
+		if (label.interrupt_event_id >= 0) {
+			m_renderer.TriggerInterrupt(label.interrupt_event_id, label.interrupt_context_id);
+		}
+	}
+	LibKernel::GuestWait::NoteEvent(LibKernel::GuestWait::Event::Label);
+	m_late_spare = std::move(batch.labels);
 }
 
 template <typename T>
@@ -640,7 +812,7 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 
 static bool CopySubmissions() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_COPY_SUBMISSIONS");
+		const char* value = KYTY_ENV("KYTY_COPY_SUBMISSIONS");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -896,7 +1068,7 @@ static thread_local uint32_t g_stat_queue = 0;
 // processing time, its dispatches' time split into program lookup (no cache bindings) and the
 // rest, and its label waits split by which queue last wrote the label ([queue-stats], 5 s).
 static bool QueueStatsEnabled() {
-	static const bool enabled = std::getenv("KYTY_QUEUE_STATS") != nullptr;
+	static const bool enabled = KYTY_ENV("KYTY_QUEUE_STATS") != nullptr;
 	return enabled;
 }
 constexpr uint32_t QueueStatsCount = 1 + 7 * 8; // GuestGpu::QueueCount (private)
@@ -925,6 +1097,7 @@ static std::unordered_map<uint64_t, uint8_t>      g_label_writer;
 // Both command-processor threads with the async-compute thread.
 static std::mutex                                 g_queue_stats_mutex;
 static void QueueStatsNoteLabelWrite(uint64_t address) {
+	if (Libs::Graphics::AddrWatch::Armed()) std::fprintf(stderr, "[addr-watch] label write q=%u addr=0x%llx\n", g_stat_queue, static_cast<unsigned long long>(address)); // w76
 	if (!QueueStatsEnabled()) return;
 	QueueShare::NoteGuestLabel(); // [queue-share]: the guest's own join points
 	std::lock_guard stats_lock(g_queue_stats_mutex);
@@ -1104,7 +1277,7 @@ static void QueueStatsReport(double seconds) {
 // has to submit for that, and a submission starts a generation of its own.
 static bool NoteLabelRead(uint64_t address, uint64_t value) {
 	static const bool dedupe = [] {
-		const char* text = std::getenv("KYTY_HOT_LABEL_DEDUPE");
+		const char* text = KYTY_ENV("KYTY_HOT_LABEL_DEDUPE");
 		return text == nullptr || text[0] != '0';
 	}();
 	if (!dedupe) {
@@ -1155,6 +1328,7 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 
 	(void)poll;
 	const bool passed = TestWaitRegMemValue(ReadLabel(addr), ref, mask, func);
+	if (Libs::Graphics::AddrWatch::Armed()) std::fprintf(stderr, "[addr-watch] wait q=%u addr=%p value=0x%llx ref=0x%llx func=%u %s\n", g_stat_queue, static_cast<const void*>(addr), static_cast<unsigned long long>(ReadLabel(addr)), static_cast<unsigned long long>(ref), func, passed ? "passed" : "BLOCKED"); // w76
 	QueueStatsNoteWait(reinterpret_cast<uint64_t>(addr), !passed);
 	if (!passed) {
 		SuspendPm4();
@@ -1173,7 +1347,7 @@ template void CommandProcessor::WaitRegMem<uint64_t>(uint32_t, const uint64_t*, 
 static bool CpWriteTraced(uint64_t dst, uint64_t bytes) {
 	static const std::pair<uint64_t, uint64_t> target = [] {
 		std::pair<uint64_t, uint64_t> range {0, 0};
-		if (const char* value = std::getenv("KYTY_TRACE_WRITERS"); value != nullptr) {
+		if (const char* value = KYTY_ENV("KYTY_TRACE_WRITERS"); value != nullptr) {
 			char* end    = nullptr;
 			range.first  = std::strtoull(value, &end, 16);
 			range.second = (end != nullptr && *end == ':') ? std::strtoull(end + 1, nullptr, 16) : 4u;
@@ -1181,8 +1355,19 @@ static bool CpWriteTraced(uint64_t dst, uint64_t bytes) {
 		return range;
 	}();
 	static std::atomic<uint32_t> printed {0};
-	return target.first != 0 && dst < target.first + target.second && target.first < dst + bytes &&
-	       printed.fetch_add(1) < 200u;
+	if (target.first == 0 || !(dst < target.first + target.second && target.first < dst + bytes)) {
+		return false;
+	}
+	// w85d: KYTY_TRACE_WRITERS_TRIGGER=<file>: only while that file exists (up to 400 lines).
+	if (static const char* go = KYTY_ENV("KYTY_TRACE_WRITERS_TRIGGER"); go != nullptr) {
+		std::error_code ec;
+		if (!std::filesystem::exists(go, ec)) {
+			return false;
+		}
+		static std::atomic<uint32_t> printed_go {0};
+		return printed_go.fetch_add(1) < 400u;
+	}
+	return printed.fetch_add(1) < 200u;
 }
 
 void CommandProcessor::WriteData(uint32_t* dst, const uint32_t* src, uint32_t dw_num,
@@ -1208,6 +1393,20 @@ void CommandProcessor::WriteData(uint32_t* dst, const uint32_t* src, uint32_t dw
 	if (CpWriteTraced(reinterpret_cast<uint64_t>(dst), static_cast<uint64_t>(dw_num) * 4u)) {
 		std::fprintf(stderr, "[cp-writers] WRITE_DATA dst=0x%012" PRIx64 " dwords=%u first=%08x one_addr=%d\n",
 		             reinterpret_cast<uint64_t>(dst), dw_num, src[0], write_one_address ? 1 : 0);
+	}
+
+	{
+		auto&      gpu   = m_renderer.GetGpu();
+		const auto bytes = static_cast<uint64_t>(write_one_address ? 1u : dw_num) * 4u;
+		const auto at    = reinterpret_cast<uint64_t>(dst);
+		gpu.NoteLabelKind(GuestGpu::LabelKind::WriteData, at, bytes);
+		if (GuestGpu::LabelsStrict() != 0 && GuestGpu::IsGpuThread() && (bytes == 4u || bytes == 8u) &&
+		    (gpu.LabelPending(at) || (GuestGpu::LabelsStrict() >= 2 && GuestGpu::LabelsAtCompletion()))) {
+			uint64_t value = 0;
+			std::memcpy(&value, write_one_address ? &src[dw_num - 1] : src, bytes);
+			gpu.DeferLabelWrite(at, value, static_cast<uint32_t>(bytes));
+			return;
+		}
 	}
 
 	// Labels often share a page with bytes the GPU wrote. A plain write then faults and downloads
@@ -1403,7 +1602,7 @@ static thread_local SrtDeferStats g_srt_defer_stats;
 // [srt-idle] every 5 s.
 static bool SrtIdleStats() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_SRT_IDLE_STATS");
+		const char* value = KYTY_ENV("KYTY_SRT_IDLE_STATS");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -1478,7 +1677,7 @@ static void NoteSuspendSite(const uint32_t* packet, uint32_t remaining_dw) {
 // KYTY_GPU_THREAD_STATS=1 (v312): the [gpu-thread] lines without the rest of the KYTY_FPS_LOG
 // diagnostics (KYTY_FPS_ONLY=0 also changes the shader disk cache key).
 static bool SrtStatsLogged() {
-	static const bool log = Common::FpsLogDiagnostics() || std::getenv("KYTY_GPU_THREAD_STATS") != nullptr;
+	static const bool log = Common::FpsLogDiagnostics() || KYTY_ENV("KYTY_GPU_THREAD_STATS") != nullptr;
 	return log;
 }
 
@@ -1558,7 +1757,7 @@ static void WaitForStartupPrecompile() {
 		~Done() { GetShaderPrecompileProgress().startup_wait_done.store(true, std::memory_order_release); }
 	} done_on_return;
 	static const bool wait = [] {
-		const char* value = std::getenv("KYTY_PRECOMPILE_WAIT");
+		const char* value = KYTY_ENV("KYTY_PRECOMPILE_WAIT");
 		return !(value != nullptr && value[0] == '0');
 	}();
 	if (!wait) {
@@ -1570,7 +1769,7 @@ static void WaitForStartupPrecompile() {
 	// Step D4: the pipeline libraries of the shader list too, so a first start only links during
 	// play (KYTY_GPL_WARM_WAIT=0: they are made in the background while the game runs).
 	static const bool wait_libraries = [] {
-		const char* value = std::getenv("KYTY_GPL_WARM_WAIT");
+		const char* value = KYTY_ENV("KYTY_GPL_WARM_WAIT");
 		return !(value != nullptr && value[0] == '0');
 	}();
 	const auto busy = [&] {
@@ -1647,6 +1846,7 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 	EXIT_IF(gpu == nullptr || role > 1);
 	if (role == 0) {
 		KYTY_PROFILER_THREAD("Thread_Gpu");
+		Libs::Graphics::HeapOwnThread(); // w258
 		Common::PreferPerformanceCores("GPU thread");
 		Profiler::t_gpu_thread = true;
 		g_gpu_state            = gpu; // commands run on role 0 only
@@ -1654,6 +1854,7 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 		WaitForStartupPrecompile();
 	} else {
 		KYTY_PROFILER_THREAD("Thread_GpuAsync");
+		Libs::Graphics::HeapOwnThread(); // w258
 		Common::PreferPerformanceCores("GPU async-compute thread");
 		Common::Sampler::RegisterCurrentThread("gpu-async");
 	}
@@ -1831,7 +2032,7 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 					// download lands, so a 50 ms wait sat out most of it when no other work came
 					// (KYTY_SRT_DEFER_IDLE_LEGACY=1: the old wait).
 					static const bool legacy_idle = [] {
-						const char* value = std::getenv("KYTY_SRT_DEFER_IDLE_LEGACY");
+						const char* value = KYTY_ENV("KYTY_SRT_DEFER_IDLE_LEGACY");
 						return value != nullptr && value[0] == '1';
 					}();
 					if (legacy_idle || pending_tick == UINT64_MAX) {
@@ -1851,8 +2052,20 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 							const auto known = scheduler.GetMasterSemaphore().KnownGpuTick();
 							idle_behind      = pending_tick > known ? pending_tick - known : 0;
 						}
+						uint64_t rb_known = 0, rb_submitted = 0;
+						if (RbLat::Enabled()) { // v466 (KYTY_RB_LAT)
+							scheduler.GetMasterSemaphore().Refresh();
+							rb_known     = scheduler.GetMasterSemaphore().KnownGpuTick();
+							rb_submitted = scheduler.VkSubmittedTick();
+						}
 						const auto idle_slice_begin = std::chrono::steady_clock::now();
 						const bool idle_landed      = scheduler.WaitFor(pending_tick, 2'000'000);
+						if (RbLat::Enabled()) {
+							RbLat::NoteSrtWait(pending_tick, rb_known, rb_submitted,
+							                   static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+							                                             std::chrono::steady_clock::now() - idle_slice_begin)
+							                                             .count()));
+						}
 						if (SrtIdleStats()) {
 							SrtIdleNote(idle_behind, idle_flushed,
 							            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1971,6 +2184,8 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 		const auto process_begin = process_timed ? std::chrono::steady_clock::now()
 		                                         : std::chrono::steady_clock::time_point {};
 		g_stat_queue = submission.queue_id;
+		Libs::Graphics::AddrWatch::Queue().store(submission.queue_id); // w76
+		if (Libs::Graphics::AddrWatch::Armed()) std::fprintf(stderr, "[addr-watch] submission q=%u type=%u\n", submission.queue_id, static_cast<unsigned>(submission.type));
 		GpuTiming::SetQueue(submission.queue_id);
 		bool complete = false;
 		{
@@ -2060,7 +2275,7 @@ bool GuestGpu::HasReadySubmission() {
 // the jungle were these, 2026-10-18.
 static bool CoalesceSubmits() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_COALESCE_SUBMITS");
+		const char* value = KYTY_ENV("KYTY_COALESCE_SUBMITS");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;
@@ -2113,14 +2328,24 @@ bool GuestGpu::Process(Submission& submission) {
 	g_run_expected_next    = nullptr; // a run continues only within one slice of one submission
 	g_run_last_stop        = BarrierReason::WhySlice;
 	auto&      cp          = GetProcessor(submission.queue_id);
+	SegStats::SetQueue(submission.queue_id); // KYTY_SEG_STATS
 	Timeline::Mark("proc-begin", submission.queue_id, static_cast<uint64_t>(submission.type));
 	struct EndMark {
 		const Submission& submission;
 		~EndMark() {
 			Timeline::Mark("proc-end", submission.queue_id,
 			               submission.command_complete ? 1u : 0u);
+			if (submission.command_complete && (submission.type == SubmissionType::Graphics ||
+			                                    submission.type == SubmissionType::Compute)) {
+				ApplyStats::SubmissionEnd(); // KYTY_APPLY_STATS
+				SegStats::SubmissionEnd();   // KYTY_SEG_STATS
+			}
 		}
 	} end_mark {submission};
+	if (first_slice && (submission.type == SubmissionType::Graphics || submission.type == SubmissionType::Compute)) {
+		ApplyStats::SubmissionBegin(); // KYTY_APPLY_STATS
+		SegStats::SubmissionBegin();   // KYTY_SEG_STATS
+	}
 
 	{
 		const CpuCost::Phase begin_phase_("Process::Begin");
@@ -2272,8 +2497,23 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 	} execution_scope(*this, execution);
 
 	ProcessPm4(execution);
+	if (GfxBatchEnabled() && !AsyncThreadEnabled() && !GuestGpu::IsAsyncThread() &&
+	    RenderExecutor::QueuedDispatchCount() != 0) { // v482
+		m_renderer.GetRenderExecutor().CommitQueuedDispatches(CurrentBuffer());
+	}
 	if (t_segment_held || RenderExecutor::QueuedDispatchCount() != 0) {
 		AsyncSegmentLeave();
+	}
+	if (GuestGpu::IsAsyncThread() && AsyncThreadEnabled() && AsyncEopFlush()) {
+		// w18: an interrupt the game may be blocked on is not left for a submission nobody makes.
+		const RendererScope scope(m_renderer);
+		if (GetScheduler().UnsubmittedInterrupts() != 0) {
+			if (g_bound_cp != this) {
+				BufferInit();
+			}
+			SetSubmitReasonIfUnset("async eop flush");
+			GetScheduler().Flush();
+		}
 	}
 	return execution.m_buffer_stack.empty() ? Pm4ProcessResult::Complete
 	                                        : Pm4ProcessResult::Blocked;
@@ -2389,8 +2629,13 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	// KYTY_DRAW_PIPE: what runs between slices (submission ends, other queues) needs the renderer.
 	struct DrawPipeSliceEnd {
 		~DrawPipeSliceEnd() {
+			SliceDiag::CutSlice(); // v488
+			BookStats::CutSlice(); // v500
+			MarkJournal::CutSlice(); // v502
+			SegCensus::CutSlice(); // v504
 			DrawPipe::SetDrawPacket(false);
 			DrawPipe::Drain(DrawPipe::Reason::Slice);
+			if (SegRun::Enabled()) SegRun::NoteSliceEnd(); // w09
 		}
 	} draw_pipe_slice_end;
 	const bool draw_pipe = DrawPipe::Enabled();
@@ -2404,7 +2649,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	// prints what the records cost); their time is then "Pm4::Loop"'s.
 	const CpuCost::Phase loop_phase_("Pm4::Loop");
 	static const bool    packet_phases = [] {
-        const char* value = std::getenv("KYTY_CPU_COST_PACKETS");
+        const char* value = KYTY_ENV("KYTY_CPU_COST_PACKETS");
         return value == nullptr || value[0] != '0';
 	}();
 	const bool cpu_cost = packet_phases && CpuCost::Enabled();
@@ -2457,6 +2702,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			continue;
 		}
 
+		GapDump::NotePacket(opcode); // v497
+		CpuCensus::NotePacket(IsAsyncComputeQueue() ? 1u : 0u, opcode); // v523
 		// Draw prep: number the draw and dispatch packets as the scanner does (predicated ones too;
 		// a packet suspended and run again keeps its number).
 		if (draw_prep && DrawPrep::CountsAsDrawOrDispatch(opcode)) {
@@ -2533,7 +2780,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		{
 			static const auto trace = [] {
 				std::pair<double, uint64_t> t {0.0, 0};
-				if (const char* v = std::getenv("KYTY_PM4_TRACE"); v != nullptr) {
+				if (const char* v = KYTY_ENV("KYTY_PM4_TRACE"); v != nullptr) {
 					char* end = nullptr;
 					t.first   = std::strtod(v, &end);
 					t.second  = (end != nullptr && *end == ':') ? std::strtoull(end + 1, nullptr, 10) : 2000;
@@ -2583,7 +2830,18 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (cpu_cost) {
 			packet_phase_.emplace(Pm4PhaseName(opcode, KYTY_PM4_R(packet_header)));
 		}
+		if (AsyncStream::On() && !GuestGpu::IsAsyncThread() &&
+		    (opcode == Pm4::IT_WAIT_REG_MEM || opcode == Pm4::IT_WAIT_REG_MEM_64 || opcode == Pm4::IT_MEM_SEMAPHORE)) {
+			RendererScope wait_scope(m_renderer); // w12
+			if (m_renderer.GetCommandScheduler().HasAsyncPending()) {
+				m_renderer.GetCommandScheduler().AsyncFlushForRead();
+			}
+		}
 		uint32_t packet_dw = 0;
+		const bool     seg_run    = SegRun::Enabled(); // w09 KYTY_SEG_RUN
+		const uint64_t seg_t0     = seg_run ? __rdtsc() : 0;
+		const uint64_t seg_ends0  = SegRun::t_render_ends;
+		SegRun::t_item_writes     = false;
 		// Graphics right of way: the async thread hands the mutex over at this packet boundary
 		// (after recording what it queued) instead of holding it for the rest of its segment.
 		if (t_segment_held && RenderContext::PoliteAsync() && RenderContext::GraphicsWaiting()) {
@@ -2598,7 +2856,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 				// (the SRT walk) as of what has been recorded, and a producer/consumer pair with no
 				// packet between them is two shaders (runs of one shader stay batched).
 				if (RenderExecutor::QueuedDispatchCount() != 0 &&
-				    RenderExecutor::LastQueuedShader() != m_sh_ctx.GetCs().cs_regs.data_addr) {
+				    (RenderExecutor::LastQueuedShader() != m_sh_ctx.GetCs().cs_regs.data_addr ||
+				     (opcode == Pm4::IT_DISPATCH_INDIRECT && AsyncIndirectCommit()) || AsyncCommitEach())) { // w20, w20b
 					AsyncSegmentEnter();
 				}
 				if (t_segment_held && RenderExecutor::QueuedDispatchCount() == 0) {
@@ -2615,6 +2874,21 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			} else {
 				AsyncSegmentEnter();
 				packet_dw = handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
+				if (AsyncShortHold() && t_segment_held && RenderExecutor::QueuedDispatchCount() == 0) {
+					AsyncSegmentLeave(); // w15b: the graphics thread need not wait out our next packets
+				}
+			}
+		} else if (GfxBatchEnabled() && !AsyncThreadEnabled() && !GuestGpu::IsAsyncThread() &&
+		           !RegisterOnlyPacket(opcode)) {
+			// v482: graphics-thread batching of one shader's direct dispatches.
+			const bool direct = opcode == Pm4::IT_DISPATCH_DIRECT && (packet_header & 1u) == 0;
+			if (RenderExecutor::QueuedDispatchCount() != 0 &&
+			    (!direct || RenderExecutor::LastQueuedShader() != m_sh_ctx.GetCs().cs_regs.data_addr)) {
+				m_renderer.GetRenderExecutor().CommitQueuedDispatches(CurrentBuffer());
+			}
+			packet_dw = handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
+			if (RenderExecutor::QueuedDispatchCount() >= 64u) { // v483: 64 (was 16)
+				m_renderer.GetRenderExecutor().CommitQueuedDispatches(CurrentBuffer());
 			}
 		} else if (AsyncThreadEnabled() && !RegisterOnlyPacket(opcode)) {
 			// The other command-processor thread may have bound its registers since.
@@ -2626,7 +2900,40 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		} else {
 			packet_dw = handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
 		}
-		EXIT_IF(packet_dw > remaining_dw);
+		if (seg_run) {
+			// Neutral inside a segment: register writes (direct and indirect), SET_BASE, marker NOPs,
+			// and EVENT_WRITE (a cache-flush event: a barrier the segment records in order).
+			const uint32_t seg_r       = KYTY_PM4_R(packet_header);
+			const bool     seg_neutral = RegisterOnlyPacket(opcode) || opcode == Pm4::IT_SET_CONTEXT_REG_INDIRECT ||
+			                         opcode == Pm4::IT_SET_SH_REG_INDIRECT || opcode == Pm4::IT_SET_UCONFIG_REG_INDIRECT ||
+			                         opcode == Pm4::IT_SET_BASE || opcode == Pm4::IT_EVENT_WRITE ||
+			                         (opcode == Pm4::IT_NOP && (seg_r == Pm4::R_PUSH_MARKER || seg_r == Pm4::R_POP_MARKER ||
+			                                                    seg_r == Pm4::R_ZERO));
+			SegRun::Note(opcode | (opcode == Pm4::IT_NOP ? (seg_r << 8u) : 0u), seg_neutral, DrawPrep::CountsAsDrawOrDispatch(opcode),
+			             __rdtsc() - seg_t0, SegRun::t_render_ends != seg_ends0, SegRun::t_item_writes);
+		}
+		// GTA VI: a handler that moves on by other than the header's length (first 64 distinct reports).
+		if (packet_dw != KYTY_PM4_LEN(packet_header)) {
+			static std::atomic<uint32_t> g_len_seen[256] {};
+			if (g_len_seen[opcode & 0xffu].fetch_add(1) == 0) {
+				std::printf("[pm4-len] opcode 0x%02x header 0x%08x: handler moved %u dwords, header says %u (queue %u)\n",
+				            static_cast<unsigned>(opcode), packet_header, static_cast<unsigned>(packet_dw),
+				            static_cast<unsigned>(KYTY_PM4_LEN(packet_header)), static_cast<unsigned>(g_stat_queue));
+			}
+		}
+		if (packet_dw > remaining_dw) {
+			// GTA VI: report the packet and end the buffer here instead of exiting.
+			static std::atomic<int> g_overrun_reports {0};
+			if (g_overrun_reports.fetch_add(1) < 32) {
+				std::fprintf(stderr, "[pm4-overrun] opcode 0x%02x header 0x%08x: packet %u dwords, %u left\n",
+				             static_cast<unsigned>(opcode), packet_header, static_cast<unsigned>(packet_dw),
+				             static_cast<unsigned>(remaining_dw));
+				std::printf("[pm4-overrun] opcode 0x%02x header 0x%08x: packet %u dwords, %u left\n",
+				            static_cast<unsigned>(opcode), packet_header, static_cast<unsigned>(packet_dw),
+				            static_cast<unsigned>(remaining_dw));
+			}
+			packet_dw = remaining_dw;
+		}
 		if (draw_pipe) {
 			DrawPipe::SetDrawPacket(false);
 		}
@@ -2753,18 +3060,18 @@ static void LogIndexedDraw(CommandProcessor& cp, const LoggedDraw& args, uint32_
                            uint64_t indirect_base, std::span<const uint32_t> commands,
                            int64_t at) {
 	static const std::string watch = [] {
-		const char* value = std::getenv("KYTY_LOG_DRAW_PACKET_ES");
+		const char* value = KYTY_ENV("KYTY_LOG_DRAW_PACKET_ES");
 		return value != nullptr ? std::string(value) : std::string();
 	}();
 	if (watch.empty()) {
 		return;
 	}
 	static const uint32_t only_count = [] {
-		const char* value = std::getenv("KYTY_LOG_DRAW_PACKET_COUNT");
+		const char* value = KYTY_ENV("KYTY_LOG_DRAW_PACKET_COUNT");
 		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
 	}();
 	static const uint64_t every = [] {
-		const char* value = std::getenv("KYTY_LOG_DRAW_PACKET_EVERY");
+		const char* value = KYTY_ENV("KYTY_LOG_DRAW_PACKET_EVERY");
 		const auto  n     = value != nullptr ? std::strtoull(value, nullptr, 10) : 30ull;
 		return n == 0 ? 1ull : n;
 	}();
@@ -2897,13 +3204,43 @@ void CommandProcessor::DrawIndexOffset(uint32_t index_offset, uint32_t index_cou
 // before the draw, as hardware does: fast-launch mesh shaders add that SGPR to their instance
 // VGPR themselves (GPU-driven draws pick per-instance records, materials among them, with it).
 // KYTY_START_INSTANCE_SGPR=0 restores the old behaviour (the register keeps the guest's value).
+// w225: see the declaration's users (DrawIndirect, DrawIndirectMulti). site: 0 auto, 1 indexed, 2 multi auto, 3 multi indexed.
+static bool StartInstanceUnusedEnabled() {
+	static const bool enabled = [] {
+		const char* value = KYTY_ENV("KYTY_START_INSTANCE_UNUSED");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
+static uint32_t UsedStartInstance(uint32_t start_register, uint32_t start_instance, uint32_t vertices, uint32_t site) {
+	static std::atomic<uint64_t> unused[4] {}, used[4] {};
+	const bool                   ignore = start_register == 0 || start_register == Pm4::SH_NOP;
+	if (start_instance != 0) {
+		(ignore ? unused : used)[site].fetch_add(1, std::memory_order_relaxed);
+		static std::atomic<uint32_t> told {0};
+		if (told.load(std::memory_order_relaxed) < 40u && (ignore || start_instance > 0xffffffu) && told.fetch_add(1) < 40u) {
+			std::fprintf(stderr, "[start-inst-unused] site %u register 0x%x vertices %u start instance %u\n", site, start_register, vertices, start_instance);
+		}
+		static std::atomic<int64_t> last {0};
+		const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+		if (auto before = last.load(std::memory_order_relaxed); now - before >= 10 && last.compare_exchange_strong(before, now)) {
+			std::fprintf(stderr, "[start-inst-unused] so far, start instance not 0: no register %llu/%llu/%llu/%llu, with one %llu/%llu/%llu/%llu\n",
+			             static_cast<unsigned long long>(unused[0]), static_cast<unsigned long long>(unused[1]), static_cast<unsigned long long>(unused[2]),
+			             static_cast<unsigned long long>(unused[3]), static_cast<unsigned long long>(used[0]), static_cast<unsigned long long>(used[1]),
+			             static_cast<unsigned long long>(used[2]), static_cast<unsigned long long>(used[3]));
+		}
+	}
+	return ignore && StartInstanceUnusedEnabled() ? 0u : start_instance;
+}
+
 void CommandProcessor::WriteIndirectStartInstance(uint32_t start_instance) {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_START_INSTANCE_SGPR");
+		const char* value = KYTY_ENV("KYTY_START_INSTANCE_SGPR");
 		return value == nullptr || value[0] != '0';
 	}();
 	const auto reg = m_start_instance_register;
-	if (static const bool log = std::getenv("KYTY_LOG_START_INST") != nullptr; log) {
+	if (static const bool log = KYTY_ENV("KYTY_LOG_START_INST") != nullptr; log) {
 		static std::atomic<uint32_t> logged {0};
 		if (logged.fetch_add(1) < 40) {
 			std::fprintf(stderr, "[start-inst] cpu reg=0x%x value=%u func=%d\n", reg, start_instance,
@@ -3072,6 +3409,7 @@ void CommandProcessor::DrawIndirect(uint32_t data_offset, uint32_t draw_initiato
 	    reinterpret_cast<const void*>(m_draw_indirect_args_base_addr + data_offset);
 
 	if (!indexed && GpuIndirectDraws()) {
+		const EmptyDraws::Packet empty_packet_; // w248
 		// The GPU reads the counts (RenderExecutor::DrawAuto and ExecutePreparedDraw): fast-launch
 		// mesh draws and vertex-pipeline draws; other mesh draws read them there on the CPU. The
 		// arguments are usually written by a dispatch just before; reading them here waited for
@@ -3081,14 +3419,14 @@ void CommandProcessor::DrawIndirect(uint32_t data_offset, uint32_t draw_initiato
 		// START_INST_LOC: the shader loads the start instance into that user SGPR itself.
 		uint32_t start_instance_sgpr = 0;
 		if (static const bool enabled = [] {
-			    const char* value = std::getenv("KYTY_START_INSTANCE_SGPR");
+			    const char* value = KYTY_ENV("KYTY_START_INSTANCE_SGPR");
 			    return value == nullptr || value[0] != '0';
 		    }();
 		    enabled && m_start_instance_register >= Pm4::SPI_SHADER_USER_DATA_GS_0 &&
 		    m_start_instance_register <= Pm4::SPI_SHADER_USER_DATA_GS_31) {
 			start_instance_sgpr = m_start_instance_register - Pm4::SPI_SHADER_USER_DATA_GS_0 + 1u;
 		}
-		if (static const bool log = std::getenv("KYTY_LOG_START_INST") != nullptr; log) {
+		if (static const bool log = KYTY_ENV("KYTY_LOG_START_INST") != nullptr; log) {
 			static std::atomic<uint32_t> logged {0};
 			if (logged.fetch_add(1) < 40) {
 				std::fprintf(stderr, "[start-inst] gpu reg=0x%x sgpr=%u args=%u %u %u %u\n",
@@ -3111,6 +3449,15 @@ void CommandProcessor::DrawIndirect(uint32_t data_offset, uint32_t draw_initiato
 				const CpuCost::Phase scan_phase_("R::MeshArgsScan");
 				PrepareMeshArgsRun(*this, run_packet, run_end);
 			}
+			if (EmptySkip::Mode() != 0) { // w249: a count of 0 that is known here draws nothing
+				const auto answer = m_renderer.GetRenderExecutor().AskEmptyDraw(reinterpret_cast<uint64_t>(args_addr));
+				if (answer && EmptySkip::Mode() == 2) {
+					Occlusion::NoteGuestDraw();
+					CompleteDraw();
+					MeshArgsRun().packet = nullptr;
+					return;
+				}
+			}
 			if (RenderStats::IndirectReplayActive() &&
 			    m_renderer.GetRenderExecutor().ReplayIndirectDraw(
 			        m_submit_id, CurrentBuffer(), reinterpret_cast<uint64_t>(args_addr),
@@ -3123,6 +3470,7 @@ void CommandProcessor::DrawIndirect(uint32_t data_offset, uint32_t draw_initiato
 			DrawIndexAuto({.offset_source       = DrawOffsetSource::IndirectArgs,
 			               .gpu_args_address    = reinterpret_cast<uint64_t>(args_addr),
 			               .start_instance_sgpr = start_instance_sgpr,
+			               .start_instance_unused = (m_start_instance_register == 0 || m_start_instance_register == Pm4::SH_NOP) && StartInstanceUnusedEnabled(), // w225
 			               .indirect_packet     = run_packet});
 		}
 		MeshArgsRun().packet = nullptr;
@@ -3146,7 +3494,7 @@ void CommandProcessor::DrawIndirect(uint32_t data_offset, uint32_t draw_initiato
 		DrawIndexAuto({.vertex_count   = args.vertex_count_per_instance,
 		               .instance_count = args.instance_count,
 		               .first_vertex   = args.start_vertex_location,
-		               .first_instance = args.start_instance_location,
+		               .first_instance = UsedStartInstance(m_start_instance_register, args.start_instance_location, args.vertex_count_per_instance, 0u),
 		               .offset_source  = DrawOffsetSource::IndirectArgs});
 		return;
 	}
@@ -3191,7 +3539,7 @@ void CommandProcessor::DrawIndirect(uint32_t data_offset, uint32_t draw_initiato
 	           .index_addr     = index_addr,
 	           .instance_count = args.instance_count,
 	           .base_vertex    = static_cast<int32_t>(args.base_vertex_location),
-	           .first_instance = args.start_instance_location,
+	           .first_instance = UsedStartInstance(m_start_instance_register, args.start_instance_location, args.index_count_per_instance, 1u),
 	           .offset_source  = DrawOffsetSource::IndirectArgs});
 }
 
@@ -3208,7 +3556,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	// records before reading them here (as the mesh path's CPU-read arguments do): a count a
 	// dispatch of this submission wrote may not have faulted into a readback yet.
 	static const bool sync_args = [] {
-		const char* value = std::getenv("KYTY_MULTI_DRAW_SYNC");
+		const char* value = KYTY_ENV("KYTY_MULTI_DRAW_SYNC");
 		return value != nullptr && value[0] == '1';
 	}();
 	// KYTY_LOG_MULTI_COUNT=<first guest flip>[:<flips>]: every DRAW_(INDEX_)INDIRECT_MULTI of
@@ -3216,7 +3564,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	// first argument record, the write state of the count's page and the pixel shader.
 	static const auto log_window = [] {
 		std::pair<uint64_t, uint64_t> window {UINT64_MAX, 0};
-		if (const char* value = std::getenv("KYTY_LOG_MULTI_COUNT"); value != nullptr) {
+		if (const char* value = KYTY_ENV("KYTY_LOG_MULTI_COUNT"); value != nullptr) {
 			unsigned long long first = 0, flips = 1;
 			if (std::sscanf(value, "%llu:%llu", &first, &flips) >= 1) {
 				window = {first, flips == 0 ? 1 : flips};
@@ -3319,8 +3667,8 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	uint32_t   replayed_in_packet = 0;
 	// See CompleteDraw. Off with KYTY_MULTI_DRAW_PACKET_FLUSH=0 as well (per sub-draw).
 	static const bool defer_flush = [] {
-		const char* packet = std::getenv("KYTY_MULTI_DRAW_PACKET_FLUSH");
-		const char* defer  = std::getenv("KYTY_MULTI_DRAW_DEFER_FLUSH");
+		const char* packet = KYTY_ENV("KYTY_MULTI_DRAW_PACKET_FLUSH");
+		const char* defer  = KYTY_ENV("KYTY_MULTI_DRAW_DEFER_FLUSH");
 		return (packet == nullptr || packet[0] != '0') && (defer == nullptr || defer[0] != '0');
 	}();
 	// KYTY_RENDER_STATS: [multi-packets], the packets by class (RenderStats::MultiPacketNote).
@@ -3384,13 +3732,14 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 			if (replay && i > 0 &&
 			    executor.ReplayMultiDraw(m_submit_id, CurrentBuffer(), args->vertex_count_per_instance,
 			                             args->instance_count, args->start_vertex_location,
-			                             args->start_instance_location)) {
+			                             UsedStartInstance(m_start_instance_register, args->start_instance_location, args->vertex_count_per_instance, 2u))) {
+				ApplyStats::Note(ApplyStats::MultiDrawReplay);
 				Occlusion::NoteGuestDraw();
 				// Fps plan W1b (11-15): a replayed sub-draw does not count toward the draw-flush
 				// interval (one in 16 of a 1,900-draw packet was drawn in full again after the
 				// submit); the packet counts once, after its loop. KYTY_MULTI_DRAW_PACKET_FLUSH=0: per sub-draw.
 				static const bool per_packet = [] {
-					const char* value = std::getenv("KYTY_MULTI_DRAW_PACKET_FLUSH");
+					const char* value = KYTY_ENV("KYTY_MULTI_DRAW_PACKET_FLUSH");
 					return value == nullptr || value[0] != '0';
 				}();
 				if (Common::FloorStats::Enabled()) {
@@ -3406,7 +3755,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 			DrawIndexAuto({.vertex_count   = args->vertex_count_per_instance,
 			               .instance_count = args->instance_count,
 			               .first_vertex   = args->start_vertex_location,
-			               .first_instance = args->start_instance_location,
+			               .first_instance = UsedStartInstance(m_start_instance_register, args->start_instance_location, args->vertex_count_per_instance, 2u),
 			               .offset_source  = DrawOffsetSource::IndirectArgs});
 			continue;
 		}
@@ -3437,7 +3786,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 		           .index_addr     = index_addr,
 		           .instance_count = args->instance_count,
 		           .base_vertex    = static_cast<int32_t>(args->base_vertex_location),
-		           .first_instance = args->start_instance_location,
+		           .first_instance = UsedStartInstance(m_start_instance_register, args->start_instance_location, args->index_count_per_instance, 3u),
 		           .offset_source  = DrawOffsetSource::IndirectArgs});
 	}
 	if (replay) {
@@ -3487,7 +3836,7 @@ static uint64_t g_dispatch_cpu_us[2] {};
 // compute submissions arrive, every 5 s: a packet that runs hundreds of times a frame is a loop
 // in the command stream (a chained indirect buffer that re-runs until a label changes).
 static void NotePacket(const uint32_t* packet, bool async, uint64_t shader) {
-	static const bool enabled = std::getenv("KYTY_PACKET_STATS") != nullptr;
+	static const bool enabled = KYTY_ENV("KYTY_PACKET_STATS") != nullptr;
 	if (!enabled || packet == nullptr) {
 		return;
 	}
@@ -3671,6 +4020,7 @@ static void PrepareDispatchRun(CommandProcessor& cp, bool indirect, const uint32
 	}
 	run.packet             = packet;
 	run.continues          = packet == g_run_expected_next;
+	if (run.continues) ApplyStats::Note(ApplyStats::RunContinues);
 	if (reasons && !run.continues) {
 		run.why = g_run_expected_next != nullptr ? static_cast<uint32_t>(BarrierReason::WhyMismatch)
 		                                         : g_run_last_stop;
@@ -3683,7 +4033,7 @@ static void PrepareDispatchRun(CommandProcessor& cp, bool indirect, const uint32
 		// arguments since rewritten (a refit then ran with the wrong number of groups).
 		// KYTY_RUN_CONVERTED_KEEP=1: keep them, as before (the count of such starts is still logged).
 		static const bool keep = [] {
-			const char* value = std::getenv("KYTY_RUN_CONVERTED_KEEP");
+			const char* value = KYTY_ENV("KYTY_RUN_CONVERTED_KEEP");
 			return value != nullptr && value[0] == '1';
 		}();
 		if (run.converted.contains(packet)) {
@@ -3747,7 +4097,17 @@ static void PrepareDispatchRun(CommandProcessor& cp, bool indirect, const uint32
 	    GuestGpu::IsAsyncThread()) {
 		return;
 	}
+	if (run.continues && run.upcoming_run == run.runs && !run.upcoming.empty()) { // w215: the list made at the run's start still holds
+		size_t at = run.upcoming_at;
+		while (at < run.upcoming.size() && run.upcoming[at].packet != packet) at++;
+		if (at < run.upcoming.size()) {
+			run.upcoming_at = at;
+			return;
+		}
+	}
 	run.upcoming.clear();
+	run.upcoming_at  = 0;
+	run.upcoming_run = run.runs;
 	std::array<uint32_t, 3> local {0, 0, 0};
 	for (const uint32_t* p = packet; p != nullptr && run.upcoming.size() < 1024;) {
 		const uint32_t header = p[0] & ~1u;
@@ -3768,6 +4128,9 @@ static void PrepareDispatchRun(CommandProcessor& cp, bool indirect, const uint32
 			if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0 && args != 0 &&
 			    (args & 3u) == 0) {
 				run.upcoming.push_back({p, args, local});
+			} else if (Libs::Graphics::DispatchRunsGroups() && args != 0 && (args & 3u) == 0) {
+				// v476: group counts, clamped by the same conversion with a 1x1x1 local size.
+				run.upcoming.push_back({p, args, {1u, 1u, 1u}});
 			}
 		}
 		p = NextRunDispatch(p + KYTY_PM4_LEN(header), end, &local);
@@ -3797,13 +4160,13 @@ static void ReportDispatchRuns() {
 // the command processors run them (q: 0 graphics, 1 async compute), up to 6000 lines.
 void SeqNote(char kind, uint64_t shader_addr, int queue, uint64_t frame, uint64_t presented) {
 	static const std::string hashes = [] {
-		const char* value = std::getenv("KYTY_SEQ_HASHES");
+		const char* value = KYTY_ENV("KYTY_SEQ_HASHES");
 		return value != nullptr ? std::string(value) : std::string();
 	}();
-	static const char* trigger = std::getenv("KYTY_SEQ_TRIGGER");
+	static const char* trigger = KYTY_ENV("KYTY_SEQ_TRIGGER");
 	// KYTY_SEQ_FLIP=<guest flip>: log from that guest flip on, instead of a trigger file.
 	static const uint64_t start_flip = [] {
-		const char* value = std::getenv("KYTY_SEQ_FLIP");
+		const char* value = KYTY_ENV("KYTY_SEQ_FLIP");
 		return value != nullptr ? std::strtoull(value, nullptr, 10) : UINT64_MAX;
 	}();
 	if (hashes.empty() || (trigger == nullptr && start_flip == UINT64_MAX) || shader_addr == 0) {
@@ -3906,7 +4269,8 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 			PrepareDispatchRun(*this, false, run_packet, run_end);
 		}
 		ReportDispatchRuns();
-		if (!t_segment_held && AsyncBatchEnabled() && GuestGpu::IsAsyncThread()) {
+		if ((!t_segment_held && AsyncBatchEnabled() && GuestGpu::IsAsyncThread()) ||
+		    (GfxBatchEnabled() && GuestGpu::IsGpuThread() && !GuestGpu::IsAsyncThread() && !AsyncThreadEnabled())) {
 			m_renderer.GetRenderExecutor().QueueDispatchDirect(m_submit_id, m_sh_ctx.GetCs(),
 			                                                   m_ctx.GetShaderRegisters(), thread_group_x,
 			                                                   thread_group_y, thread_group_z, mode);
@@ -3946,7 +4310,7 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	// Thread counts are converted on the GPU. Reading them here drained the GPU for every
 	// dispatch, since the previous dispatch writes them; KYTY_INDIRECT_THREADS_ON_CPU=1 restores
 	// that path for A/B runs.
-	static const bool threads_on_cpu = std::getenv("KYTY_INDIRECT_THREADS_ON_CPU") != nullptr;
+	static const bool threads_on_cpu = KYTY_ENV("KYTY_INDIRECT_THREADS_ON_CPU") != nullptr;
 	if (threads_on_cpu && (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
 		const auto* args = reinterpret_cast<const vk::DispatchIndirectCommand*>(args_addr);
 		DispatchDirect(args->x, args->y, args->z, mode);
@@ -3956,7 +4320,7 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	NoteDispatchQueue(m_sh_ctx.GetCs().cs_regs.data_addr, IsAsyncComputeQueue(), 0, 0, 0);
 	// KYTY_INDIRECT_STATS=1: the group counts indirect dispatches had, per shader, from copies of
 	// their arguments that never make the GPU thread wait (a frame or more old), every 5 s.
-	if (static const bool stats = std::getenv("KYTY_INDIRECT_STATS") != nullptr; stats) {
+	if (static const bool stats = KYTY_ENV("KYTY_INDIRECT_STATS") != nullptr; stats) {
 		struct Stat {
 			uint64_t n = 0, zero = 0, groups = 0, seen = 0, max = 0;
 		};
@@ -4012,7 +4376,8 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 			run_end            = cursor.commands.data() + cursor.commands.size();
 		}
 		const CpuCost::Phase scan_phase_("Dispatch::RunScan");
-		PrepareDispatchRun(*this, (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0,
+		PrepareDispatchRun(*this, (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0 ||
+		                              Libs::Graphics::DispatchRunsGroups(), // v476
 		                   run_packet, run_end);
 	}
 	ReportDispatchRuns();
@@ -4160,6 +4525,8 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
                                         uint32_t interrupt_context_id) {
 	static_assert(sizeof(T) == sizeof(uint32_t) || sizeof(T) == sizeof(uint64_t));
 	DrainProtectionHelper(ProtectDrainReason::GuestSignal);
+	SliceDiag::CutSignal(); // v488
+	BookStats::CutSignal(); // v500
 
 	auto& command = CurrentBuffer();
 
@@ -4202,7 +4569,13 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 		default: EXIT("unknown interrupt_selector\n");
 	}
 
-	const bool at_completion = !with_interrupt && GuestGpu::LabelsAtCompletion();
+	const bool strict        = GuestGpu::LabelsStrict() != 0;
+	const bool at_completion = (!with_interrupt || strict) &&
+	                           (GuestGpu::LabelsAtCompletion() ||
+	                            (strict && m_renderer.GetGpu().LabelPending(reinterpret_cast<uint64_t>(dst_gpu_addr))));
+	m_renderer.GetGpu().NoteLabelKind(with_interrupt ? GuestGpu::LabelKind::Interrupt : GuestGpu::LabelKind::Plain,
+	                                  reinterpret_cast<uint64_t>(dst_gpu_addr), sizeof(T));
+	const int late_interrupt = with_interrupt && at_completion ? m_interrupt_event_id : -1;
 
 	QueueStatsNoteLabelWrite(reinterpret_cast<uint64_t>(dst_gpu_addr));
 	auto write32 = [&](bool with_writeback) {
@@ -4210,7 +4583,7 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 		auto  data = static_cast<uint32_t>(value);
 		if (at_completion) {
 			m_renderer.GetGpu().DeferLabelWrite(reinterpret_cast<uint64_t>(dst), data,
-			                                    sizeof(data));
+			                                    sizeof(data), late_interrupt, interrupt_context_id);
 		} else {
 			const CpuCost::Phase label_phase_("Eop::LabelWrite");
 			SettleUploadReads();
@@ -4219,7 +4592,7 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 		}
 
 		const CpuCost::Phase record_phase_("Eop::Record");
-		if (with_interrupt) {
+		if (with_interrupt && !at_completion) {
 			if (with_writeback) {
 				Sync::WriteAtEndOfPipeWithInterruptWriteBack32(m_submit_id, command, dst,
 				                                               data, m_interrupt_event_id,
@@ -4273,7 +4646,8 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 					auto* dst = static_cast<uint64_t*>(dst_gpu_addr);
 					if (at_completion) {
 						m_renderer.GetGpu().DeferLabelWrite(reinterpret_cast<uint64_t>(dst),
-						                                    value, sizeof(value));
+						                                    value, sizeof(value), late_interrupt,
+						                                    interrupt_context_id);
 					} else {
 						const CpuCost::Phase label_phase_("Eop::LabelWrite");
 						SettleUploadReads();
@@ -4282,7 +4656,7 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
 					}
 					const CpuCost::Phase record_phase_("Eop::Record");
 
-					if (with_interrupt) {
+					if (with_interrupt && !at_completion) {
 						if (with_writeback) {
 							Sync::WriteAtEndOfPipeWithInterruptWriteBack64(
 							    m_submit_id, command, dst, value, m_interrupt_event_id,
@@ -4427,7 +4801,7 @@ void CommandProcessor::EmitPartialFlushBarrier(uint32_t event_type, std::source_
 	// between dispatches and rely on the guest's partial flushes to order dependent ones (v331
 	// dropped them too: a device fault at boot).
 	static const bool precise_env = [] {
-		const char* value = std::getenv("KYTY_PRECISE_FLUSHES");
+		const char* value = KYTY_ENV("KYTY_PRECISE_FLUSHES");
 		return value != nullptr && value[0] == '1';
 	}();
 	if (!precise_env && !SyncToggle::PreciseFlushWindow()) {
@@ -4555,14 +4929,14 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 			// Profiling: KYTY_OCCLUSION_ZERO=1 reports every query as occluded (no samples), the
 			// upper bound of what real occlusion results could cull. KYTY_FPS_LOG prints the rate.
 			static const bool occlusion_zero = [] {
-				const char* v = std::getenv("KYTY_OCCLUSION_ZERO");
+				const char* v = KYTY_ENV("KYTY_OCCLUSION_ZERO");
 				return v != nullptr && v[0] == '1';
 			}();
 			// KYTY_OCCLUSION_STEP=<n>: the synthetic counter advances by n per dump (default 1), so a
 			// query reads as n passed samples per DB; games that scale an effect by the visible
 			// fraction of a query see it as fully visible with a large n.
 			static const uint64_t occlusion_step = [] {
-				const char* v = std::getenv("KYTY_OCCLUSION_STEP");
+				const char* v = KYTY_ENV("KYTY_OCCLUSION_STEP");
 				return v != nullptr ? std::strtoull(v, nullptr, 10) : 1ull;
 			}();
 			if (!occlusion_zero) {
@@ -4610,9 +4984,16 @@ void CommandProcessor::Flip(void* dst_gpu_addr, uint32_t value) {
 		     reinterpret_cast<uint64_t>(dst_gpu_addr), value);
 	}
 
-	SettleUploadReads();
-	std::memcpy(dst_gpu_addr, &value, sizeof(value));
-	LibKernel::GuestWait::NoteEvent(LibKernel::GuestWait::Event::Label);
+	auto& label_gpu = m_renderer.GetGpu();
+	label_gpu.NoteLabelKind(GuestGpu::LabelKind::Flip, reinterpret_cast<uint64_t>(dst_gpu_addr), sizeof(value));
+	if (GuestGpu::LabelsStrict() != 0 &&
+	    (GuestGpu::LabelsAtCompletion() || label_gpu.LabelPending(reinterpret_cast<uint64_t>(dst_gpu_addr)))) {
+		label_gpu.DeferLabelWrite(reinterpret_cast<uint64_t>(dst_gpu_addr), value, sizeof(value));
+	} else {
+		SettleUploadReads();
+		std::memcpy(dst_gpu_addr, &value, sizeof(value));
+		LibKernel::GuestWait::NoteEvent(LibKernel::GuestWait::Event::Label);
+	}
 	auto request = Sync::PrepareVideoOutFlip(command, m_flip.handle, m_flip.index, m_flip.flip_mode,
 	                                         m_flip.flip_arg);
 	Sync::WriteAtEndOfPipeWithFlip32(m_submit_id, command, static_cast<uint32_t*>(dst_gpu_addr),
@@ -4637,9 +5018,16 @@ void CommandProcessor::FlipWithInterrupt(uint32_t eop_event_type, uint32_t cache
 	if (eop_event_type != 0x00000004 || cache_action != 0x00000038) {
 		EXIT("unknown event type\n");
 	}
-	SettleUploadReads();
-	std::memcpy(dst_gpu_addr, &value, sizeof(value));
-	LibKernel::GuestWait::NoteEvent(LibKernel::GuestWait::Event::Label);
+	auto& label_gpu = m_renderer.GetGpu();
+	label_gpu.NoteLabelKind(GuestGpu::LabelKind::Flip, reinterpret_cast<uint64_t>(dst_gpu_addr), sizeof(value));
+	if (GuestGpu::LabelsStrict() != 0 &&
+	    (GuestGpu::LabelsAtCompletion() || label_gpu.LabelPending(reinterpret_cast<uint64_t>(dst_gpu_addr)))) {
+		label_gpu.DeferLabelWrite(reinterpret_cast<uint64_t>(dst_gpu_addr), value, sizeof(value));
+	} else {
+		SettleUploadReads();
+		std::memcpy(dst_gpu_addr, &value, sizeof(value));
+		LibKernel::GuestWait::NoteEvent(LibKernel::GuestWait::Event::Label);
+	}
 	auto request = Sync::PrepareVideoOutFlip(command, m_flip.handle, m_flip.index, m_flip.flip_mode,
 	                                         m_flip.flip_arg);
 	Sync::WriteAtEndOfPipeWithInterruptWriteBackFlip32(
@@ -4690,8 +5078,29 @@ void CommandProcessor::AsyncSegmentEnter() {
 	if (g_bound_cp != this) {
 		BufferInit();
 	}
+	if (AsyncStream::On() && GuestGpu::IsAsyncThread()) { // w12
+		AsyncStream::t_thread = true;
+		m_renderer.GetCommandScheduler().AsyncStreamBegin();
+	}
 	if (RenderExecutor::QueuedDispatchCount() != 0) {
-		m_renderer.GetRenderExecutor().CommitQueuedDispatches(CurrentBuffer());
+		// w10 KYTY_ASYNC_SELF: record the queue off the mutex, splice under it.
+		const bool self = RenderExecutor::AsyncSelfOn() && GuestGpu::IsAsyncThread() &&
+		                  m_renderer.GetRenderExecutor().CommitQueuedDispatchesSelf(
+		                      CurrentBuffer(),
+		                      [this] {
+			                      m_renderer.UnlockRenderer();
+			                      t_segment_held = false;
+		                      },
+		                      [this] {
+			                      m_renderer.LockRenderer();
+			                      t_segment_held = true;
+			                      if (g_bound_cp != this) {
+				                      BufferInit();
+			                      }
+		                      });
+		if (!self) {
+			m_renderer.GetRenderExecutor().CommitQueuedDispatches(CurrentBuffer());
+		}
 	}
 }
 
@@ -4700,6 +5109,9 @@ void CommandProcessor::AsyncSegmentLeave() {
 		AsyncSegmentEnter();
 	}
 	if (t_segment_held) {
+		if (AsyncStream::OnThisThread()) {
+			m_renderer.GetCommandScheduler().AsyncStreamPublish(); // w12: before the mutex goes
+		}
 		m_renderer.UnlockRenderer();
 		t_segment_held = false;
 	}

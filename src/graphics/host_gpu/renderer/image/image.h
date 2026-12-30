@@ -30,7 +30,10 @@ using ImageId = Common::SlotId;
 struct CachedImageView {
 	ImageViewInfo info;
 	vk::ImageView view = nullptr;
+	uint64_t      used = 0; // w198: the guest frame it was last asked for in
 };
+// w198: whether a view is in a slot of the bindless table (true also when it cannot be told).
+extern bool (*g_image_view_in_slot)(vk::ImageView view);
 
 struct ImageUsage {
 	bool texture       = false;
@@ -57,6 +60,7 @@ public:
 	KYTY_CLASS_NO_COPY(Image);
 
 	[[nodiscard]] vk::ImageView FindView(const ImageViewInfo& view_info);
+	void                        TrimViews(uint64_t frame); // w198
 	using Barriers = std::vector<vk::ImageMemoryBarrier2>;
 	// KYTY_GUEST_STORAGE_REPEAT=1: a shader write that guest draws and dispatches repeat in the same
 	// layout and access gets no barrier between them, as nothing but the guest's own barriers

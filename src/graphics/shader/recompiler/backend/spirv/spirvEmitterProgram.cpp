@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
+#include "common/cachedGetenv.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 
 #include "common/assert.h"
@@ -36,7 +37,7 @@ void EmitKillIfBoolFalse(EmitterState& state, uint32_t active) {
 // the pixels their valid mask kills, to show what they would have drawn there.
 bool NoKillShader(uint64_t hash) {
 	static const std::string hashes = [] {
-		const char* value = std::getenv("KYTY_NO_KILL_HASHES");
+		const char* value = KYTY_ENV("KYTY_NO_KILL_HASHES");
 		return value != nullptr ? std::string(value) : std::string();
 	}();
 	if (hashes.empty()) {
@@ -115,6 +116,7 @@ const IR::Block* TargetBlock(const IR::Program& program, uint32_t id) {
 }
 
 void EmitReturn(ValueEmitContext& ctx) {
+	EmitRtFaultPageReport(ctx.state); // w104
 	if (RtTracePc(ctx.state)) {
 		EmitRtTraceMark(ctx.state, RtTraceMark::End);
 	}
@@ -854,7 +856,7 @@ void EmitDispatcherFunction(ValueEmitContext& ctx, const DispatcherFunctionState
 	// KYTY_DISPATCHER_MAX_TRANSITIONS=<n> (default 4096): the bound, for shaders whose real
 	// per-pixel work (a loop over lights, over decals) takes more transitions than that.
 	static const uint32_t MaxDispatcherTransitions = [] {
-		const char* value = std::getenv("KYTY_DISPATCHER_MAX_TRANSITIONS");
+		const char* value = KYTY_ENV("KYTY_DISPATCHER_MAX_TRANSITIONS");
 		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 4096u;
 	}();
 	const auto         iteration                = state.builder.AllocateId();
@@ -974,6 +976,20 @@ uint32_t ValueEmitContext::HalfArg(const IR::Inst& inst, size_t index, uint32_t 
 }
 
 uint32_t ValueEmitContext::Ballot(IR::Value predicate) {
+	if (RtLaneAlone(state)) { // w135: the wave's only lane is this one
+		const auto u32 = TypeU32(state);
+		const auto bit = Binary(state, spv::OpShiftLeftLogical, u32, ConstantU32(state, 1u),
+		                        Binary(state, spv::OpBitwiseAnd, u32, EmitSubgroupLocalInvocationId(state), ConstantU32(state, 31u)));
+		const auto word   = Select(state, u32, Def(predicate), bit, ConstantU32(state, 0u));
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, word,
+		                          ConstantU32(state, 0u), ConstantU32(state, 0u), ConstantU32(state, 0u));
+		return result;
+	}
+	return SubgroupBallot(predicate);
+}
+
+uint32_t ValueEmitContext::SubgroupBallot(IR::Value predicate) {
 	const auto ballot_type = TypeU32Vector(state, 4);
 	const auto scope       = ConstantU32(state, spv::ScopeSubgroup);
 	const auto low         = state.builder.AllocateId();
@@ -1213,13 +1229,36 @@ void EmitProgram(EmitterState& state) {
 	// v443: a ray-generation module's loops are also left once a call target was missing
 	// (EmitExecuteCallable). KYTY_RT_MISSING_CALL=0: the lane goes on as if the call had returned.
 	static const bool leave_on_missing_call = [] {
-		const char* value = std::getenv("KYTY_RT_MISSING_CALL");
+		const char* value = KYTY_ENV("KYTY_RT_MISSING_CALL");
 		return value == nullptr || value[0] != '0';
 	}();
-	const bool missing_call_exits = leave_on_missing_call && program.rt_role == IR::RtRole::Raygen;
+	// w101: KYTY_RT_CALL_LIMIT (default 256, 0: none). The loop caps count decisions, but one call is a
+	// whole hit shader (hundreds of guest reads): a wave that calls without end held the GPU past the
+	// watchdog long before 65536 decisions (Mac, 12-19 04:16: one warp, in a callable, outside its loops).
+	static const uint32_t call_limit = [] {
+		const char* value = KYTY_ENV("KYTY_RT_CALL_LIMIT");
+		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 0)) : 256u;
+	}();
+	const bool missing_call_exits =
+	    (leave_on_missing_call || call_limit != 0) && program.rt_role == IR::RtRole::Raygen;
+	if (program.rt_role == IR::RtRole::Raygen) {
+		state.rt_leave_on_missing_call = leave_on_missing_call;
+		if (call_limit != 0) {
+			state.rt_call_limit          = call_limit;
+			state.rt_call_count_variable = state.builder.AllocateId();
+		}
+	}
 	// v443e: a callable without the loop guard has the callables' loop cap.
-	const uint32_t callable_cap =
-	    program.rt_role == IR::RtRole::Callable && !program.bindings.loop_guard ? IR::RtCallableLoopLimit() : 0u;
+	// w99: KYTY_RT_RAYGEN_LOOP_LIMIT (0 or unset: none) is the same for the ray-generation module. Its
+	// loops call the callables, so one that never ends shows up as a hang inside a callable.
+	static const uint32_t raygen_cap = [] {
+		const char* value = KYTY_ENV("KYTY_RT_RAYGEN_LOOP_LIMIT");
+		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 0)) : 0u;
+	}();
+	const uint32_t callable_cap = program.bindings.loop_guard                 ? 0u
+	                              : program.rt_role == IR::RtRole::Callable ? IR::RtCallableLoopLimit()
+	                              : program.rt_role == IR::RtRole::Raygen   ? raygen_cap
+	                                                                         : 0u;
 	if ((program.bindings.loop_guard || missing_call_exits || callable_cap != 0) && !state.program.dispatcher_fallback) {
 		for (const auto& info: program.block_info) {
 			if (info.terminator.loop_header && info.terminator.merge_block != UINT32_MAX) {
@@ -1283,6 +1322,12 @@ void EmitProgram(EmitterState& state) {
 		                          state.rt_missing_call_variable, spv::StorageClassFunction,
 		                          ConstantU32(state, 0u));
 	}
+	if (state.rt_call_count_variable != 0) {
+		state.builder.AddFunction(spv::OpVariable,
+		                          TypePointer(state, spv::StorageClassFunction, TypeU32(state)),
+		                          state.rt_call_count_variable, spv::StorageClassFunction,
+		                          ConstantU32(state, 0u));
+	}
 	if (state.rt_entry_lanes_variable != 0) {
 		state.builder.AddFunction(spv::OpVariable,
 		                          TypePointer(state, spv::StorageClassFunction, TypeU32(state)),
@@ -1328,6 +1373,15 @@ void EmitProgram(EmitterState& state) {
 			                          lane.scratch_u32_variable, spv::StorageClassFunction);
 		}
 	}
+	if (state.rt_fault_page_variable != 0) {
+		state.builder.AddFunction(spv::OpStore, state.rt_fault_page_variable, ConstantU32(state, 0u));
+		if (state.rt_slim_page_variable != 0) { // w160
+			state.builder.AddFunction(spv::OpStore, state.rt_slim_page_variable, ConstantU32(state, 0u));
+		}
+		if (state.rt_last_page_variable != 0) { // w157
+			state.builder.AddFunction(spv::OpStore, state.rt_last_page_variable, ConstantU32(state, 0u));
+		}
+	}
 	if (state.gds_variable != 0) {
 		state.gds_length = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpArrayLength, TypeU32(state), state.gds_length,
@@ -1337,6 +1391,14 @@ void EmitProgram(EmitterState& state) {
 		state.builder.AddFunction(spv::OpStore, state.pixel_valid_mask_variable,
 		                          ConstantU32(state, 1));
 	}
+	EmitRtNoopReturn(state); // w162
+	// w99, KYTY_RT_RECORD_AT_ENTRY (default on; =0: a load at every use, as before).
+	static const bool record_at_entry = [] {
+		const char* value = KYTY_ENV("KYTY_RT_RECORD_AT_ENTRY");
+		return value == nullptr || value[0] != '0';
+	}();
+	const size_t record_offset = state.builder.FunctionWords();
+	state.rt_record_at_entry   = record_at_entry && state.rt_relocate;
 	if (state.rt_entry_lanes_variable != 0) {
 		// v443e: the subgroup's lanes when the callable starts (its loop cap's report compares them
 		// with the lanes at the loop that hit the cap).
@@ -1368,6 +1430,30 @@ void EmitProgram(EmitterState& state) {
 	if (RtTracePc(state)) {
 		EmitRtTraceMark(state, RtTraceMark::Start); // (before the first load the callable makes)
 	}
+	// w96, KYTY_RT_RECORD_COOKIE (default on; =0 off): a shared callable's first shader-record word
+	// is its own code hash (the host copies the record words the module asked for). At entry the
+	// callable compares it: a callable that runs with another callable's record, a record past the
+	// region or one of another pipeline's table (the RT device losses read address 0 right after a
+	// record load) reports it in the table's trap counters (site 7: read value, expected) and returns
+	// without doing anything.
+	static const bool record_cookie = [] {
+		const char* value = KYTY_ENV("KYTY_RT_RECORD_COOKIE");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (record_cookie && state.rt_relocate && state.program.rt_role == IR::RtRole::Callable) {
+		const auto expected = ConstantU32(state, state.program.rt_code_hash);
+		const auto read     = RtPlaced(state, RtRecordSlot::Cookie, 0u, state.program.rt_code_hash);
+		const auto bad      = Binary(state, spv::OpINotEqual, TypeBool(state), read, expected);
+		const auto bad_label = state.builder.AllocateId(), ok_label = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpSelectionMerge, ok_label, spv::SelectionControlMaskNone);
+		state.builder.AddFunction(spv::OpBranchConditional, bad, bad_label, ok_label);
+		EmitLabel(state, bad_label);
+		const auto u64 = TypeScalarU64(state);
+		EmitRtAddressTrapped(state, Unary(state, spv::OpUConvert, u64, read), 7u,
+		                     Unary(state, spv::OpUConvert, u64, expected));
+		state.builder.AddFunction(spv::OpReturn);
+		EmitLabel(state, ok_label);
+	}
 	EmitMemoryOffsets(state);
 	EmitSrtVerify(state);
 	if (program.blocks.empty()) {
@@ -1378,6 +1464,9 @@ void EmitProgram(EmitterState& state) {
 		EmitStructuredFunction(ctx);
 	}
 	state.builder.AddFunction(spv::OpFunctionEnd);
+	if (state.rt_record_at_entry) {
+		DefineRtRecordAtEntry(state, record_offset);
+	}
 	if (state.program.stage == ShaderType::Mesh) {
 		EmitMeshEntryPoint(state);
 	}

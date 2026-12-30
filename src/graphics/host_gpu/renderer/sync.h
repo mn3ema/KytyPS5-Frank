@@ -22,6 +22,11 @@ namespace Sync {
 void NoteTimestampFlip();
 // Guest flips submitted so far (counted in PrepareVideoOutFlip; the first is 1).
 uint64_t GuestFlipCount();
+// w169 (KYTY_RES_HOLD=<width>, see sync.cpp): each guest draw's viewport size.
+void NoteViewport(uint32_t width, uint32_t height);
+// w147 (KYTY_GPU_TIMESTAMP_REAL=1): the host GPU's busy time, added up as command buffers complete.
+[[nodiscard]] bool RealGpuTimestamps();
+void               NoteGpuBusy(uint64_t ns);
 
 void TriggerEopEventAtEndOfPipe(CommandBuffer& buffer, int event_id, uint32_t context_id);
 

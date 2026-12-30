@@ -346,6 +346,8 @@ struct ShaderMappedData {
 	// a page with memory the GPU writes each frame, and reading it per draw faults and
 	// drains the pipeline.
 	std::array<ShaderSemantic, MaxInputSemantics> input_semantics_snapshot {};
+	// w177: the code copied when the shader was created (ShaderMapUserData), never freed; null: none.
+	const uint32_t* code_copy = nullptr;
 };
 
 void ShaderInit();

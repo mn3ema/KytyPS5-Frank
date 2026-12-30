@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderLedger.h"
+#include "common/cachedGetenv.h"
 
 #include "common/logging/log.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderDiskCache.h"
@@ -99,7 +100,7 @@ bool DecodePermutation(std::span<const uint8_t> payload, PermutationRecipe& reci
 } // namespace
 
 std::unique_ptr<Ledger> Ledger::Open(const std::filesystem::path& directory) {
-	if (const char* value = std::getenv("KYTY_SHADER_LEDGER"); value != nullptr && value[0] == '0') {
+	if (const char* value = KYTY_ENV("KYTY_SHADER_LEDGER"); value != nullptr && value[0] == '0') {
 		LedgerLog("Shader ledger: off (KYTY_SHADER_LEDGER=0)");
 		return nullptr;
 	}
@@ -128,7 +129,7 @@ void Ledger::Load() {
 	// v438f (Fable 11-15): a shipped list is its own read-only file, list.bin next to ledger.bin,
 	// read first (its order is the warm-up order: played content first); only ledger.bin is
 	// appended to, so a release never overwrites a player's recordings. KYTY_SHADER_LIST=0: not read.
-	const char* list_value = std::getenv("KYTY_SHADER_LIST");
+	const char* list_value = KYTY_ENV("KYTY_SHADER_LIST");
 	if (list_value == nullptr || list_value[0] != '0') {
 		LoadFile(m_path.parent_path() / "list.bin", false);
 	}

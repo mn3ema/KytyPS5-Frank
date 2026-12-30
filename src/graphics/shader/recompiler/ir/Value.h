@@ -15,6 +15,7 @@
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
+class RtPayloadLiveness; // passes/RtMerge.cpp
 
 class Block;
 class Inst;
@@ -177,6 +178,7 @@ public:
 
 private:
 	friend void EliminateDeadCode(const std::vector<Block*>& blocks);
+	friend class RtPayloadLiveness; // w168
 
 	void AddUse(Inst* used, size_t operand);
 	void RemoveUse(Inst* used, size_t operand);

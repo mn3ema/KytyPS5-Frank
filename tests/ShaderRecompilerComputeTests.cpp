@@ -571,9 +571,9 @@ struct RenderExecutorTestAccess {
 
   static bool BoundImagesInOrder(const RenderExecutor &executor, ImageId first,
                                  ImageId second) {
-    return executor.m_bound_images.size() == 2 &&
-           executor.m_bound_images[0] == first &&
-           executor.m_bound_images[1] == second;
+    return executor.m_rec->bound_images.size() == 2 &&
+           executor.m_rec->bound_images[0] == first &&
+           executor.m_rec->bound_images[1] == second;
   }
 };
 

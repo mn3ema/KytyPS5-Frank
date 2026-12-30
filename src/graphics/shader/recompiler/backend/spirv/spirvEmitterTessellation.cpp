@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
+#include "common/cachedGetenv.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -30,7 +31,7 @@ uint32_t TessellationPointer(ValueEmitContext& ctx, const IR::Inst& inst) {
 		// KYTY_TESS_FACTOR_PERM=<outer digits>[:<inner digits>] (diagnostic, quads): the ring's
 		// i-th outer (inner) factor goes to TessLevelOuter (Inner) [digit i], e.g. 1032:10.
 		static const std::string perm = [] {
-			const char* env = std::getenv("KYTY_TESS_FACTOR_PERM");
+			const char* env = KYTY_ENV("KYTY_TESS_FACTOR_PERM");
 			return env != nullptr ? std::string(env) : std::string();
 		}();
 		uint32_t level = outer ? index : index - outer_count;
@@ -162,7 +163,7 @@ void DefineTessellationExecutionModes(EmitterState& state) {
 		// KYTY_TESS_SPACING=<0|2|3> (diagnostic): equal, fractional odd or fractional even spacing
 		// instead of the guest's partitioning.
 		static const int spacing_override = [] {
-			const char* env = std::getenv("KYTY_TESS_SPACING");
+			const char* env = KYTY_ENV("KYTY_TESS_SPACING");
 			return env != nullptr ? std::atoi(env) : -1;
 		}();
 		const auto partitioning = spacing_override >= 0 ? static_cast<uint32_t>(spacing_override)
@@ -195,7 +196,7 @@ uint32_t EmitGetTessellationAttribute(ValueEmitContext& ctx, const IR::Inst& ins
 void EmitSetTessellationAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto condition = ctx.Arg(inst, 3);
 	// KYTY_TESS_FACTOR_LANE0=1 (diagnostic): only invocation 0 writes the tessellation factors.
-	static const bool lane0 = std::getenv("KYTY_TESS_FACTOR_LANE0") != nullptr;
+	static const bool lane0 = KYTY_ENV("KYTY_TESS_FACTOR_LANE0") != nullptr;
 	if (lane0 && inst.Arg(0).U32() == static_cast<uint32_t>(IR::TessellationAttribute::Factor)) {
 		auto&      st    = ctx.state;
 		const auto first = st.builder.AllocateId();
@@ -213,18 +214,18 @@ void EmitSetTessellationAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 			value = floating;
 			// KYTY_TESS_FORCE_FACTOR=<f>: every tessellation factor becomes f (diagnostic).
 			static const float forced = [] {
-				const char* env = std::getenv("KYTY_TESS_FORCE_FACTOR");
+				const char* env = KYTY_ENV("KYTY_TESS_FORCE_FACTOR");
 				return env != nullptr ? static_cast<float>(std::atof(env)) : 0.0f;
 			}();
 			if (forced > 0.0f) value = ConstantF32Value(ctx.state, forced);
 			// KYTY_TESS_FORCE_OUTER=<f> / KYTY_TESS_FORCE_INNER=<f>: only the outer (inner)
 			// factors become f (diagnostic).
 			static const float forced_outer = [] {
-				const char* env = std::getenv("KYTY_TESS_FORCE_OUTER");
+				const char* env = KYTY_ENV("KYTY_TESS_FORCE_OUTER");
 				return env != nullptr ? static_cast<float>(std::atof(env)) : 0.0f;
 			}();
 			static const float forced_inner = [] {
-				const char* env = std::getenv("KYTY_TESS_FORCE_INNER");
+				const char* env = KYTY_ENV("KYTY_TESS_FORCE_INNER");
 				return env != nullptr ? static_cast<float>(std::atof(env)) : 0.0f;
 			}();
 			if (forced <= 0.0f && (forced_outer > 0.0f || forced_inner > 0.0f) &&
@@ -238,7 +239,7 @@ void EmitSetTessellationAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 			// KYTY_TESS_INNER_FROM_OUTER=1 (diagnostic, quads): an inner factor store writes the
 			// smaller of the two outer factors across that direction (inner 0: outer 1 and 3,
 			// inner 1: outer 0 and 2) as already written, instead of the shader's value.
-			static const bool inner_from_outer = std::getenv("KYTY_TESS_INNER_FROM_OUTER") != nullptr;
+			static const bool inner_from_outer = KYTY_ENV("KYTY_TESS_INNER_FROM_OUTER") != nullptr;
 			if (inner_from_outer && forced <= 0.0f && inst.Arg(1).IsImmediate() &&
 			    ctx.state.input_info.vertex->tess.domain == 2u && inst.Arg(1).U32() / 4u >= 4u) {
 				auto&      st    = ctx.state;
@@ -264,7 +265,7 @@ void EmitSetTessellationAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 			}
 			// KYTY_TESS_FACTOR_FIX=<f>: a NaN or non-positive factor becomes f (diagnostic).
 			static const float fix = [] {
-				const char* env = std::getenv("KYTY_TESS_FACTOR_FIX");
+				const char* env = KYTY_ENV("KYTY_TESS_FACTOR_FIX");
 				return env != nullptr ? static_cast<float>(std::atof(env)) : 0.0f;
 			}();
 			if (fix > 0.0f && forced <= 0.0f) {

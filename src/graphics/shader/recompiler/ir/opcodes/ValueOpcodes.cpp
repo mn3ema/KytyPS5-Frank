@@ -97,6 +97,11 @@ bool HasSideEffects(ValueOpcode opcode) {
 		case ValueOpcode::StoreCompletion:
 		case ValueOpcode::PayloadStore:
 		case ValueOpcode::ExecuteCallable:
+		case ValueOpcode::RtProbe:
+		case ValueOpcode::RtStackLoad:
+		case ValueOpcode::RtStackStore:
+		case ValueOpcode::RtHwTrace:
+		case ValueOpcode::RtHwResult:
 		case ValueOpcode::Barrier: return true;
 		default: return false;
 	}

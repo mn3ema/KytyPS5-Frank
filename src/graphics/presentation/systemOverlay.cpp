@@ -1,4 +1,6 @@
 #include "graphics/presentation/systemOverlay.h"
+#include "common/rtSwitch.h"
+#include "common/cachedGetenv.h"
 
 #include "common/gameStarted.h"
 #include "graphics/host_gpu/renderer/fsr3FrameGen.h"
@@ -493,7 +495,7 @@ void ShutdownSystemOverlayInput() {
 // After the replay it stays for the whole session with the ledger's count (Mac, 10-25 14:07).
 static int ReadyPanelSeconds() {
 	static const int limit = [] {
-		const char* value = std::getenv("KYTY_READY_PANEL_SECONDS");
+		const char* value = KYTY_ENV("KYTY_READY_PANEL_SECONDS");
 		return value != nullptr ? std::atoi(value) : 30;
 	}();
 	return limit;
@@ -527,16 +529,33 @@ void ShowFrameGenerationHint(bool on, int seconds) {
 	g_fg_hint_until_ms.store(SteadyNowMs() + static_cast<int64_t>(seconds) * 1000, std::memory_order_release);
 }
 
-// The frame generation hint is up: after a press of F8, or for 10 s once the startup preparation is
-// done (the title screen), when frame generation can run.
+// w203 (Mac, 12-25: "instead of the options hiding automatically when the game starts make it another option"):
+// the options stay on screen, in the game too, until F6 hides them; F6 brings them back. KYTY_OPTIONS_SHOWN=0:
+// hidden from the start.
+static std::atomic<bool>& OptionsShown() {
+	static std::atomic<bool> shown {[] {
+		const char* value = KYTY_ENV("KYTY_OPTIONS_SHOWN");
+		return value == nullptr || value[0] != '0';
+	}()};
+	return shown;
+}
+
+bool ToggleOptionsShown() {
+	const bool shown = !OptionsShown().load(std::memory_order_relaxed);
+	OptionsShown().store(shown, std::memory_order_relaxed);
+	g_fg_hint_until_ms.store(0, std::memory_order_release);
+	std::fprintf(stderr, "[options] %s (F6)\n", shown ? "shown" : "hidden");
+	return shown;
+}
+
+// The options are up: while they are shown (F6) once the startup preparation is done, and for a few
+// seconds after a press of F8 or F9 while they are hidden.
 static bool FrameGenHintVisible() {
-	if (!Fsr3::FrameGen::Active()) {
+	if (!Fsr3::FrameGen::Active() && !Common::RtSwitch::Available()) {
 		return false;
 	}
-	// On the title screen (the startup preparation done, no save loaded or new game started yet) it
-	// stays; after that only for a few seconds after each F8.
 	if (GetShaderPrecompileProgress().startup_wait_done.load(std::memory_order_acquire) &&
-	    !Common::GameStarted::Started()) {
+	    OptionsShown().load(std::memory_order_relaxed)) {
 		g_fg_hint_on.store(Fsr3::FrameGen::Enabled(), std::memory_order_relaxed);
 		return true;
 	}
@@ -584,7 +603,9 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	                                          progress.gpl_warm_active.load(std::memory_order_relaxed));
 	return {core.active || dialog.active || system.active || trophy_active || precompile || fg_hint,
 	        core.revision + dialog.revision + system.revision + (trophy_active ? 1u : 0u) +
-	            (fg_hint ? 0x04000000u + (g_fg_hint_on.load(std::memory_order_relaxed) ? 0x08000000u : 0u) : 0u) +
+	            (fg_hint ? 0x04000000u + (g_fg_hint_on.load(std::memory_order_relaxed) ? 0x08000000u : 0u) +
+	                           (Common::RtSwitch::On() ? 0x00400000u : 0u) + (OptionsShown().load(std::memory_order_relaxed) ? 0x00800000u : 0u)
+	                     : 0u) +
 	            static_cast<uint32_t>(progress.skip_state.load(std::memory_order_relaxed)) * 0x01000000u +
 	            (progress.skip_offered.load(std::memory_order_relaxed) ? 0x02000000u : 0u) +
 	            (precompile ? 1u + progress.done.load(std::memory_order_relaxed) +
@@ -867,8 +888,13 @@ struct SystemOverlay::Impl {
 		info.QueueFamily                  = graphics.queue_family;
 		info.Queue                        = static_cast<VkQueue>(graphics.queue);
 		info.DescriptorPoolSize           = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
+		// w137: ImGui frees a frame slot's vertex or index buffer and makes a bigger one as soon as the panel's
+		// text grows, and the GPU could still read the old one, or read the new one before it was mapped (a
+		// page fault of the index fetch at the start of a buffer made a moment before; a start without a game
+		// frame draws the panel hundreds of times a second). The buffers never grow now, in a longer ring.
+		info.MinAllocationSize            = 1024u * 1024u;
 		info.MinImageCount                = image_count;
-		info.ImageCount                   = image_count;
+		info.ImageCount                   = std::max(image_count, 8u);
 		info.UseDynamicRendering          = true;
 		info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
 		info.PipelineInfoMain.PipelineRenderingCreateInfo.sType =
@@ -1276,8 +1302,14 @@ struct SystemOverlay::Impl {
 		// The shader panel's width (DrawPrecompilePanel) and a gap.
 		const float panel  = std::min(360.0f * scale, static_cast<float>(frame_extent.width) - 2.0f * margin);
 		const float x      = beside_precompile ? margin + panel + 12.0f * scale : margin;
-		ImGui::SetNextWindowPos({x, static_cast<float>(frame_extent.height) - margin}, ImGuiCond_Always,
-		                        {0.0f, 1.0f});
+		// w204: in the game at the top right (at the bottom left it covered the game's L2 wheel); on the title
+		// screen where it was.
+		if (Common::GameStarted::Started()) {
+			ImGui::SetNextWindowPos({static_cast<float>(frame_extent.width) - margin, margin}, ImGuiCond_Always, {1.0f, 0.0f});
+		} else {
+			ImGui::SetNextWindowPos({x, static_cast<float>(frame_extent.height) - margin}, ImGuiCond_Always,
+			                        {0.0f, 1.0f});
+		}
 		ImGui::SetNextWindowBgAlpha(0.72f);
 		constexpr ImGuiWindowFlags flags =
 		    ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
@@ -1285,8 +1317,22 @@ struct SystemOverlay::Impl {
 		    ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_AlwaysAutoResize;
 		ImGui::Begin("##FrameGenHint", nullptr, flags);
 		ImGui::SetWindowFontScale(1.15f * scale);
-		ImGui::TextUnformatted(on ? "Frame generation: ON" : "Frame generation: OFF");
-		ImGui::TextUnformatted(on ? "F8 turns it off" : "F8 turns it on");
+		if (Fsr3::FrameGen::Active()) {
+			ImGui::TextUnformatted(on ? "Frame generation: ON" : "Frame generation: OFF");
+			ImGui::TextUnformatted(on ? "F8 turns it off" : "F8 turns it on");
+		}
+		if (Common::RtSwitch::Available()) { // w166
+			if (Fsr3::FrameGen::Active()) {
+				ImGui::Separator();
+			}
+			const bool rt = Common::RtSwitch::On();
+			ImGui::TextUnformatted(rt ? "Ray tracing: ON" : "Ray tracing: OFF");
+			ImGui::TextUnformatted(Common::RtSwitch::Never() ? "(for this session)" : rt ? "F9 turns it off" : "F9 turns it on"); // w260
+		}
+		ImGui::Separator(); // w203
+		const bool shown = OptionsShown().load(std::memory_order_relaxed);
+		ImGui::TextUnformatted(shown ? "Options overlay: ON" : "Options overlay: OFF");
+		ImGui::TextUnformatted(shown ? "F6 turns it off" : "F6 turns it on");
 		ImGui::End();
 	}
 

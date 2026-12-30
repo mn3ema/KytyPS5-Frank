@@ -25,6 +25,9 @@ public:
 	// `max_batch`: how many sets of the layout are allocated ahead at most (a layout with many
 	// descriptors and few uses per frame, as a callable split's fixed one, takes a small number).
 	[[nodiscard]] vk::DescriptorSet Commit(vk::DescriptorSetLayout layout, uint32_t max_batch = DescriptorSetBatch);
+	// w97 (KYTY_RT_SET_KEEP=1, a test): a ray-tracing dispatch's set from pools of its own that are
+	// never reset or destroyed (they leak): no set a trace may still read is ever recycled.
+	[[nodiscard]] vk::DescriptorSet CommitKept(vk::DescriptorSetLayout layout);
 
 private:
 	struct UsedSet {
@@ -52,6 +55,8 @@ private:
 	vk::DescriptorPool                                  m_current_pool = nullptr;
 	std::deque<std::pair<vk::DescriptorPool, uint64_t>> m_pending_pools;
 	std::unordered_map<vk::DescriptorSetLayout, Batch>  m_sets;
+	vk::DescriptorPool                                  m_kept_pool = nullptr;
+	uint32_t                                            m_kept_pools = 0;
 };
 
 } // namespace Libs::Graphics

@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_GUEST_GPU_IMGREF_H_
 
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "common/cachedGetenv.h"
 #include "graphics/host_gpu/hostMemory.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "kernel/memory.h"
@@ -26,7 +27,7 @@ namespace Libs::Graphics::ImgRef {
 
 inline uint64_t Address() {
 	static const uint64_t address = [] {
-		const char* value = std::getenv("KYTY_IMG_REF");
+		const char* value = KYTY_ENV("KYTY_IMG_REF");
 		return value != nullptr ? std::strtoull(value, nullptr, 16) : uint64_t {0};
 	}();
 	return address;
@@ -40,7 +41,7 @@ constexpr uint32_t kInnerDwords = 0x400;  // 4 KiB from a pointer inside that ta
 // are logged, which is cheap.
 inline int ScanMode() {
 	static const int mode = [] {
-		const char* value = std::getenv("KYTY_IMG_REF_SCAN");
+		const char* value = KYTY_ENV("KYTY_IMG_REF_SCAN");
 		return value != nullptr ? std::atoi(value) : 0;
 	}();
 	return mode;

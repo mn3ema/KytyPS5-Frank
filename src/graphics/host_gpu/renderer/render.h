@@ -2,9 +2,12 @@
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_GRAPHICSRENDER_H_
 
 #include "common/abi.h"
+#include <functional>
 #include "common/assert.h"
 #include "common/common.h"
 #include "graphics/host_gpu/renderer/indirectDispatch.h"
+#include "graphics/host_gpu/renderer/p3d.h"
+#include "graphics/host_gpu/renderer/asyncStream.h"
 #include "graphics/host_gpu/renderer/pipeline/bindlessTable.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -98,6 +101,7 @@ struct DrawAutoArgs {
 	// With gpu_args_address: the user SGPR (index + 1, 0 = none) START_INST_LOC names, which
 	// the shader loads from the arguments' start instance (the CP writes it on hardware).
 	uint32_t         start_instance_sgpr        = 0;
+	bool             start_instance_unused      = false; // w225: gpu_args_address's fourth dword means nothing
 	const uint32_t*  indirect_packet             = nullptr;
 };
 
@@ -140,7 +144,11 @@ public:
 	void BeginRendering(const RenderState& state) const;
 	void EndRendering(std::source_location site = std::source_location::current()) const;
 	// Whether a dynamic-rendering instance is open, and with which attachments.
-	[[nodiscard]] bool IsRendering() const noexcept { return m_rendering; }
+	// w12: false on the async thread in stream mode (its segment never has a pass open).
+	[[nodiscard]] bool IsRendering() const noexcept {
+		return AsyncStream::OnThisThread() ? AsyncStream::t_rendering : m_rendering; // w12b: its own pass
+	}
+	[[nodiscard]] bool IsRenderingRaw() const noexcept { return m_rendering; }
 	[[nodiscard]] const RenderState& CurrentRenderState() const noexcept { return m_render_state; }
 
 	// The raw command buffer. With the recording thread (CommandScheduler::EnableRecordingThread)
@@ -225,6 +233,11 @@ public:
 	void QueueDispatchIndirect(uint64_t submit_id, const HW::ComputeShaderInfo& cs_regs,
 	                           const HW::ShaderRegisters& sh_regs, uint64_t args_addr, uint32_t mode);
 	void CommitQueuedDispatches(CommandBuffer& buffer);
+	// w10 KYTY_ASYNC_SELF: the queue recorded by this thread off the renderer mutex (unlock / relock are the
+	// caller's), spliced under it. False: nothing done, the caller commits as usual (mutex held throughout).
+	[[nodiscard]] bool CommitQueuedDispatchesSelf(CommandBuffer& buffer, const std::function<void()>& unlock,
+	                                              const std::function<void()>& relock);
+	[[nodiscard]] static bool AsyncSelfOn();
 	[[nodiscard]] static size_t QueuedDispatchCount() noexcept;
 	// The CS address of the last queued dispatch (0: none queued).
 	[[nodiscard]] static uint64_t LastQueuedShader() noexcept;
@@ -257,7 +270,6 @@ public:
 	// times; returns whether it resolved them again (off: only reported). Logs the first 16 occurrences and powers of two.
 	bool                           RebindAfterJoin(std::span<PreparedBindings* const> stages,
 	                                               uint64_t& epoch, const char* kind);
-	uint64_t                       m_rebind_epoch = 0; // UnregisterEpoch when the draw's bindings resolved
 	void                           RebindImages(PreparedBindings& bindings);
 	void                           CaptureBuffers(const PreparedBindings& bindings);
 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
@@ -273,13 +285,13 @@ public:
 	void BeginMultiDraw();
 	void EndMultiDraw();
 	// A base stands inside a multi-draw packet (the sub-draw just drawn in full captured one).
-	[[nodiscard]] bool MultiDrawBaseValid() const noexcept { return m_replay.active && m_replay.valid; }
+	[[nodiscard]] bool MultiDrawBaseValid() const noexcept { return Rec().replay.active && Rec().replay.valid; }
 	// KYTY_RENDER_STATS census ([multi-packets], RenderStats::MultiPacketNote); nothing is drawn
 	// or changed by these. First: before a replayed packet's first sub-draw. End: before
 	// EndMultiDraw. Indexed: around an indexed packet's loop.
 	void CensusMultiDrawFirst(CommandBuffer& buffer);
 	void CensusMultiDrawEnd(CommandBuffer& buffer);
-	void CensusMultiDrawIndexed(bool inside) noexcept { m_replay.census_indexed = inside; }
+	void CensusMultiDrawIndexed(bool inside) noexcept { Rec().replay.census_indexed = inside; }
 	[[nodiscard]] bool ReplayMultiDraw(uint64_t submit_id, CommandBuffer& buffer,
 	                                   uint32_t vertex_count, uint32_t instance_count,
 	                                   uint32_t first_vertex, uint32_t first_instance);
@@ -336,6 +348,8 @@ private:
 	void DispatchIndirectRecord(uint64_t submit_id, CommandBuffer& buffer,
 	                            const HW::ComputeShaderInfo& cs_regs, ShaderComputeInputInfo& input_info,
 	                            const ShaderProgram& compute_program, uint64_t args_addr, uint32_t mode);
+	void BlankRtOutputs(CommandBuffer& buffer, ShaderComputeInputInfo& input_info); // w172
+	void WipeImages(CommandBuffer& buffer, uint64_t begin, uint64_t end); // w176
 	// DispatchDirect after its program lookup: bindings, commit and recording (renderer mutex).
 	void DispatchDirectRecord(uint64_t submit_id, CommandBuffer& buffer,
 	                          const HW::ComputeShaderInfo& cs_regs, ShaderComputeInputInfo& input_info,
@@ -365,6 +379,8 @@ private:
 		Fsr3::Context*  fsr;
 	};
 
+	// w249 (emptySkip.h): the draw with its counts at `args` is known to draw nothing.
+	[[nodiscard]] bool AskEmptyDraw(uint64_t args);
 	// KYTY_MULTI_DRAW_REPLAY: called at the end of a draw recorded in full inside a multi-draw.
 	void CaptureReplayBase(CommandBuffer& buffer, const DrawCallInfo& draw, const DrawRenderState& state,
 	                       const DrawEmitInfo& emit, vk::PipelineLayout layout, bool writes,
@@ -392,12 +408,11 @@ private:
 		vk::ShaderStageFlags           push_stages;
 		std::array<uint32_t, ShaderRecompiler::IR::PushData::DwordCount> push_dwords {};
 		uint32_t                       push_bytes = 0;
-		// Commit stage 0's shader data: its slot in m_descriptor_buffers (-1: none) and, when it
+		// Commit stage 0's shader data: its slot in Rec().descriptor_buffers (-1: none) and, when it
 		// travels as push data, its first dword there (-1: not push data).
 		int32_t                        stage0_data_slot = -1;
 		int32_t                        stage0_push_start = -1;
 	};
-	LastCommit m_last_commit;
 
 	// v445b, KYTY_DISPATCH_DELTA (renderCompute.cpp): what the last guest dispatch recorded here
 	// resolved and left on the compute bind point. The next dispatch of the same shader on the same
@@ -427,17 +442,11 @@ private:
 		size_t                write_count = 0;
 		std::vector<uint64_t> writes;
 	};
-	DispatchDelta        m_dispatch_delta;
-	const DispatchDelta* m_delta_reuse = nullptr; // set around RebindBuffers: slots may come from it
-	bool                 m_delta_push  = false;   // set around CommitBindings: push only what differs
-	uint32_t             m_delta_reused = 0, m_delta_pushed = 0, m_delta_writes = 0; // the last rebind's and commit's
-	std::vector<uint64_t>               m_delta_flat;    // PushDescriptorsDelta scratch
 	// KYTY_RENDER_STATS census ([draw-delta], descriptors.cpp): what the previous draw's stage at
 	// each position resolved. Nothing is bound from it.
 	std::array<DispatchDelta, 4> m_draw_census;
 	void NoteDrawDeltaBefore(uint32_t stage, const PreparedBindings& prepared);
 	void NoteDrawDeltaAfter(uint32_t stage, const PreparedBindings& prepared);
-	std::vector<vk::WriteDescriptorSet> m_delta_changed; // PushDescriptorsDelta scratch
 	std::vector<vk::DescriptorBufferInfo> m_delta_verify_buffers; // KYTY_DISPATCH_DELTA_VERIFY
 	std::vector<uint32_t>                 m_delta_verify_data;
 	[[nodiscard]] const DispatchDelta* DispatchDeltaBase(const void* owner, const ShaderComputeInputInfo& input,
@@ -507,12 +516,8 @@ private:
 		std::vector<uint8_t>     census_sh;
 		std::vector<uint8_t>     census_scratch;
 	};
-	MultiDrawReplayBase m_replay;
 
 	RenderContext&                        m_context;
-	GraphicsBindings                     m_graphics_bindings;
-	PreparedBindings                     m_compute_bindings;
-	std::vector<ImageId>                  m_bound_images;
 	// Bindless heaps already surveyed (base ^ table offset << 48).
 	std::unordered_set<uint64_t>          m_bindless_surveyed;
 
@@ -541,20 +546,12 @@ private:
 	uint64_t                              m_bindless_snapshot_frame   = 0;
 	std::vector<ImageId>                  m_bindless_unused;
 	void UpdateBindlessUsageProbe(uint64_t frame, uint64_t snapshot_frame);
-	std::vector<uint32_t>                 m_bindless_srt;
-	std::vector<uint32_t>                 m_verify_srt; // KYTY_SRT_VERIFY: flat SRT with pairs
-	std::vector<vk::DescriptorBufferInfo> m_descriptor_buffers;
-	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;
-	std::vector<uint32_t>                 m_draw_bindless_regions; // KYTY_FAULT_MAP draw record
 	// KYTY_FAULT_MAP=1: the last CommitBindings' buffer bindings (and, for dispatches, image
 	// views and bindless regions) into the fault record of the work just noted.
 	void NoteFaultMapBindings(bool with_views) const;
-	std::vector<vk::WriteDescriptorSet>   m_descriptor_writes;
-	std::vector<uint32_t>                 m_image_occurrences;
 	// Created at the first thread-dimension indirect dispatch.
 	std::unique_ptr<IndirectDispatchGroups> m_indirect_groups;
-	// v440p: set by DispatchIndirectRecord around a callable split's GPU-converted launch.
-	const IndirectDispatchGroups::RtLaunch* m_rt_indirect_launch = nullptr;
+	std::unique_ptr<IndirectDispatchGroups> m_indirect_groups_self; // w11: the async thread off the mutex
 	// Created at the first indirect fast-launch mesh draw with counts on the GPU.
 	std::unique_ptr<MeshIndirectArgs>       m_mesh_args;
 	// Ring of VkDrawMeshTasksIndirectCommandEXT for indirect fast-launch mesh draws (16 bytes an
@@ -566,6 +563,51 @@ private:
 	vk::Pipeline                          m_pssr_pipeline          = nullptr;
 	std::vector<UpscalerContext>          m_upscaler_contexts;
 	std::vector<FsrContext>               m_fsr_contexts;
+
+	// R1a: per-thread record state (parallel apply P3). Scratch a command's record fills and
+	// reads; one bundle per recording thread later. m_rec points at the one in use.
+	struct RecordState {
+		uint32_t             delta_reused = 0, delta_pushed = 0, delta_writes = 0; // the last rebind's and commit's
+		std::vector<uint64_t>               delta_flat;    // PushDescriptorsDelta scratch
+		std::vector<vk::WriteDescriptorSet> delta_changed; // PushDescriptorsDelta scratch
+		GraphicsBindings                     graphics_bindings;
+		PreparedBindings                     compute_bindings;
+		std::vector<ImageId>                  bound_images;
+		std::vector<uint32_t>                 bindless_srt;
+		std::vector<uint32_t>                 verify_srt; // KYTY_SRT_VERIFY: flat SRT with pairs
+		std::vector<vk::DescriptorBufferInfo> descriptor_buffers;
+		std::vector<vk::DescriptorImageInfo>  descriptor_images;
+		std::vector<uint32_t>                 draw_bindless_regions; // KYTY_FAULT_MAP draw record
+		std::vector<vk::WriteDescriptorSet>   descriptor_writes;
+		std::vector<uint32_t>                 image_occurrences;
+		// v440p: set by DispatchIndirectRecord around a callable split's GPU-converted launch.
+		const IndirectDispatchGroups::RtLaunch* rt_indirect_launch = nullptr;
+		// R1b: previous-command memory (a cut starts a worker with a fresh bundle).
+		uint64_t                       rebind_epoch = 0; // UnregisterEpoch when the draw's bindings resolved
+		LastCommit last_commit;
+		DispatchDelta        dispatch_delta;
+		const DispatchDelta* delta_reuse = nullptr; // set around RebindBuffers: slots may come from it
+		bool                 delta_push  = false;   // set around CommitBindings: push only what differs
+		MultiDrawReplayBase replay;
+	};
+	RecordState m_main_record;
+	// w05 (KYTY_P3D, p3d.h): the record state and work of the batch half recorded on the P3b worker.
+	RecordState m_p3d_record;
+	P3d::Work   m_p3d_work;
+	// v485 (P3c): the record state in use on this thread: a P3c worker installs its own bundle
+	// (WorkerRecordSlot), everyone else uses the main one.
+	static RecordState*& WorkerRecordSlot() noexcept {
+		static thread_local RecordState* slot = nullptr;
+		return slot;
+	}
+	[[nodiscard]] RecordState& Rec() noexcept {
+		auto* worker = WorkerRecordSlot();
+		return worker != nullptr ? *worker : m_main_record;
+	}
+	[[nodiscard]] const RecordState& Rec() const noexcept {
+		auto* worker = WorkerRecordSlot();
+		return worker != nullptr ? *worker : m_main_record;
+	}
 
 	friend class CommandProcessor;
 	friend struct RenderExecutorTestAccess;

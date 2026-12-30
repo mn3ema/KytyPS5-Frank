@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/faultBench.h"
+#include "common/cachedGetenv.h"
 
 #include "common/common.h"
 #include "common/hostException.h"
@@ -26,7 +27,7 @@ uint64_t NowNs() noexcept {
 }
 
 uint64_t EnvNumber(const char* name, uint64_t fallback) {
-	const char* value = std::getenv(name);
+	const char* value = Common::CachedGetenv(name);
 	return value != nullptr && value[0] != '\0' ? std::strtoull(value, nullptr, 10) : fallback;
 }
 
@@ -176,7 +177,7 @@ void Run(RenderContext& renderer, uint32_t run) {
 namespace Detail {
 
 bool g_enabled = [] {
-	const char* value = std::getenv("KYTY_FAULT_BENCH");
+	const char* value = KYTY_ENV("KYTY_FAULT_BENCH");
 	return value != nullptr && value[0] != '\0' && value[0] != '0';
 }();
 std::atomic<uint64_t> g_page {0};

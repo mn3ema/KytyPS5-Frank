@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RANGESET_H_
 
 #include "common/assert.h"
+#include "common/cachedGetenv.h"
 
 #include <algorithm>
 #include <array>
@@ -34,7 +35,87 @@ public:
 	RangeSet& operator=(RangeSet&&) noexcept = default;
 	~RangeSet()                              = default;
 
+	// v495 (clean stamps): called after every change of this set, with the changed range
+	// (Clear: 0, UINT64_MAX). Set on the buffer cache's GPU-dirty and downloading sets only.
+	using ChangeHook = void (*)(uint64_t address, uint64_t size);
+	void SetChangeHook(ChangeHook hook) { m_hook = hook; }
+	// v502 diagnostics: called by the range queries (Intersects, IntersectsFiltered, Contains,
+	// ForEachInRange) with the queried range. Set on the GPU-dirty set only, with KYTY_MARK_JOURNAL=1.
+	void SetReadHook(ChangeHook hook) { m_read_hook = hook; }
+
 	void Add(uint64_t address, uint64_t size) {
+		// v501 ("rscontain" / KYTY_RANGESET_CONTAIN=1): a range already inside one interval changes
+		// nothing; skip the erase/emplace (and the change hook, nothing changed).
+		if (g_contain_fast.load(std::memory_order_relaxed) && Contains(address, size)) {
+			return;
+		}
+		AddImpl(address, size);
+		if (m_hook != nullptr) m_hook(address, size);
+	}
+	inline static std::atomic<bool> g_contain_fast {[] {
+		const char* value = KYTY_ENV("KYTY_RANGESET_CONTAIN");
+		return value != nullptr && value[0] == '1';
+	}()};
+	void Subtract(uint64_t address, uint64_t size) {
+		SubtractImpl(address, size);
+		if (m_hook != nullptr) m_hook(address, size);
+	}
+	// w236: Add and Subtract for each [begin, end) of a list sorted by begin. Same result as one at a time; the place in the map is
+	// kept from range to range instead of being searched from the root.
+	template <typename List>
+	void AddSorted(const List& ranges) {
+		auto it = m_ranges.end();
+		bool at = false; // everything before `it` starts below the next range
+		for (const auto& [address, end]: ranges) {
+			if (end <= address) EXIT("invalid range-set list\n");
+			it = at ? Forward(it, address) : m_ranges.lower_bound(address);
+			at = true;
+			if (it != m_ranges.begin() && std::prev(it)->second >= address) it = std::prev(it);
+			if (it == m_ranges.end() || it->first > address || it->second < end) {
+				uint64_t begin = address, last = end;
+				while (it != m_ranges.end() && it->first <= last) {
+					begin = std::min(begin, it->first);
+					last  = std::max(last, it->second);
+					it    = Erase(it);
+				}
+				it = EmplaceBefore(it, begin, last);
+				if (m_filter) m_filter->Mark(address, end);
+			}
+			if (m_hook != nullptr) m_hook(address, end - address);
+		}
+	}
+	template <typename List>
+	void SubtractSorted(const List& ranges) {
+		auto it = m_ranges.end();
+		bool at = false;
+		for (const auto& [address, end]: ranges) {
+			if (end <= address) EXIT("invalid range-set list\n");
+			it = at ? Forward(it, address) : m_ranges.lower_bound(address);
+			at = true;
+			if (it != m_ranges.begin() && std::prev(it)->second > address) it = std::prev(it);
+			while (it != m_ranges.end() && it->first < end) {
+				const auto begin = it->first, last = it->second;
+				it = Erase(it);
+				if (begin < address) (void)EmplaceBefore(it, begin, address);
+				if (last > end) {
+					it = EmplaceBefore(it, end, last);
+					break;
+				}
+			}
+			if (m_filter && ++m_filter->subtracts >= Filter::RebuildEvery) RebuildFilter();
+			if (m_hook != nullptr) m_hook(address, end - address);
+		}
+	}
+	void Clear() {
+		ClearImpl();
+		if (m_hook != nullptr) m_hook(0, UINT64_MAX);
+	}
+
+private:
+	ChangeHook m_hook      = nullptr;
+	ChangeHook m_read_hook = nullptr;
+
+	void AddImpl(uint64_t address, uint64_t size) {
 		const auto end = End(address, size);
 		auto       it  = m_ranges.lower_bound(address);
 		if (it != m_ranges.begin() && std::prev(it)->second >= address) {
@@ -53,7 +134,7 @@ public:
 		}
 	}
 
-	void Subtract(uint64_t address, uint64_t size) {
+	void SubtractImpl(uint64_t address, uint64_t size) {
 		const auto end = End(address, size);
 		auto       it  = m_ranges.lower_bound(address);
 		if (it != m_ranges.begin() && std::prev(it)->second > address) {
@@ -77,12 +158,14 @@ public:
 		}
 	}
 
-	void Clear() {
+	void ClearImpl() {
 		m_ranges.clear();
 		if (m_filter) {
 			m_filter->ClearAll();
 		}
 	}
+
+public:
 
 	// A block filter for IntersectsFiltered (v322): one bit per 64 KiB block, hashed into 2^20
 	// bits. Every byte in the set has its block's bit set (Add marks the added range, Subtract keeps
@@ -98,6 +181,7 @@ public:
 	// Intersects, answering "no" from the filter when it can. Counters: fast "no", map lookups.
 	[[nodiscard]] bool IntersectsFiltered(uint64_t address, uint64_t size, uint64_t* fast = nullptr,
 	                                      uint64_t* slow = nullptr) const {
+		if (m_read_hook != nullptr) m_read_hook(address, size);
 		if (m_filter && size != 0 && size <= UINT64_MAX - address) {
 			const uint64_t first = address >> Filter::BlockBits;
 			const uint64_t last  = (address + size - 1) >> Filter::BlockBits;
@@ -117,7 +201,12 @@ public:
 		if (slow != nullptr) {
 			(*slow)++;
 		}
-		return Intersects(address, size);
+		const auto end = End(address, size); // Intersects without its read hook (counted above)
+		auto       it  = m_ranges.lower_bound(address);
+		if (it != m_ranges.begin() && std::prev(it)->second > address) {
+			return true;
+		}
+		return it != m_ranges.end() && it->first < end;
 	}
 
 	template <typename Func>
@@ -128,6 +217,7 @@ public:
 	}
 
 	[[nodiscard]] bool Intersects(uint64_t address, uint64_t size) const {
+		if (m_read_hook != nullptr) m_read_hook(address, size);
 		const auto end = End(address, size);
 		auto       it  = m_ranges.lower_bound(address);
 		if (it != m_ranges.begin() && std::prev(it)->second > address) {
@@ -137,6 +227,7 @@ public:
 	}
 
 	[[nodiscard]] bool Contains(uint64_t address, uint64_t size) const {
+		if (m_read_hook != nullptr) m_read_hook(address, size);
 		const auto end = End(address, size);
 		auto       it  = m_ranges.upper_bound(address);
 		if (it == m_ranges.begin()) {
@@ -148,6 +239,7 @@ public:
 
 	template <typename Func>
 	void ForEachInRange(uint64_t address, uint64_t size, Func&& func) const {
+		if (m_read_hook != nullptr) m_read_hook(address, size);
 		const auto end = End(address, size);
 		auto       it  = m_ranges.upper_bound(address);
 		if (it != m_ranges.begin()) {
@@ -276,7 +368,7 @@ private:
 	static constexpr size_t MaxSpare = 64;
 	static bool NodeReuse() {
 		static const bool enabled = [] {
-			const char* value = std::getenv("KYTY_RANGE_NODE_REUSE");
+			const char* value = KYTY_ENV("KYTY_RANGE_NODE_REUSE");
 			return value == nullptr || value[0] != '0';
 		}();
 		return enabled;
@@ -301,6 +393,22 @@ private:
 		node.key()    = begin;
 		node.mapped() = last;
 		m_ranges.insert(std::move(node));
+	}
+
+	// w236: the first range at or above `address`, from a place at or before it.
+	Map::iterator Forward(Map::iterator it, uint64_t address) {
+		for (int step = 0; step < 8; step++, ++it) {
+			if (it == m_ranges.end() || it->first >= address) return it;
+		}
+		return m_ranges.lower_bound(address);
+	}
+	Map::iterator EmplaceBefore(Map::iterator next, uint64_t begin, uint64_t last) {
+		if (m_spare.empty()) return m_ranges.emplace_hint(next, begin, last);
+		auto node = std::move(m_spare.back());
+		m_spare.pop_back();
+		node.key()    = begin;
+		node.mapped() = last;
+		return m_ranges.insert(next, std::move(node));
 	}
 
 	Map                          m_ranges;

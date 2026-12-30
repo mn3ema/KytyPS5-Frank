@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PRESENTRT_H_
 
 #include "graphics/host_gpu/renderer/image/image.h"
+#include "common/cachedGetenv.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -31,7 +32,7 @@ struct Config {
 inline const Config& Get() {
 	static const Config config = [] {
 		Config      result;
-		const char* value = std::getenv("KYTY_PRESENT_RT");
+		const char* value = KYTY_ENV("KYTY_PRESENT_RT");
 		if (value == nullptr) {
 			return result;
 		}

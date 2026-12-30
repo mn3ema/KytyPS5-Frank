@@ -78,6 +78,10 @@ public:
 	}
 
 	void        AddFunction(std::span<const uint32_t> words);
+	// w99: the size of the function section, and a move of everything appended since `start` to
+	// `offset` (both from FunctionWords()). Only when no deferred phi after `offset` is unpatched.
+	[[nodiscard]] size_t FunctionWords() const { return m_functions.size(); }
+	void                 MoveFunctionTail(size_t start, size_t offset);
 	DeferredPhi AddDeferredPhi(uint32_t type, uint32_t result, size_t incoming_count);
 	void        PatchDeferredPhi(DeferredPhi phi, size_t incoming, uint32_t value, uint32_t parent);
 

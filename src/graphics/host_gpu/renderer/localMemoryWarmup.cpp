@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/cachedGetenv.h"
 #include "common/logging/log.h"
 #include "common/threads.h"
 #include "gpu_tiler_shaders/local_memory_warmup_spv.h"
@@ -26,7 +27,7 @@ namespace Libs::Graphics {
 // growing it while guest command buffers are in flight. A diagnostic for device losses that fault
 // on writes above every allocation Kyty made.
 void WarmUpLocalMemory(GraphicContext& graphics, CommandScheduler& /*scheduler*/) {
-	const char* value = std::getenv("KYTY_LOCAL_MEMORY_WARMUP");
+	const char* value = KYTY_ENV("KYTY_LOCAL_MEMORY_WARMUP");
 	if (value == nullptr) {
 		return;
 	}
@@ -203,11 +204,11 @@ State& Get() {
 bool Create(State& state, RenderContext& context) {
 	auto& graphics = context.GetGraphics();
 	state.device   = graphics.device;
-	if (const char* value = std::getenv("KYTY_GPU_PAD_US"); value != nullptr) {
+	if (const char* value = KYTY_ENV("KYTY_GPU_PAD_US"); value != nullptr) {
 		state.target_us = std::max(1.0, std::strtod(value, nullptr));
 	}
 	state.max_rows = std::min<uint32_t>(65535u, graphics.physical_device_properties.limits.maxComputeWorkGroupCount[1]);
-	if (const char* value = std::getenv("KYTY_GPU_PAD_ROWS"); value != nullptr) {
+	if (const char* value = KYTY_ENV("KYTY_GPU_PAD_ROWS"); value != nullptr) {
 		state.rows  = std::clamp<uint32_t>(static_cast<uint32_t>(std::strtoul(value, nullptr, 10)), 1u, state.max_rows);
 		state.fixed = true;
 	}

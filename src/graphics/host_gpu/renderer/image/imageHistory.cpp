@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/image/imageHistory.h"
+#include "common/cachedGetenv.h"
 
 #include <algorithm>
 #include <chrono>
@@ -88,7 +89,7 @@ void AddSlotEvent(VkImage image, SlotEvent event) {
 
 bool Enabled() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_FAULT_MAP");
+		const char* value = KYTY_ENV("KYTY_FAULT_MAP");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;

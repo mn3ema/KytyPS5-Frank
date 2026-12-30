@@ -1,4 +1,5 @@
 #include "kernel/pthread.h"
+#include "common/cachedGetenv.h"
 #include "common/sampler.h"
 
 #include "common/assert.h"
@@ -717,7 +718,7 @@ static int CreateGuestStack(PthreadAttr attr) {
 	// (0xC00000FD). Every stack the emulator allocates gets this much headroom on top.
 	// KYTY_GUEST_STACK_EXTRA_KB=<n> overrides it (0 restores the game's sizes).
 	static const size_t extra = [] {
-		const char* value = std::getenv("KYTY_GUEST_STACK_EXTRA_KB");
+		const char* value = KYTY_ENV("KYTY_GUEST_STACK_EXTRA_KB");
 		return value != nullptr ? static_cast<size_t>(std::strtoull(value, nullptr, 10)) * 1024u
 		                        : PTHREAD_STACK_EXTRA;
 	}();
@@ -3228,6 +3229,7 @@ static void* RunThread(void* arg) {
 	thread->unique_id = Common::Thread::GetThreadIdUnique();
 
 	g_pthread_self = thread;
+	Loader::RuntimeLinker::BindThreadTcb();
 
 	uint64_t os_thread_id = 0;
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -3238,7 +3240,7 @@ static void* RunThread(void* arg) {
 	thread->host_thread_id = os_thread_id;
 	KYTY_PROFILER_THREAD(thread->name.c_str());
 	// KYTY_SAMPLE with KYTY_SAMPLE_GUEST=1: the guest's threads are sampled too ([sample-threads]).
-	if (static const bool sample_guest = std::getenv("KYTY_SAMPLE_GUEST") != nullptr; sample_guest) {
+	if (static const bool sample_guest = KYTY_ENV("KYTY_SAMPLE_GUEST") != nullptr; sample_guest) {
 		const auto stack_low = reinterpret_cast<uintptr_t>(thread->attr->stack_addr);
 		Common::Sampler::RegisterGuestThread(("g:" + thread->name).c_str(), stack_low,
 		                                     stack_low + thread->attr->stack_size);

@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "common/cachedGetenv.h"
 
 #include "common/logging/log.h"
 #include "graphics/host_gpu/addressBindings.h"
@@ -69,6 +70,8 @@ const DiagnosticCheckpoint* RecordDiagnosticCheckpoint(const DiagnosticCheckpoin
 
 // streamBuffer.cpp: names a fault address by the buffer (live or recently destroyed) covering it.
 void DescribeDeviceAddress(uint64_t address, uint64_t precision, uint64_t now_tick);
+void DescribeRtTables(); // streamBuffer.cpp: the callable splits' counters (w99)
+void RtInflightForgive(); // shaders.cpp: the compiles in flight did not end the session (w100)
 
 extern std::atomic<int64_t>  g_gpu_progress_ns;   // masterSemaphore.cpp
 extern std::atomic<uint64_t> g_gpu_progress_tick;
@@ -104,6 +107,8 @@ static void DumpDeviceFault(GraphicContext& graphics) {
 		             static_cast<double>(now - progress) / 1e6,
 		             static_cast<unsigned long long>(g_gpu_progress_tick.load()));
 	}
+	DescribeRtTables();
+	RtInflightForgive();
 	vk::DeviceFaultCountsEXT counts {};
 	auto result = graphics.device.getFaultInfoEXT(&counts, nullptr);
 	if (result != vk::Result::eSuccess && result != vk::Result::eIncomplete) {
@@ -221,7 +226,7 @@ thread_local TickWork* t_last_work = nullptr;
 
 bool TickWorkDetail() {
 	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_FAULT_MAP");
+		const char* value = KYTY_ENV("KYTY_FAULT_MAP");
 		return value != nullptr && value[0] == '1';
 	}();
 	return enabled;

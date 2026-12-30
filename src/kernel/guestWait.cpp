@@ -1,4 +1,5 @@
 #include "kernel/guestWait.h"
+#include "common/cachedGetenv.h"
 
 #include "common/profiler.h"
 #include "kernel/pthread.h"
@@ -257,13 +258,13 @@ ObjectSlot* FindObject(ThreadTable& table, uint64_t key, const char* name) noexc
 }
 
 bool EnvOn(const char* name) {
-	const char* value = std::getenv(name);
+	const char* value = Common::CachedGetenv(name);
 	return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
 size_t TopCount() {
 	static const size_t top = [] {
-		const char* value = std::getenv("KYTY_GUEST_WAIT_TOP");
+		const char* value = KYTY_ENV("KYTY_GUEST_WAIT_TOP");
 		const auto  count = value != nullptr ? std::strtoull(value, nullptr, 10) : 12u;
 		return static_cast<size_t>(std::clamp<unsigned long long>(count, 1, 64));
 	}();

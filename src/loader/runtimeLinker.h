@@ -173,6 +173,8 @@ public:
 	Program*        FindProgramByFileName(const std::filesystem::path& elf_name);
 
 	static uint8_t* TlsGetAddr(Program* program);
+	// KYTY_TLS_GS=1: store this thread's guest TCB where the patched gs: reads find it.
+	static void BindThreadTcb();
 	static void     DeleteTls(Program* program, int thread_id);
 
 	void StackTrace(uint64_t frame_ptr, uint64_t stack_ptr);

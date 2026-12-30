@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/Tessellation.h"
+#include "common/cachedGetenv.h"
 
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -96,7 +97,7 @@ std::optional<uint32_t> ReflectTessellationStride(const Decoder::Program& progra
 		// a definition mixed up across paths shows as a rejection. The terrain HS
 		// a9f31c39ad53f06c computes its ring addresses before its first internal branch.
 		static const bool linear = [] {
-			const char* value = std::getenv("KYTY_TESS_LINEAR");
+			const char* value = KYTY_ENV("KYTY_TESS_LINEAR");
 			return value == nullptr || value[0] != '0';
 		}();
 		if (!linear && IsDirectBranch(inst.opcode) &&
@@ -105,8 +106,17 @@ std::optional<uint32_t> ReflectTessellationStride(const Decoder::Program& progra
 			     local ? "LS" : "HS", inst.pc);
 			return std::nullopt;
 		}
+		// w182 tess: the wide forms too. Wolverine's LS 3ec497d71ae3afda writes its 80-byte control
+		// points with DS_WRITE_B128 only; without them it had "no attribute stride" and every draw
+		// of the pair was skipped. KYTY_TESS_WIDE_LDS=0: the 32-bit forms only, as before.
+		static const bool wide = [] {
+			const char* value = KYTY_ENV("KYTY_TESS_WIDE_LDS");
+			return value == nullptr || value[0] != '0';
+		}();
 		const bool local_store =
-		    inst.opcode == Opcode::DS_WRITE_B32 || inst.opcode == Opcode::DS_WRITE2_B32;
+		    inst.opcode == Opcode::DS_WRITE_B32 || inst.opcode == Opcode::DS_WRITE2_B32 ||
+		    (wide && (inst.opcode == Opcode::DS_WRITE_B64 || inst.opcode == Opcode::DS_WRITE2_B64 ||
+		              inst.opcode == Opcode::DS_WRITE_B96 || inst.opcode == Opcode::DS_WRITE_B128));
 		const bool buffer_store = inst.opcode == Opcode::BUFFER_STORE_DWORD ||
 		                          inst.opcode == Opcode::BUFFER_STORE_DWORDX2 ||
 		                          inst.opcode == Opcode::BUFFER_STORE_DWORDX3 ||
@@ -114,7 +124,9 @@ std::optional<uint32_t> ReflectTessellationStride(const Decoder::Program& progra
 		const bool control_store =
 		    !local && buffer_store && inst.src2.kind == OperandKind::Sgpr && inst.src2.reg == 2u;
 		const bool control_read =
-		    !local && (inst.opcode == Opcode::DS_READ_B32 || inst.opcode == Opcode::DS_READ2_B32);
+		    !local && (inst.opcode == Opcode::DS_READ_B32 || inst.opcode == Opcode::DS_READ2_B32 ||
+		               (wide && (inst.opcode == Opcode::DS_READ_B64 || inst.opcode == Opcode::DS_READ2_B64 ||
+		                         inst.opcode == Opcode::DS_READ_B96 || inst.opcode == Opcode::DS_READ_B128)));
 		if ((local && local_store) || control_store || control_read) {
 			const auto address = read(inst.src0);
 			if (address.kind != Kind::Affine) {
@@ -498,7 +510,7 @@ bool LowerTessellationMemory(IR::Program& program, const CompileOptions& options
 				continue;
 			}
 			// KYTY_TESS_LOG_RING=1: every lowered ring/LDS access, with its kind and address.
-			static const bool log_ring = std::getenv("KYTY_TESS_LOG_RING") != nullptr;
+			static const bool log_ring = KYTY_ENV("KYTY_TESS_LOG_RING") != nullptr;
 			if (log_ring && write && kind == TessellationAttribute::ControlOutput) {
 				// The address expression, to see what keeps it from folding.
 				std::string tree;
@@ -543,7 +555,7 @@ bool LowerTessellationMemory(IR::Program& program, const CompileOptions& options
 			// KYTY_TESS_PATCH_OUTPUTS=0 (diagnostic): drop the HS's patch-data writes (no TES this
 			// lowering supports reads them).
 			static const bool drop_patch = [] {
-				const char* value = std::getenv("KYTY_TESS_PATCH_OUTPUTS");
+				const char* value = KYTY_ENV("KYTY_TESS_PATCH_OUTPUTS");
 				return value != nullptr && value[0] == '0';
 			}();
 			if (drop_patch && write && kind == TessellationAttribute::PatchOutput) {

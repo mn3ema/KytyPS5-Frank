@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
+#include "graphics/host_gpu/renderer/applyStats.h"
 
 #include "common/assert.h"
 #include "common/profiler.h"
@@ -7,6 +8,7 @@
 #include "graphics/host_gpu/renderer/syncToggle.h"
 
 #include <algorithm>
+#include <cstdio>
 
 namespace Libs::Graphics {
 namespace {
@@ -63,6 +65,7 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout, uint32_
 			batch.used_count--;
 			NoteUsed(batch, head.set, m_master_semaphore.CurrentTick());
 			SyncToggle::Bump(SyncToggle::Hits().set_reused);
+			ApplyStats::Note(ApplyStats::SetReused);
 			return head.set;
 		}
 		SyncToggle::Bump(SyncToggle::Hits().set_busy);
@@ -102,6 +105,34 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout, uint32_
 		NoteUsed(fresh_batch, set, m_master_semaphore.CurrentTick());
 	}
 	return set;
+}
+
+vk::DescriptorSet DescriptorHeap::CommitKept(vk::DescriptorSetLayout layout) {
+	EXIT_IF(layout == nullptr);
+	for (int attempt = 0; attempt < 2; attempt++) {
+		if (m_kept_pool == nullptr) {
+			vk::DescriptorPoolCreateInfo create {};
+			create.maxSets       = DescriptorHeapCount;
+			create.poolSizeCount = static_cast<uint32_t>(DescriptorPoolSizes.size());
+			create.pPoolSizes    = DescriptorPoolSizes.data();
+			EXIT_IF(m_graphics.device.createDescriptorPool(&create, nullptr, &m_kept_pool) != vk::Result::eSuccess);
+			m_kept_pools++;
+			std::fprintf(stderr, "[rt-set-keep] pool %u made (ray-tracing sets are never recycled)\n", m_kept_pools);
+		}
+		vk::DescriptorSetAllocateInfo allocate {};
+		allocate.descriptorPool     = m_kept_pool;
+		allocate.descriptorSetCount = 1;
+		allocate.pSetLayouts        = &layout;
+		vk::DescriptorSet set {};
+		const auto result = m_graphics.device.allocateDescriptorSets(&allocate, &set);
+		if (result == vk::Result::eSuccess) {
+			return set;
+		}
+		EXIT_IF(result != vk::Result::eErrorOutOfPoolMemory && result != vk::Result::eErrorFragmentedPool);
+		m_kept_pool = nullptr; // full: kept as it is, a new one next
+	}
+	EXIT("ray-tracing descriptor set: a new pool has no room for one set\n");
+	return {};
 }
 
 // Appends to the layout's ring (ticks never decrease: the head is the oldest).

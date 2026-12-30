@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/cachedGetenv.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/shader/recompiler/frontend/translate/Translator.h"
@@ -42,7 +43,7 @@ void Translator::NoteExecWidening(const Decoder::Instruction& inst) {
 		if (auto* current = ir.CurrentBlock(); current != nullptr) {
 			current->exec_widens = true;
 		}
-		static const bool log = std::getenv("KYTY_WAVE_UNIFORM_LOG") != nullptr;
+		static const bool log = KYTY_ENV("KYTY_WAVE_UNIFORM_LOG") != nullptr;
 		if (log) {
 			LOGF("[wave-branches] %016llx: %s at pc 0x%08x turns EXEC lanes on\n",
 			     static_cast<unsigned long long>(program.shader_hash), Decoder::InstructionToString(inst).c_str(),

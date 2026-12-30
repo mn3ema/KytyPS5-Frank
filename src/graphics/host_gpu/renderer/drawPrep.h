@@ -1,6 +1,8 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_H_
 
+#include "graphics/host_gpu/renderer/cleanStamp.h"
+#include "graphics/host_gpu/renderer/itemPlanTypes.h"
 #include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
@@ -55,11 +57,29 @@ public:
 	void Clear() {
 		m_ranges.clear();
 		m_bytes.clear();
+		m_pages.clear();
 	}
 	void Add(uint64_t address, const void* data, uint32_t size);
+	// v495 W4 (scanner): the clean stamps of the pages of [address, address + size) not noted yet,
+	// captured before the read's clean check (cleanStamp.h).
+	void NotePages(uint64_t address, uint64_t size);
+	// The pages of a read accepted without a clean check (SrtVerifyRead): never validated by stamp.
+	void PoisonPages(uint64_t address, uint64_t size);
 	// GPU thread: every range is still clean for a backing read and holds the recorded bytes.
 	[[nodiscard]] bool Validate() const;
 	[[nodiscard]] size_t RangeCount() const { return m_ranges.size(); }
+	// v504 census (segCensus.h): pages noted, and the newest Census slice that changed any of them.
+	[[nodiscard]] size_t   PageCount() const { return m_pages.size(); }
+	// v505 census: fn(address, size) for each read range.
+	template <class F>
+	void ForEachRange(F&& fn) const {
+		for (const auto& r: m_ranges) fn(r.address, static_cast<uint64_t>(r.size));
+	}
+	[[nodiscard]] uint32_t CensusNewestChange() const {
+		uint32_t newest = 0;
+		for (const auto& p: m_pages) newest = std::max(newest, CleanStamp::Census::LastChange(p.page));
+		return newest;
+	}
 
 private:
 	struct Range {
@@ -67,8 +87,15 @@ private:
 		uint32_t offset; // into m_bytes
 		uint32_t size;
 	};
-	std::vector<Range>   m_ranges;
-	std::vector<uint8_t> m_bytes;
+	struct PageStamp {
+		uint64_t          page;
+		CleanStamp::Stamp stamp;
+		bool              poisoned = false;
+	};
+	[[nodiscard]] bool ValidateImpl(bool use_stamps, uint64_t* fast_pages, uint64_t* slow_pages) const;
+	std::vector<Range>     m_ranges;
+	std::vector<uint8_t>   m_bytes;
+	std::vector<PageStamp> m_pages;
 };
 
 // One stage's prepared refresh.
@@ -88,6 +115,7 @@ struct StageResult {
 	ShaderRecompiler::IR::ResourceSnapshot       resources;
 	ShaderRecompiler::IR::ResourceSpecialization specialization;
 	ReadSet                                      reads;
+	ItemPlan::StagePlan                          plan; // R2 (KYTY_ITEM_PLAN_CHECK)
 };
 
 struct PacketResult {

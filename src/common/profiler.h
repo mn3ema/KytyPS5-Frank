@@ -203,6 +203,10 @@ struct Lifecycle {
 
 #define KYTY_PROFILER_THREAD(name) Profiler::SetThreadName(name)
 
+namespace Libs::Graphics {
+void HeapOwnThread(); // w258, allocStats.cpp: this thread's new comes from its own pages, not the process's heap
+}
+
 // Begins the next phase of a Profiler::Phases.
 #define KYTY_PROFILER_PHASE(phases, name, ...)                                                     \
 	do {                                                                                           \
