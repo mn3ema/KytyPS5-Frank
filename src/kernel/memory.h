@@ -118,6 +118,9 @@ int AllocateDirectMemory(int64_t search_start, int64_t search_end, size_t size, 
 int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
+// Linux: the guest memory file (memfd) and the offset in it holding [vaddr, vaddr + size) when one
+// mapping holds all of it; the GPU can import that range without a copy (/dev/udmabuf).
+bool FindGuestBackingFd(uint64_t vaddr, uint64_t size, int* fd, uint64_t* offset);
 // Diagnostics: the virtual mappings of the direct memory behind a range (aliases included).
 std::vector<std::pair<uint64_t, uint64_t>> FindDirectMemoryAliases(uint64_t vaddr, uint64_t size);
 bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);

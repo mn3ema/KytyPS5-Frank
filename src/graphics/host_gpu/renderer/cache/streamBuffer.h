@@ -49,6 +49,9 @@ public:
 	KYTY_CLASS_NO_COPY(Buffer);
 
 	[[nodiscard]] bool IsShared() const noexcept { return m_imported != VK_NULL_HANDLE; }
+	// The udmabuf route of the import above (Linux), when the host-pointer import is refused.
+	void ImportGuestDmaBuf(GraphicContext& graphics, CommandScheduler& scheduler,
+	                       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size);
 	// Frees the import now (its host memory is about to go away); the GPU must be idle.
 	void ReleaseImport() noexcept;
 

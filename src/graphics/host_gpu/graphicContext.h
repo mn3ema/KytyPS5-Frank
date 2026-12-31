@@ -56,6 +56,7 @@ struct GraphicContext {
 	VmaAllocator                       allocator                             = nullptr;
 	bool                               memory_budget_ext_enabled             = false;
 	bool                               external_memory_host_enabled          = false;
+	bool                               external_memory_dma_buf_enabled       = false;
 	bool                               diagnostic_checkpoints_enabled        = false;
 	// v438w: what a diagnostic run adds to the device (a normal play start has none): bit 0 the NV
 	// checkpoint extension, bit 1 the NV diagnostics config, bit 2 pipeline statistics queries.
