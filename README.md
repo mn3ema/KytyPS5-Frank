@@ -178,6 +178,21 @@ Stability:
 - **BVH refit "device lost" fixed.** It came from reads of data still being downloaded.
 - **Many diagnostics, all off by default:** frame timeline, GPU timing, crash reports that name the guest memory mapping, shader probes.
 
+## Can I use it with other games?
+
+You can try, but this build is only tuned and tested for Marvel's Wolverine. Another game may run badly, show broken graphics or not start at all. For other games, the original [KytyPS5](https://github.com/KytyPS5/KytyPS5) is usually the better place to start.
+
+If you want to try it anyway:
+
+- **Don't use the Play files.** Their settings are made for Wolverine, and one of them patches its code. Start the emulator directly:
+
+  ```
+  kyty_emulator.exe --game "D:\path\to\game folder"
+  ```
+
+- **The first run will stutter.** The shader list in the download only covers Wolverine, so another game builds its own shaders as it plays.
+- **F9 and the speed gain from turning reflections off only work in Wolverine.** Many of the general crash, texture and speed fixes may help other games, but that is untested.
+
 ## Known issues and caveats
 
 - **Tested only on Marvel's Wolverine, and only on an NVIDIA RTX 5090 Laptop.** Nothing new for AMD since v0.4. Intel GPUs and other games are untested.
