@@ -1,13 +1,16 @@
 # KytyPS5-Frank
 
+> ## ⬇ [Download the latest version](https://github.com/mn3ema/KytyPS5-Frank/releases/latest)
+> Get the `win64.zip` under **Assets**. The green **Code** button only gives you the source code.
+>
+> **v0.6.1 is the last version for Wolverine**, and it will be a while until I resume work on this. Everyone is welcome to use the code, update it and develop it further.
+
 > **Experimental, no support promised.** This is a personal test build. It may crash, and issues may go unanswered.
 
 Hello, this emulator is built with Claude using the open source code from various emulators (I'm not a developer, just trying to help).
 I'm testing it only on Marvel's Wolverine for now, the tests are all done on my laptop which has a Core Ultra 9 275HX - RTX 5090 Laptop - 64GB DDR5-5600.
 I'm sharing this for anyone who wants to try it and add to it, if you can help us with the issues we're facing that would be awesome.
 This is where it stands right now:
-
-> **v0.6.1 is probably the last build made specifically for Wolverine.** The source is here for anyone who wants to carry on.
 
 ## Where it stands (January 2, 2027, v0.6.1)
 
