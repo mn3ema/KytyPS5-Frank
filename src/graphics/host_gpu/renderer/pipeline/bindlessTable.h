@@ -9,6 +9,7 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <array>
+#include <chrono>
 #include <atomic>
 #include <deque>
 #include <mutex>
@@ -317,6 +318,16 @@ public:
 	// The texture cache dropped a resolved image: point its slots back at the placeholder and
 	// make its keys pending again, so a draw that still needs it asks for it anew.
 	void OnImageUnregistered(ImageId id);
+	// w268 (Mac, 01-01: hat, beams and clothes black for a moment whenever he moved): the game gives back the memory of a
+	// texture's finest levels all the time, and the cache drops the whole image. Its keys used to turn pending at once, and
+	// the new image was visible only frames later. Now the old one stays visible, and its keys wait here to be resolved
+	// again (RenderExecutor::ResolveLostKeys). KYTY_KEEP_LOST=0: pending at once, as before.
+	struct LostKey {
+		Heap*    heap = nullptr;
+		uint32_t key  = 0;
+	};
+	[[nodiscard]] std::deque<LostKey>& LostKeys() noexcept { return m_lost_keys; }
+	void LoseKey(Heap& heap, uint32_t key); // its texture is gone for good: pending, the old slot retired
 	// Keys made pending because the texture cache dropped their image (statistics; reset on read).
 	[[nodiscard]] uint64_t TakeUnregisteredKeys() noexcept { return std::exchange(m_unregistered_keys, 0); }
 	// Before an image is destroyed: a slot that still holds one of its views is repointed to the
@@ -442,6 +453,10 @@ private:
 	[[nodiscard]] std::vector<std::pair<uint32_t, uint32_t>> TakeHeldSlots(uint32_t entry); // lock held
 	void DropHeldSlot(uint32_t binding, uint32_t slot, bool hide);
 	uint64_t m_held_count = 0;
+	// w268: slots a visible entry still names though their image was dropped (binding << 32 | slot), and since when.
+	std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> m_kept_slots;
+	std::deque<LostKey> m_lost_keys;
+	uint64_t            m_lost_count = 0, m_kept_expired = 0;
 	// v122 sweep (RecordSlotSweep).
 	vk::DescriptorSetLayout m_sweep_set_layout      = nullptr;
 	vk::PipelineLayout      m_sweep_pipeline_layout = nullptr;

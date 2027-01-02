@@ -880,6 +880,32 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	                         scheduler.CurrentTick());
 }
 
+Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& image_info, Image& gone)
+    : info(image_info), views(std::move(gone.views)), usage(gone.usage), lowest_view_level(gone.lowest_view_level),
+      latest_view_level(gone.latest_view_level), lowest_reach_level(gone.lowest_reach_level), latest_reach_level(gone.latest_reach_level),
+      sparse(std::move(gone.sparse)), lost_levels(gone.lost_levels), content_key(gone.content_key), content_detail(gone.content_detail),
+      content_first(gone.content_first), stencil_subresources {0, image_info.resources.levels, 0, image_info.resources.layers},
+      tick_accessed_last(gone.tick_accessed_last), m_graphics(graphics), m_scheduler(scheduler) {
+	auto& from                 = gone.backing;
+	backing.format             = from.format;
+	backing.image_type         = from.image_type;
+	backing.extent             = from.extent;
+	backing.layers             = from.layers;
+	backing.mip_levels         = from.mip_levels;
+	backing.samples            = from.samples;
+	backing.usage              = from.usage;
+	backing.flags              = from.flags;
+	backing.image              = from.image;
+	backing.state              = from.state;
+	backing.subresource_states = std::move(from.subresource_states);
+	backing.allocation         = from.allocation;
+	from.image                 = nullptr;
+	from.allocation            = nullptr;
+	gone.views.clear();
+	gone.sparse      = {};
+	gone.content_key = 0;
+}
+
 uint64_t Image::HashGuestEdges() const {
 	std::array<uint8_t, TRACKER_PAGE_SIZE * 2> bytes {};
 	const auto                                 range = info.data;
@@ -1040,9 +1066,14 @@ Image::~Image() {
 	for (const auto& cached: views) {
 		NoteImageView(cached.view, *this, false);
 	}
+	std::vector<vk::ImageView> later; // w271: destroyed with the sparse image, on another thread
 	for (const auto& cached: views) {
 		if (cached.view != nullptr) {
-			m_graphics.device.destroyImageView(cached.view, nullptr);
+			if (backing.image != nullptr && sparse.sparse) {
+				later.push_back(cached.view);
+			} else {
+				m_graphics.device.destroyImageView(cached.view, nullptr);
+			}
 		}
 	}
 	NoteViewsFreed(views.size()); // w198
@@ -1050,7 +1081,7 @@ Image::~Image() {
 		AuditDestroy(*this, m_scheduler);
 		ImageHistory::NoteDestroy(static_cast<VkImage>(backing.image), m_scheduler.CurrentTick());
 		if (sparse.sparse) {
-			m_graphics.DeleteSparseImage(backing, sparse);
+			m_graphics.DeleteSparseImageLater(backing, sparse, std::move(later));
 		} else {
 			m_graphics.DeleteImage(backing);
 		}

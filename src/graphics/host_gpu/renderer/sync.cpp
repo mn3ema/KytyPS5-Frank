@@ -504,7 +504,7 @@ uint64_t PrepareVideoOutFlip(CommandBuffer& buffer, int handle, int index, int f
 		uint64_t    behind    = 0;
 		if (short_wait) {
 			(KYTY_SUBMIT_REASON(), scheduler.Flush());
-			const auto tick = SyncToggle::g_rt_trace_tick.load(std::memory_order_relaxed);
+			const auto tick = SyncToggle::LastGuestReadTick(); // w268
 			if (tick != 0 && tick < scheduler.CurrentTick()) {
 				behind = scheduler.CurrentTick() - tick;
 				scheduler.Wait(tick);

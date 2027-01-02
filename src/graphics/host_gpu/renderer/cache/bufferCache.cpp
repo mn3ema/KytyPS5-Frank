@@ -1737,6 +1737,28 @@ void BufferCache::HandleWriteTrap(uint64_t vaddr) {
 	    ahead);
 }
 
+// w287: OFF by default. Buffers read later than their upload is decided hang the GPU in cs eabe1303d1488512 right after a load (about
+// 1 in 15 loads, w283-w286), as KYTY_UPLOAD_WORKER=1 did in v366 (docs/wolverine_plan_20261023.md); gain 0.3 ms. Do not try again.
+// w278 (KYTY_QUEUE_UPLOADS=1, with KYTY_PROTECT_HELPER=1; KYTY_AB=uploads: in the on windows): an upload's page
+// protection (a system call) and the copy of its bytes are done by two other threads, in that order.
+static bool QueueUploadProtect() {
+	static const bool on = [] {
+		const char* value = KYTY_ENV("KYTY_QUEUE_UPLOADS");
+		return value != nullptr && value[0] == '1' && SyncToggle::ProtectHelperAlwaysEnabled();
+	}();
+	static const bool ab = SyncToggle::AbNamed("uploads");
+	return on && (!ab || SyncToggle::State().load(std::memory_order_relaxed));
+}
+struct QueueUploadScope {
+	QueueUploadScope() { t_queue_upload_protect = QueueUploadProtect() && GuestGpu::IsGpuThread(); }
+	~QueueUploadScope() {
+		t_queue_upload_protect = false;
+		if (const auto left = std::exchange(t_queued_upload_protect, 0); left != 0) WaitProtection(left); // nothing was copied
+	}
+	QueueUploadScope(const QueueUploadScope&)            = delete;
+	QueueUploadScope& operator=(const QueueUploadScope&) = delete;
+};
+
 // KYTY_FAULT_BENCH (faultBench.cpp).
 void BufferCache::FaultBenchArm(uint64_t vaddr, uint64_t size) {
 	m_memory_tracker.ForEachUploadRange(
@@ -4015,6 +4037,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		std::optional<CpuCost::Phase> part_;
 		if (t_touched_sync) part_.emplace("Touched::Tracker");
 	ProtectReasonScope protect_reason_sync {"sync"};
+		const QueueUploadScope queue_upload; // w278
 		m_memory_tracker.ForEachUploadRange(
 		    vaddr, size, is_written,
 		    [&](uint64_t address, uint64_t bytes) noexcept {
@@ -4240,17 +4263,25 @@ public:
 		}();
 		return enabled;
 	}
+	// w272: textures (ObtainBufferForImage). KYTY_IMAGE_UPLOAD_WORKER=0: read on the GPU thread, as before.
+	static bool Images() {
+		static const bool enabled = [] {
+			const char* value = KYTY_ENV("KYTY_IMAGE_UPLOAD_WORKER");
+			return value == nullptr || value[0] != '0';
+		}();
+		return enabled;
+	}
 	static UploadWorker& Get() {
 		static UploadWorker worker;
 		return worker;
 	}
 	// GPU thread only. False when the queue is full (the caller reads itself).
-	bool Push(uint8_t* destination, uint64_t address, uint64_t size) {
+	bool Push(uint8_t* destination, uint64_t address, uint64_t size, uint64_t after = 0) {
 		const auto head = m_head.load(std::memory_order_relaxed);
 		if (head - m_tail.load(std::memory_order_acquire) >= Capacity) {
 			return false;
 		}
-		m_jobs[head % Capacity] = {destination, address, size};
+		m_jobs[head % Capacity] = {destination, address, size, after};
 		m_head.store(head + 1, std::memory_order_release);
 		if (m_sleeping.load(std::memory_order_acquire)) {
 			m_head.notify_one();
@@ -4258,6 +4289,17 @@ public:
 		return true;
 	}
 	[[nodiscard]] uint64_t Pushed() const { return m_head.load(std::memory_order_acquire); }
+	// GPU thread only (it fills the jobs): one past the last unfinished job that reads any of the range, 0: none.
+	[[nodiscard]] uint64_t LastReading(uint64_t address, uint64_t size) const {
+		const auto head = m_head.load(std::memory_order_relaxed);
+		const auto tail = m_tail.load(std::memory_order_acquire);
+		for (auto i = head; i > tail; i--) {
+			const auto& job = m_jobs[(i - 1) % Capacity];
+			if (job.address < address + size && address < job.address + job.size) return i;
+		}
+		return 0;
+	}
+	[[nodiscard]] bool     Idle() const { return m_tail.load(std::memory_order_acquire) >= Pushed(); }
 	// Any thread: the jobs before sequence number `upto` are done.
 	void WaitFor(uint64_t upto) const {
 		while (m_tail.load(std::memory_order_acquire) < upto) {
@@ -4270,12 +4312,14 @@ private:
 		uint8_t* destination = nullptr;
 		uint64_t address     = 0;
 		uint64_t size        = 0;
+		uint64_t after       = 0; // w278: this page protection comes first (WaitProtection)
 	};
 	static constexpr uint64_t Capacity = 8192;
 
 	UploadWorker() {
 		std::thread([this] {
 			Profiler::SetThreadName("UploadWorker");
+			Common::RaiseGpuThreadPriority(); // w278: the GPU-command thread waits for it at some labels
 			uint64_t tail = 0;
 			for (;;) {
 				uint64_t head = m_head.load(std::memory_order_acquire);
@@ -4294,6 +4338,9 @@ private:
 				}
 				while (tail != head) {
 					const auto job = m_jobs[tail % Capacity];
+					if (job.after != 0) {
+						WaitProtection(job.after);
+					}
 					ReadGuestForUpload(job.destination, job.address, job.size);
 					tail++;
 					m_tail.store(tail, std::memory_order_release);
@@ -4390,8 +4437,23 @@ static void ReadGuestForUploadParallel(uint64_t buffer_address, uint8_t* mapped,
 	             threads, copies.size(), jobs.size(), again);
 }
 
+void SettleUploadReadsOf(uint64_t address, uint64_t size) {
+	if (UploadWorkerPushed() == 0) return;
+	if (const auto upto = UploadWorker::Get().LastReading(address, size); upto != 0) {
+		static uint64_t waits = 0;
+		if (++waits == 1 || waits % 20000 == 0) {
+			std::fprintf(stderr, "[upload-settle] %llu writes of the command processor waited for reads of the same bytes\n", (unsigned long long)waits);
+		}
+		WaitUploadWorker(upto);
+	}
+}
+
+bool UploadWorkerIdle() { // w279
+	return UploadWorkerPushed() == 0 || UploadWorker::Get().Idle();
+}
+
 uint64_t UploadWorkerPushed() {
-	return UploadWorker::Enabled() ? UploadWorker::Get().Pushed() : 0;
+	return UploadWorker::Enabled() || UploadWorker::Images() || QueueUploadProtect() ? UploadWorker::Get().Pushed() : 0;
 }
 
 void WaitUploadWorker(uint64_t upto) {
@@ -4504,7 +4566,11 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 	}
 	Profiler::Add(Profiler::Counter::UploadBytes, static_cast<int64_t>(total_size));
 
+	const auto protect_first = std::exchange(t_queued_upload_protect, 0); // w278
 	auto [mapped, base_offset] = m_staging_buffer.Map(total_size, 4);
+	if (protect_first != 0 && (mapped == nullptr || !m_staging_buffer.IsCoherent())) {
+		WaitProtection(protect_first);
+	}
 	if (mapped != nullptr) {
 		// Reading guest memory into staging was ~28 MB a frame of memcpy on the GPU thread in
 		// the jungle (~8,500 uploads). With a recording thread the reads run there instead, in
@@ -4540,7 +4606,13 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 		                       GuestGpu::IsGpuThread();
 		for (auto& copy: copies) {
 			const auto address = buffer.CpuAddress() + copy.dstOffset;
-			if (t_touch_reads != nullptr && m_staging_buffer.IsCoherent() && t_touch_reads->Push(mapped + copy.srcOffset, address, copy.size)) { // w237
+			if (protect_first != 0 && m_staging_buffer.IsCoherent()) { // w278
+				if (!UploadWorker::Get().Push(mapped + copy.srcOffset, address, copy.size, protect_first)) {
+					WaitProtection(protect_first);
+					ReadGuestForUpload(mapped + copy.srcOffset, address, copy.size);
+				}
+				NoteUploadSame(address, copy.size, nullptr);
+			} else if (t_touch_reads != nullptr && m_staging_buffer.IsCoherent() && t_touch_reads->Push(mapped + copy.srcOffset, address, copy.size)) { // w237
 				NoteUploadSame(address, copy.size, nullptr);
 			} else if (!to_worker || !UploadWorker::Get().Push(mapped + copy.srcOffset, address, copy.size)) {
 				ReadGuestForUpload(mapped + copy.srcOffset, address, copy.size);
@@ -6279,6 +6351,7 @@ void BufferCache::SynchronizeAndMarkWritten(
 		// many-range call spends its time.
 		const CpuCost::Phase upload_phase_("TBatch::Upload");
 		ProtectReasonScope protect_reason_sync {"sync"};
+		const QueueUploadScope queue_upload; // w278
 		std::vector<std::pair<uint64_t, uint64_t>> spans;
 		spans.reserve(ranges.size());
 		for (const auto [from, to]: ranges) spans.emplace_back(from, to - from);
@@ -6646,7 +6719,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 	if (staging == nullptr) {
 		EXIT("BufferCache: staging reservation failed for guest image\n");
 	}
-	if (!Libs::LibKernel::Memory::TryReadSparseBacking(vaddr, staging, size)) {
+	// A submission, a write of the command processor and an unmap wait for the read (WaitUploadWorker).
+	if (!(UploadWorker::Images() && size >= 0x10000 && m_staging_buffer.IsCoherent() &&
+	      UploadWorker::Get().Push(staging, vaddr, size)) &&
+	    !Libs::LibKernel::Memory::TryReadSparseBacking(vaddr, staging, size)) {
 		std::memset(staging, 0, static_cast<size_t>(size));
 	}
 	m_staging_buffer.Commit();
@@ -6671,6 +6747,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	if (!IsRegionGpuModified(vaddr, size)) {
 		// Access the guest mapping so write faults invalidate cached buffers and images.
 		auto* destination = reinterpret_cast<uint32_t*>(vaddr);
+		SettleUploadReadsOf(vaddr, size); // w284
 		std::fill(destination, destination + size / sizeof(uint32_t), value);
 		return;
 	}
@@ -6706,6 +6783,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		if (preinvalidate && on_cpu_write_range) {
 			on_cpu_write_range(dst_vaddr, size);
 		}
+		SettleUploadReadsOf(dst_vaddr, size); // w284
 		std::memcpy(reinterpret_cast<void*>(dst_vaddr), reinterpret_cast<const void*>(src_vaddr),
 		            size);
 		return;

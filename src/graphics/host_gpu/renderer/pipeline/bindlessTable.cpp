@@ -74,6 +74,14 @@ bool CanaryDetectEnabled() {
 	return enabled;
 }
 
+bool KeepLost() { // w268
+	static const bool enabled = [] {
+		const char* value = KYTY_ENV("KYTY_KEEP_LOST");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled && PublishSafeEnabled();
+}
+
 bool DeferredRetire() {
 	static const bool enabled = [] {
 		const char* value = KYTY_ENV("KYTY_BINDLESS_DEFERRED_RETIRE");
@@ -1267,6 +1275,16 @@ bool BindlessTable::ReleaseViews(std::span<const vk::ImageView> views) {
 		const auto slots = found->second;
 		for (const auto& [binding, slot]: slots) {
 			held = true;
+			// w268: a visible entry still names it until the new texture is published; the image stays until then.
+			if (const auto kept = m_kept_slots.find((uint64_t {binding} << 32u) | slot); kept != m_kept_slots.end()) {
+				if (std::chrono::steady_clock::now() - kept->second < std::chrono::seconds(3)) {
+					continue;
+				}
+				m_kept_slots.erase(kept);
+				m_kept_expired++;
+			} else if (m_retiring.contains((uint64_t {binding} << 32u) | slot)) {
+				continue; // w272: retired, the placeholder goes in when the GPU is past it
+			}
 			for (auto& heap: m_heaps) {
 				for (uint32_t key = 0; key < heap.slots.size(); key++) {
 					if (heap.slots[key] == 0 || SlotBinding(heap, heap.slots[key]) != binding ||
@@ -1403,6 +1421,9 @@ void BindlessTable::HoldUntilPublished(const Heap& heap, uint32_t key, uint32_t 
 		if (m_publish_safe_latest.contains(entry)) {
 			m_held_slots[entry].emplace_back(binding, slot);
 			m_held_count++;
+			if (KeepLost()) {
+				m_kept_slots.try_emplace((uint64_t {binding} << 32u) | slot, std::chrono::steady_clock::now()); // w268
+			}
 			return;
 		}
 	}
@@ -1445,6 +1466,9 @@ void BindlessTable::PublishSafe() {
 		             m_publish_safe.empty() ? 0 : m_publish_safe.front().tick - 1u, master.KnownGpuTick(),
 		             m_scheduler.CurrentTick(), m_held_count);
 		m_publish_safe_max = m_publish_safe.size();
+		std::fprintf(stderr, "[keep-lost] textures dropped while in use %" PRIu64 ", waiting now %zu, old ones kept now %zu, kept too long %" PRIu64 "\n",
+		             m_lost_count, m_lost_keys.size(), m_kept_slots.size(), m_kept_expired); // w268
+		m_lost_count = 0;
 		static constexpr std::array<const char*, 3> names {"guest", "address", "value"};
 		std::array<uint32_t, 3>                     heaps {};
 		for (const auto& heap: m_heaps) {
@@ -1517,7 +1541,12 @@ void BindlessTable::PublishTranslations() {
 	}
 }
 
+void BindlessTable::LoseKey(Heap& heap, uint32_t key) {
+	SetTranslation(heap, key, ShaderRecompiler::IR::BindlessPending); // (retires the slots held for the entry)
+}
+
 void BindlessTable::RetireSlot(uint32_t binding, uint32_t slot) {
+	m_kept_slots.erase((uint64_t {binding} << 32u) | slot); // w268
 	DropHeldSlot(binding, slot, false); // w133
 	if (!DeferredRetire()) {
 		WriteSlot(binding, slot, PlaceholderView(binding), vk::ImageLayout::eShaderReadOnlyOptimal);
@@ -1987,6 +2016,29 @@ void BindlessTable::OnImageUnregistered(ImageId id) {
 		heap->slots[key]   = 0;
 		heap->settled[key] = 0;
 		heap->images[key]  = {};
+		if (entry != 0 && KeepLost() && heap->binding != ShaderRecompiler::IR::BindlessStorage2D) { // w268
+			const auto     binding = SlotBinding(*heap, entry);
+			const auto     slot    = SlotIndex(entry);
+			const uint32_t word    = heap->region + key;
+			bool           queued  = false;
+			{
+				std::lock_guard lock(m_publish_mutex);
+				// Not visible yet: it never will be. What the entry names now stays (held since its own drop).
+				queued = m_publish_safe_latest.erase(word) != 0;
+				if (!queued) {
+					m_held_slots[word].emplace_back(binding, slot);
+					m_kept_slots.try_emplace((uint64_t {binding} << 32u) | slot, std::chrono::steady_clock::now());
+				}
+			}
+			if (queued) {
+				RetireSlot(binding, slot);
+			}
+			m_lost_keys.push_back({heap, key});
+			m_lost_count++;
+			std::erase(heap->resolved, id);
+			m_unregistered_keys++;
+			continue;
+		}
 		// C4b: the key turns pending first; the slot keeps the old view until the GPU is past
 		// every draw that may have read the old entry (RetireSlot), then gets placeholder 0 of
 		// its own view type (colour 0 of binding b is placeholder entry b).

@@ -1,3 +1,4 @@
+#include "graphics/host_gpu/renderer/syncToggle.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "common/cachedGetenv.h"
 
@@ -239,6 +240,9 @@ std::string DescribeViewForFault(uint64_t view);
 
 
 void NoteTickWork(uint64_t tick, char kind, uint64_t a, uint64_t b) {
+	if (kind == 'C') {
+		SyncToggle::NoteListShader(a, tick); // w269
+	}
 	auto& slot = g_tick_work[g_tick_work_next.fetch_add(1, std::memory_order_relaxed) % TickWorkSize];
 	slot.tick.store(0, std::memory_order_relaxed);
 	slot.a           = a;

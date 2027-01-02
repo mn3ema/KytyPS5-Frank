@@ -7,9 +7,9 @@ I'm testing it only on Marvel's Wolverine for now, the tests are all done on my 
 I'm sharing this for anyone who wants to try it and add to it, if you can help us with the issues we're facing that would be awesome.
 This is where it stands right now:
 
-> **v0.6 is probably the last build made specifically for Wolverine.** The source is here for anyone who wants to carry on.
+> **v0.6.1 is probably the last build made specifically for Wolverine.** The source is here for anyone who wants to carry on.
 
-## Where it stands (December 30, 2026, v0.6)
+## Where it stands (January 2, 2027, v0.6.1)
 
 **Game:** Marvel's Wolverine (PPSA03671, version 01.001.005).
 
@@ -19,10 +19,25 @@ This is where it stands right now:
 | Same fight, main part | 28–30 FPS | 34–36 FPS |
 | Same fight, second arena (outside) | mid-20s | 30–33 FPS |
 | New game, first fights (jungle at night) | 26–31 FPS | about 38 FPS |
+| Bar, standing still (v0.6.1) | about 20 FPS | about 21 FPS |
+| Bar, turning the camera at full speed (v0.6.1) | about 14 FPS | 15–16 FPS |
 
-Averages over whole stretches, frame generation off. For comparison: v0.4 ran the jungle gameplay at 18–21 FPS.
+The fight and jungle rows were measured with v0.6. Averages over whole stretches, frame generation off. For comparison: v0.4 ran the jungle gameplay at 18–21 FPS.
 
 Target: 60 FPS in Performance mode, 30 in Fidelity.
+
+### New in v0.6.1 (January 2)
+
+**Fixed**
+- **Crash in a cinematic.** The graphics card hung at the same point every time ("device lost"): the game was told the card had finished before it really had, and reused memory that was still being read.
+- **Black flashes on clothes, bodies, walls and floors** while the character or the camera moves.
+
+**Speed**
+- Turning the camera fast is quicker: from about 10 to about 14 FPS in the bar, the heaviest place tested, with reflections on. Without reflections it is 15–16.
+- New textures are prepared beside the busiest thread instead of on it, and textures that were thrown away a moment ago are kept for a while instead of being loaded again each time they come back into view.
+- Standing still in the same place: about 20 FPS with reflections, 21 without.
+
+Coming from v0.6: copy the new `kyty_emulator.exe` and `run.bat` over the old ones; the prepared shaders stay valid.
 
 ### New in v0.6 (December 30)
 

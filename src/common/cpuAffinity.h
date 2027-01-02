@@ -10,6 +10,8 @@ namespace Common {
 // highest maximum frequency. A no-op on CPUs whose cores are all alike, on macOS, and with
 // KYTY_PCORE_AFFINITY=0. `name` is for the log line.
 void PreferPerformanceCores(const char* name);
+// w276: this thread runs on the efficiency cores (on), or where the system likes (off).
+void UseEfficiencyCores(bool on);
 
 // KYTY_GPU_THREAD_PRIORITY (default 1): scheduling priority of the calling thread, for the
 // threads that feed the host GPU (0 normal, 1 above normal, 2 highest; Windows only). Ported from

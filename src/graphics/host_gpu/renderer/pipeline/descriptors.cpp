@@ -2291,6 +2291,62 @@ bool RenderExecutor::ResettleBindlessKey(BindlessTable::Heap& heap, uint32_t key
 	return resolved;
 }
 
+void RenderExecutor::ResolveLostKeys() {
+	auto& lost = m_context.GetBindlessTable().LostKeys();
+	if (lost.empty()) {
+		return;
+	}
+	// The textures the cache dropped, oldest first: what a frame loads is bounded, the old ones are visible meanwhile.
+	static const uint64_t frame_bytes = [] {
+		const char* value = KYTY_ENV("KYTY_KEEP_LOST_MB");
+		const auto  mb    = value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
+		return (mb != 0 ? mb : 96ull) << 20u;
+	}();
+	static uint64_t at_frame = UINT64_MAX, bytes = 0;
+	static uint32_t count = 0;
+	const auto      frame = m_context.GetGraphics().presented_frames.load(std::memory_order_relaxed);
+	if (frame != at_frame) {
+		at_frame = frame;
+		bytes    = 0;
+		count    = 0;
+	}
+	auto& table = m_context.GetBindlessTable();
+	while (!lost.empty() && bytes < frame_bytes && count < 128u) {
+		auto [heap, key] = lost.front();
+		lost.pop_front();
+		if (heap->settled[key] != 0 || heap->slots[key] != 0) {
+			continue; // resolved meanwhile (the guest rewrote its T#, or a shader asked for it)
+		}
+		ShaderRecompiler::IR::DescriptorValue value {};
+		value.dword_count = 8u;
+		bool there        = true;
+		if (heap->value) {
+			std::copy_n(heap->descriptors[key].begin(), 8, value.dwords.begin());
+		} else {
+			there = Libs::LibKernel::Memory::TryReadBacking(heap->base + heap->table_offset + static_cast<uint64_t>(key) * 32u,
+			                                                value.dwords.data(), 32u);
+		}
+		if (there) {
+			const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
+			there                 = !descriptor.IsNull() && BindlessCompatible(descriptor, heap->binding);
+		}
+		if (there) {
+			const char* why = SanitizeBindlessTexture(heap->resource, value);
+			there           = why == nullptr || std::strcmp(why, "no memory") != 0;
+		}
+		count++;
+		if (!there) {
+			table.LoseKey(*heap, key); // the texture is gone: as before, a shader that still wants it asks for it
+			continue;
+		}
+		if (ResolveBindlessKey(*heap, key)) {
+			if (const auto* image = m_context.GetTextureCache().m_slot_images.try_get(heap->images[key]); image != nullptr) {
+				bytes += image->AccountedSize();
+			}
+		}
+	}
+}
+
 void RenderExecutor::SyncBindlessHeaps() {
 	auto& table = m_context.GetBindlessTable();
 	if (!BindlessEngineEnabled() || !table.Enabled()) {
@@ -2694,6 +2750,8 @@ void RenderExecutor::ResolveBindlessRequests() {
 	const CpuCost::Phase cpu_phase_("Bindless::ResolveRequests");
 	// v384: queued translation entries whose earlier submissions have completed.
 	m_context.GetBindlessTable().PublishSafe();
+	ResolveLostKeys(); // w268
+	m_context.GetTextureCache().WatchDueImages(); // w276
 	// KYTY_BINDLESS_NONE=1 (v373, Crash B bisection, diagnostics only): no bindless key is ever
 	// resolved, so every bindless sample reads its binding's placeholder (blue) and no texture is
 	// reachable through the table. If Crash B persists, the stale read is not a bindless sample.

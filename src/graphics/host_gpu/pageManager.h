@@ -39,6 +39,17 @@ enum class ProtectDrainReason : uint8_t {
 // Waits until the helper has applied every queued protection request. Calls are cheap when the
 // helper has not been started or there is nothing queued.
 void DrainProtectionHelper(ProtectDrainReason reason) noexcept;
+// w278: while true on the GPU-command thread, the write protection of pages about to be uploaded goes to the protection helper too.
+// The copy of their bytes must then wait for it (WaitProtection): a page written before it is protected is copied with that write.
+extern thread_local bool     t_queue_upload_protect;
+extern thread_local uint64_t t_queued_upload_protect; // the last one queued, 0: none
+void WaitProtection(uint64_t upto) noexcept;          // any thread but the helper
+// w279: the number of the last protection queued (0: none), and whether all of them are done.
+uint64_t ProtectionIssued() noexcept;
+bool     ProtectionSettled() noexcept;
+// w279: while true, a label being recorded reaches the game later: what it waits for then is waited for there, so
+// DrainProtectionHelper(GuestSignal) does nothing on this thread.
+extern thread_local bool t_signal_later;
 
 // KYTY_FPS_LOG diagnostics: the caller a protection change is attributed to ([page-protect]).
 inline thread_local const char* t_protect_reason = nullptr;

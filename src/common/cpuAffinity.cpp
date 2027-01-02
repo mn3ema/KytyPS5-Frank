@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -101,6 +102,7 @@ void PreferPerformanceCores(const char* name) {
 	struct Set {
 		ULONG id;
 		BYTE  efficiency;
+		BYTE  scheduling = 0;
 	};
 	std::vector<Set> sets;
 	BYTE             lowest = 0xff, highest = 0;
@@ -110,7 +112,7 @@ void PreferPerformanceCores(const char* name) {
 			break;
 		}
 		if (info->Type == CpuSetInformation) {
-			sets.push_back({info->CpuSet.Id, info->CpuSet.EfficiencyClass});
+			sets.push_back({info->CpuSet.Id, info->CpuSet.EfficiencyClass, info->CpuSet.SchedulingClass});
 			lowest  = std::min(lowest, info->CpuSet.EfficiencyClass);
 			highest = std::max(highest, info->CpuSet.EfficiencyClass);
 		}
@@ -120,9 +122,36 @@ void PreferPerformanceCores(const char* name) {
 		return; // All cores alike.
 	}
 	std::vector<ULONG> fast;
+	ULONG              own = 0; // w276: the fastest of them
+	int                best = -1;
 	for (const auto& set: sets) {
 		if (set.efficiency == highest) {
 			fast.push_back(set.id);
+			if (static_cast<int>(set.scheduling) >= best) {
+				best = set.scheduling;
+				own  = set.id;
+			}
+		}
+	}
+	// w276 (KYTY_RESERVE_CORE, default on): all 8 performance cores are 50-80 % busy, and the GPU-command thread, which the
+	// frame waits for, shared its core and moved. It gets one; every other thread of the process keeps off it.
+	static const bool reserve = [] {
+		const char* value = KYTY_ENV("KYTY_RESERVE_CORE");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (reserve && fast.size() >= 6) {
+		if (std::strcmp(name, "GPU thread") == 0) {
+			std::vector<ULONG> rest;
+			for (const auto& set: sets) {
+				if (set.id != own) {
+					rest.push_back(set.id);
+				}
+			}
+			const bool others = SetProcessDefaultCpuSets(GetCurrentProcess(), rest.data(), static_cast<ULONG>(rest.size())) != 0;
+			fast.assign(1, own);
+			std::fprintf(stderr, "[reserve-core] CPU set %lu for the GPU thread, %s\n", own, others ? "the others keep off it" : "shared");
+		} else {
+			std::erase(fast, own);
 		}
 	}
 	const bool ok =
@@ -131,8 +160,42 @@ void PreferPerformanceCores(const char* name) {
 	     fast.size(), sets.size(), static_cast<unsigned>(highest), ok ? "" : " - failed");
 }
 
+void UseEfficiencyCores(bool on) {
+	static const std::vector<ULONG> slow = [] {
+		std::vector<ULONG> ids;
+		ULONG              length = 0;
+		GetSystemCpuSetInformation(nullptr, 0, &length, GetCurrentProcess(), 0);
+		std::vector<uint8_t> buffer(length);
+		if (length == 0 || !GetSystemCpuSetInformation(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data()), length, &length,
+		                                               GetCurrentProcess(), 0)) {
+			return ids;
+		}
+		BYTE lowest = 0xff, highest = 0;
+		for (int pass = 0; pass < 2; pass++) {
+			for (ULONG offset = 0; offset < length;) {
+				const auto* info = reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data() + offset);
+				if (info->Size == 0) break;
+				if (info->Type == CpuSetInformation) {
+					if (pass == 0) {
+						lowest  = std::min(lowest, info->CpuSet.EfficiencyClass);
+						highest = std::max(highest, info->CpuSet.EfficiencyClass);
+					} else if (info->CpuSet.EfficiencyClass == lowest && lowest != highest) {
+						ids.push_back(info->CpuSet.Id);
+					}
+				}
+				offset += info->Size;
+			}
+		}
+		return ids;
+	}();
+	if (Enabled() && slow.size() >= 4) {
+		SetThreadSelectedCpuSets(GetCurrentThread(), on ? slow.data() : nullptr, on ? static_cast<ULONG>(slow.size()) : 0u);
+	}
+}
+
 #elif !defined(__APPLE__)
 
+void UseEfficiencyCores(bool /*on*/) {}
 void PreferPerformanceCores(const char* name) {
 	if (!Enabled()) {
 		return;
@@ -176,6 +239,7 @@ void PreferPerformanceCores(const char* name) {
 #else
 
 void PreferPerformanceCores(const char* /*name*/) {}
+void UseEfficiencyCores(bool /*on*/) {}
 
 #endif
 

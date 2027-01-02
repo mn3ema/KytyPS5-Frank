@@ -2,6 +2,7 @@
 #define KYTY_COMMON_SAMPLER_H_
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -40,6 +41,9 @@ void NoteGuestFrame();
 // The calling thread is the sampler unwinding a suspended thread's stack: the host exception
 // handler leaves faults on it to the unwinder's own handler.
 [[nodiscard]] bool InUnwind() noexcept;
+
+// w283: copies bytes of this process, false (no fault, no handler) when they cannot be read as they are.
+[[nodiscard]] bool ReadOwnMemory(uint64_t address, void* data, size_t size) noexcept;
 
 } // namespace Common::Sampler
 

@@ -10,6 +10,8 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "kernel/memory.h"
 
+#include <unordered_map>
+#include <vector>
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -52,6 +54,7 @@ std::array<std::atomic<uint64_t>, MaxQueues> g_progress {};
 std::array<std::atomic<uint64_t>, static_cast<size_t>(Counter::Count)> g_counters {};
 
 struct GoodPairs {
+	std::unordered_set<uint64_t> vertex, pixel; // w282: the shaders of the pairs
 	std::shared_mutex            mutex;
 	std::unordered_set<uint64_t> pairs;
 };
@@ -486,12 +489,58 @@ void NoteGoodPair(uint64_t vs_addr, uint64_t ps_addr) {
 	auto&           pairs = GetGoodPairs();
 	std::unique_lock lock(pairs.mutex);
 	pairs.pairs.insert(key);
+	pairs.vertex.insert(vs_addr);
+	pairs.pixel.insert(ps_addr);
+}
+
+bool Loose() {
+	static const bool on = [] {
+		const char* value = KYTY_ENV("KYTY_PREP_LOOSE");
+		return value == nullptr || value[0] != '0';
+	}();
+	static const bool ab = SyncToggle::AbNamed("preploose");
+	return on && (!ab || SyncToggle::State().load(std::memory_order_relaxed));
+}
+
+void NoteUnknownPair(uint64_t vs_addr, uint64_t ps_addr, uint64_t vs_hash, uint64_t ps_hash) {
+	static const bool log = [] {
+		const char* value = KYTY_ENV("KYTY_DRAWPREP_STATS");
+		return value != nullptr && value[0] == '1';
+	}();
+	if (!log) return;
+	struct Row { uint64_t vs = 0, ps = 0, count = 0, loose = 0, vs_known = 0, ps_known = 0; };
+	static std::unordered_map<uint64_t, Row> rows; // the scanner thread only
+	static auto                              last = std::chrono::steady_clock::now();
+	auto&                                    row  = rows[PairKey(vs_addr, ps_addr)];
+	row.vs = vs_hash;
+	row.ps = ps_hash;
+	row.count++;
+	{
+		auto&            pairs = GetGoodPairs();
+		std::shared_lock lock(pairs.mutex);
+		row.vs_known += pairs.vertex.contains(vs_addr) ? 1 : 0;
+		row.ps_known += pairs.pixel.contains(ps_addr) ? 1 : 0;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now - last < std::chrono::seconds(10)) return;
+	last = now;
+	std::vector<Row> list;
+	for (const auto& [k, r]: rows) list.push_back(r);
+	std::sort(list.begin(), list.end(), [](const Row& a, const Row& b) { return a.count > b.count; });
+	std::fprintf(stderr, "[prep-unknown] 10 s: %zu pairs\n", list.size());
+	for (size_t i = 0; i < list.size() && i < 12; i++) {
+		std::fprintf(stderr, "[prep-unknown] vs %016llx ps %016llx: %llu (vs known %llu, ps known %llu)\n",
+		             (unsigned long long)list[i].vs, (unsigned long long)list[i].ps, (unsigned long long)list[i].count,
+		             (unsigned long long)list[i].vs_known, (unsigned long long)list[i].ps_known);
+	}
+	rows.clear();
 }
 
 bool IsGoodPair(uint64_t vs_addr, uint64_t ps_addr) {
 	auto&            pairs = GetGoodPairs();
 	std::shared_lock lock(pairs.mutex);
-	return pairs.pairs.contains(PairKey(vs_addr, ps_addr));
+	return pairs.pairs.contains(PairKey(vs_addr, ps_addr)) || // w282
+	       (Loose() && pairs.vertex.contains(vs_addr) && pairs.pixel.contains(ps_addr));
 }
 
 } // namespace Libs::Graphics::DrawPrep

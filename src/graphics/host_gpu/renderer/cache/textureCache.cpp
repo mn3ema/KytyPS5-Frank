@@ -468,10 +468,155 @@ void MarkTextureOp(CommandScheduler& scheduler, uint32_t op, const Image& image,
 }
 } // namespace
 
+// w275 (KYTY_TEX_GHOSTS, default on; KYTY_TEX_GHOST_MB, default 1536): see textureCache.h.
+bool TextureCache::GhostsEnabled() {
+	static const bool enabled = [] {
+		const char* value = KYTY_ENV("KYTY_TEX_GHOSTS");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
+// The layout and the small levels (the first 32 KB: a chain starts with its tail). False: not such a texture, or not mapped.
+bool TextureCache::ContentKey(const ImageInfo& info, uint64_t& key) {
+	if (!info.IsBlock() || info.IsVolume() || info.samples != 1 || info.resources.layers != 1 || info.resources.levels < 2 ||
+	    info.resources.levels > info.mip_layout.size() || !info.IsTiled() || info.HasMetadata() || info.HasStencil() ||
+	    info.data.size < 0x10000) {
+		return false;
+	}
+	static thread_local std::array<uint8_t, 0x8000> bytes;
+	if (!Libs::LibKernel::Memory::TryReadBacking(info.data.address, bytes.data(), bytes.size())) {
+		return false;
+	}
+	const std::array<uint64_t, 6> layout {info.data.size,
+	                                      static_cast<uint64_t>(info.pixel_format) << 32u | static_cast<uint32_t>(info.guest_format),
+	                                      static_cast<uint64_t>(info.extent.width) << 32u | info.extent.height,
+	                                      static_cast<uint64_t>(info.resources.levels) << 32u | static_cast<uint32_t>(info.tile_mode),
+	                                      static_cast<uint64_t>(info.type) << 32u | info.pitch, info.bgra16 ? 1u : 0u};
+	key = XXH3_64bits_withSeed(bytes.data(), bytes.size(), XXH3_64bits(layout.data(), sizeof(layout)));
+	key += key == 0 ? 1u : 0u;
+	return true;
+}
+
+uint64_t TextureCache::ContentDetail(const ImageInfo& info, uint32_t level) {
+	const auto& mip = info.mip_layout[level];
+	if (mip.size == 0 || mip.offset > info.data.size || mip.size > info.data.size - mip.offset) {
+		return 0;
+	}
+	constexpr uint64_t               Piece = 2048;
+	std::array<uint8_t, Piece * 3u>  bytes {};
+	const uint64_t                   size = std::min<uint64_t>(mip.size, Piece);
+	const std::array<uint64_t, 3>    at {mip.offset, mip.offset + ((mip.size - size) / 2u & ~uint64_t {63}), mip.offset + mip.size - size};
+	for (size_t i = 0; i < at.size(); i++) {
+		if (!Libs::LibKernel::Memory::TryReadBacking(info.data.address + at[i], bytes.data() + i * Piece, size)) {
+			return 0;
+		}
+	}
+	const auto hash = XXH3_64bits(bytes.data(), bytes.size());
+	return hash == 0 ? 1u : hash;
+}
+
+// An upload from guest memory the CPU wrote, levels from `first` on.
+void TextureCache::NoteContent(Image& image, uint32_t first) {
+	image.content_key = 0;
+	if (!GhostsEnabled() || !image.sparse.sparse || image.IsBufferModified() || first >= image.info.resources.levels ||
+	    m_buffer_cache.HasGpuDirtyBytes(image.info.data.address, image.info.data.size)) {
+		return;
+	}
+	uint64_t   key    = 0;
+	const auto detail = ContentDetail(image.info, first);
+	if (detail != 0 && ContentKey(image.info, key)) {
+		image.content_key    = key;
+		image.content_detail = detail;
+		image.content_first  = static_cast<uint8_t>(first);
+	}
+}
+
+void TextureCache::DropOldestGhost() {
+	const auto [key, id] = m_ghost_order.front();
+	m_ghost_order.pop_front();
+	const auto range = m_ghosts.equal_range(key);
+	for (auto it = range.first; it != range.second; ++it) {
+		if (it->second != id) continue;
+		m_ghosts.erase(it);
+		if (const auto* image = m_slot_images.try_get(id); image != nullptr) {
+			m_ghost_bytes -= std::min(m_ghost_bytes, image->sparse.bound_bytes);
+		}
+		m_ghost_gone++;
+		m_scheduler.DeferRelease([this, id = id] { ReleaseImage(id); });
+		return;
+	}
+}
+
+// A texture just unregistered: true when it is kept (nothing destroys it until it is dropped from here).
+bool TextureCache::KeepGhost(ImageId id) {
+	const auto& image = m_slot_images[id];
+	if (!GhostsEnabled() || image.content_key == 0 || !image.sparse.sparse || image.backing.image == nullptr || image.depth_id) {
+		return false;
+	}
+	static const uint64_t cap = [] {
+		const char* value = KYTY_ENV("KYTY_TEX_GHOST_MB");
+		return (value != nullptr ? std::strtoull(value, nullptr, 10) : 1536ull) << 20u;
+	}();
+	m_ghosts.emplace(image.content_key, id);
+	m_ghost_order.emplace_back(image.content_key, id);
+	m_ghost_bytes += image.sparse.bound_bytes;
+	m_ghost_kept++;
+	const bool full = m_graphics.DeviceMemoryAtLeast(80);
+	while (!m_ghost_order.empty() && (m_ghost_bytes > cap || m_ghosts.size() > 4096u || full)) {
+		DropOldestGhost();
+	}
+	return true;
+}
+
+ImageId TextureCache::TakeGhost(const ImageInfo& info) {
+	if (!GhostsEnabled() || m_ghosts.empty()) {
+		return {};
+	}
+	uint64_t key = 0;
+	if (!ContentKey(info, key) || m_buffer_cache.HasGpuDirtyBytes(info.data.address, info.data.size)) {
+		return {};
+	}
+	static auto told = std::chrono::steady_clock::now();
+	if (const auto now = std::chrono::steady_clock::now(); now - told > std::chrono::seconds(10)) {
+		std::fprintf(stderr, "[tex-ghost] 10 s: kept %llu, back %llu, loaded anew %llu, dropped %llu | %zu there, %llu MB\n",
+		             static_cast<unsigned long long>(m_ghost_kept), static_cast<unsigned long long>(m_ghost_back),
+		             static_cast<unsigned long long>(m_ghost_miss), static_cast<unsigned long long>(m_ghost_gone), m_ghosts.size(),
+		             static_cast<unsigned long long>(m_ghost_bytes >> 20u));
+		m_ghost_kept = m_ghost_back = m_ghost_miss = m_ghost_gone = 0;
+		told = now;
+	}
+	const auto range = m_ghosts.equal_range(key);
+	for (auto it = range.first; it != range.second; ++it) {
+		const auto old_id = it->second;
+		auto*      gone   = m_slot_images.try_get(old_id);
+		if (gone == nullptr || gone->registered || gone->backing.image == nullptr || gone->info.mip_layout != info.mip_layout ||
+		    gone->info.extent != info.extent || gone->info.pixel_format != info.pixel_format || gone->info.data.size != info.data.size ||
+		    gone->info.resources != info.resources) {
+			continue;
+		}
+		// The finest level it loaded, where the game has it again.
+		if (const auto detail = ContentDetail(info, gone->content_first); detail != 0 && detail != gone->content_detail) {
+			continue;
+		}
+		m_ghost_bytes -= std::min(m_ghost_bytes, gone->sparse.bound_bytes);
+		m_ghosts.erase(it); // (its place in m_ghost_order is found empty later)
+		const auto id = m_slot_images.insert(m_graphics, m_scheduler, info, *gone);
+		m_scheduler.DeferRelease([this, old_id] { ReleaseImage(old_id); }); // what is left of it: nothing of the GPU's
+		m_ghost_back++;
+		return id;
+	}
+	m_ghost_miss++;
+	return {};
+}
+
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
 	const CpuCost::Phase cpu_phase_("Texture::Insert");
 	SegCensus::NoteTopo(SegCensus::Topo::ImageInsert); // v504
-	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
+	auto id = TakeGhost(info); // w275
+	if (!id) {
+		id = m_slot_images.insert(m_graphics, m_scheduler, info);
+	}
 	CpuCost::ApplyTrace::NoteEvent('C', id.index, 0);
 	if (ImgTrace::Overlaps(info.data.address, info.data.size)) {
 		ImgTrace::Log("create id=%u 0x%llx+0x%llx %ux%u fmt%u", static_cast<uint32_t>(id.index),
@@ -573,7 +718,7 @@ void TextureCache::DeleteImage(ImageId id) {
 	if (image == nullptr || !image->registered) {
 		return;
 	}
-	if (!image->depth_id) {
+	if (!image->depth_id && image->info.IsDepth()) { // w272: only a depth image has any (AssociateStencil)
 		std::vector<ImageId> associations;
 		m_slot_images.ForEach([&](ImageId candidate, const Image& associated) {
 			if (associated.depth_id == id) {
@@ -598,6 +743,9 @@ void TextureCache::DeleteImage(ImageId id) {
 		}
 	}
 	UnregisterImage(id);
+	if (KeepGhost(id)) { // w275
+		return;
+	}
 	// Also between guest command buffers (a guest unmap runs there): command buffers submitted
 	// earlier may still be sampling the image on the GPU. Destroying it at once let them read
 	// freed memory (device loss at the title, 2026-10-04).
@@ -608,7 +756,7 @@ void TextureCache::ReleaseImage(ImageId id) {
 	const auto* image = m_slot_images.try_get(id);
 	if (image != nullptr && on_image_release && on_image_release(*image)) {
 		// Work recorded with the repointed slot runs until the current tick is done.
-		m_scheduler.DeferRelease([this, id] { ReleaseImage(id); });
+		m_release_again.push_back(id); // w272: RunGarbageCollector, once a frame
 		return;
 	}
 	if (image != nullptr && !m_scheduler.IsFree(image->tick_accessed_last)) {
@@ -660,6 +808,19 @@ void TextureCache::TrackImage(ImageId id) {
 	if (image_begin == image.track_addr && image_end == image.track_addr_end) {
 		return;
 	}
+	if (!image.IsTracked() && image.sparse.sparse && image.watch_later != 2u && !image.IsGpuModified()) { // w276
+		static const bool later = [] {
+			const char* value = KYTY_ENV("KYTY_WATCH_LATER");
+			return value == nullptr || value[0] != '0';
+		}();
+		if (later) {
+			if (image.watch_later == 0) {
+				image.watch_later = 1;
+				m_watch_later.emplace_back(m_graphics.presented_frames.load(std::memory_order_relaxed), id);
+			}
+			return;
+		}
+	}
 	if (!image.IsTracked()) {
 		image.track_addr     = image_begin;
 		image.track_addr_end = image_end;
@@ -671,6 +832,35 @@ void TextureCache::TrackImage(ImageId id) {
 	}
 	if (image.track_addr_end < image_end) {
 		TrackImageTail(id);
+	}
+}
+
+void TextureCache::WatchLater() {
+	const auto frame = m_graphics.presented_frames.load(std::memory_order_relaxed);
+	static uint64_t at_frame = 0;
+	static uint32_t n        = 0; // at most 8 a frame
+	if (frame != at_frame) {
+		at_frame = frame;
+		n        = 0;
+	}
+	while (n < 4u && !m_watch_later.empty() && frame - m_watch_later.front().first >= 120u) {
+		const auto id = m_watch_later.front().second;
+		m_watch_later.pop_front();
+		std::scoped_lock lock {m_lock};
+		auto*            image = m_slot_images.try_get(id);
+		if (image == nullptr || !image->registered || image->watch_later != 1u || image->depth_id) {
+			continue;
+		}
+		n++;
+		image->watch_later = 2;
+		TrackImage(id);
+		uint64_t   key  = 0;
+		const bool same = image->content_key != 0 && !image->IsCpuDirty() && ContentKey(image->info, key) && key == image->content_key &&
+		                  [&] { const auto detail = ContentDetail(image->info, image->content_first); return detail == 0 || detail == image->content_detail; }();
+		if (!same && !image->IsGpuModified()) {
+			image->InvalidateCpuWrite(image->info.data.address, image->info.data.size);
+			RefreshImage(id);
+		}
 	}
 }
 
@@ -1566,6 +1756,148 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 	upload(copies, linear);
 }
 
+// w270: a sparse texture has memory for the levels its views can reach, and the game maps no more than those. The upload
+// still copied and detiled the whole chain: ~10 times the bytes (9.9 GB of 11 GB of a level's textures are out of reach),
+// 130-260 MB a frame while the camera moves. Only the part of the guest's memory that holds the reachable levels now.
+// False: nothing done, the whole chain is uploaded as before. KYTY_TEX_PART_UPLOAD=0: always as before.
+bool TextureCache::UploadBoundLevels(Image& image) {
+	static const bool enabled = [] {
+		const char* value = KYTY_ENV("KYTY_TEX_PART_UPLOAD");
+		return value == nullptr || value[0] != '0';
+	}();
+	const auto& info = image.info;
+	if (!enabled || !image.sparse.sparse || image.depth_id || info.IsDepth() || info.IsVolume() || info.resources.layers != 1 ||
+	    info.resources.levels < 2 || info.samples != 1 || !info.IsTiled()) {
+		return false;
+	}
+	const auto first = std::max<uint32_t>(std::min(image.sparse.bound_first, image.sparse.tail_first),
+	                                      std::min<uint32_t>(image.lost_levels, image.sparse.tail_first));
+	if (first == 0 || first >= info.resources.levels) {
+		return false;
+	}
+	const auto binding = UploadBinding(image);
+	if (binding == BindingType::DepthTarget || binding == BindingType::RenderTarget || binding == BindingType::VideoOut) {
+		return false;
+	}
+	auto transfer = BuildTextureTransfer(image, binding, TransferDirection::Upload);
+	if (!transfer.valid || transfer.tiles.empty() || transfer.tiles.size() != transfer.regions.size()) {
+		return false;
+	}
+	constexpr uint64_t Block = 0x10000;
+	uint64_t           lo = UINT64_MAX, hi = 0, linear_lo = UINT64_MAX;
+	size_t             kept = 0;
+	for (size_t i = 0; i < transfer.regions.size(); i++) {
+		if (transfer.regions[i].imageSubresource.mipLevel < first) {
+			continue;
+		}
+		transfer.regions[kept] = transfer.regions[i];
+		transfer.tiles[kept]   = transfer.tiles[i];
+		const auto& tile       = transfer.tiles[kept++];
+		lo                     = std::min(lo, tile.tiled_offset);
+		hi                     = std::max(hi, tile.tiled_offset + tile.tiled_size);
+		linear_lo              = std::min(linear_lo, tile.linear_offset);
+	}
+	if (kept == 0) {
+		return false;
+	}
+	transfer.regions.resize(kept);
+	transfer.tiles.resize(kept);
+	lo        = Common::AlignDown(lo, Block);
+	hi        = std::min(Common::AlignUp(hi, Block), info.data.size);
+	linear_lo = Common::AlignDown(linear_lo, uint64_t {256});
+	if (hi <= lo || hi - lo > info.data.size / 4u * 3u) {
+		return false;
+	}
+	for (auto& tile: transfer.tiles) {
+		tile.tiled_offset  -= lo;
+		tile.linear_offset -= linear_lo;
+	}
+	Buffer*  source        = nullptr;
+	uint64_t source_offset = 0;
+	{
+		const CpuCost::Phase source_phase_("Texture::Source");
+		std::tie(source, source_offset) = m_buffer_cache.ObtainBufferForImage(info.data.address + lo, hi - lo);
+	}
+	if (source == nullptr) {
+		return false;
+	}
+	const CpuCost::Phase cpu_phase_("Texture::Upload");
+	if (Common::FloorStats::Enabled()) {
+		auto& floor = Common::FloorStats::Get();
+		Common::FloorStats::Add(floor.tex_uploads, 1);
+		Common::FloorStats::Add(floor.tex_upload_bytes, hi - lo);
+	}
+	const auto linear = m_tiler.Detile(source->Handle(), source_offset, hi - lo, transfer.LinearSize(), transfer.tiles,
+	                                   transfer.color_transform);
+	for (auto& region: transfer.regions) {
+		region.bufferOffset = region.bufferOffset - linear_lo + linear.offset;
+	}
+	image.Upload(transfer.regions, linear.buffer, linear.offset, linear.size);
+	return true;
+}
+
+// w270: the game streams: it unmaps the finest levels of a texture when no view needs them any more, a few at a time, all
+// the time. That dropped the whole texture, which was made and loaded again at once (and was black in between until w268).
+// True: the image stays. Levels nobody can see lost their memory: nothing else to do. Levels the host image holds: they
+// are noted as lost (Image::lost_levels). KYTY_UNMAP_KEEP=0: dropped, as before.
+static uint32_t                g_unmap_why = 0; // w271, under m_lock: 0 not sparse, 1 GPU-written, 2 another kind, 3 whole, 4 part of the tail
+static std::array<uint64_t, 5> g_unmap_whys {};
+bool TextureCache::KeepOnUnmap(ImageId id, uint64_t address, uint64_t size) {
+	static const bool enabled = [] {
+		const char* value = KYTY_ENV("KYTY_UNMAP_KEEP");
+		return value == nullptr || value[0] != '0';
+	}();
+	auto&       image = m_slot_images[id];
+	const auto& info  = image.info;
+	g_unmap_why = !image.sparse.sparse ? (image.IsGpuModified() ? 1u : 0u) : 2u;
+	if (!enabled || !image.registered || !image.sparse.sparse || image.depth_id || image.IsGpuModified() ||
+	    image.IsBufferModified() || image.binding.is_target || info.IsVolume() || info.resources.layers != 1 ||
+	    info.resources.levels < 2 || info.resources.levels > info.mip_layout.size() || info.samples != 1 || !info.IsTiled() ||
+	    info.HasMetadata()) {
+		return false;
+	}
+	constexpr uint64_t Block  = 0x10000;
+	const uint64_t     base   = info.data.address;
+	const auto         levels = static_cast<uint32_t>(info.resources.levels);
+	// The coarsest level whose memory goes away; everything after it must stay.
+	uint32_t intact = 0;
+	uint64_t lo = UINT64_MAX, hi = 0;
+	for (uint32_t l = levels; l-- > 0;) {
+		const auto& mip = info.mip_layout[l];
+		if (mip.size == 0 || mip.offset > info.data.size || mip.size > info.data.size - mip.offset) {
+			return false;
+		}
+		const auto begin = base + Common::AlignDown(static_cast<uint64_t>(mip.offset), Block);
+		const auto end   = base + std::min(Common::AlignUp(static_cast<uint64_t>(mip.offset) + mip.size, Block), info.data.size);
+		if (begin < address + size && address < end) {
+			intact = l + 1u;
+			break;
+		}
+		lo = std::min(lo, begin);
+		hi = std::max(hi, end);
+	}
+	if (intact >= levels || intact > image.sparse.tail_first) {
+		g_unmap_why = intact >= levels ? 3u : 4u;
+		return false; // the tail goes too: the texture is gone
+	}
+	if (intact > std::min(image.sparse.bound_first, image.sparse.tail_first)) {
+		image.lost_levels = std::max(image.lost_levels, static_cast<uint8_t>(intact));
+	}
+	// Watch the pages that stay (in one piece beside the unmapped ones), none of those that go.
+	const bool watched = image.IsTracked(); // w276
+	UntrackImage(id);
+	if (watched && !(lo < address + size && address < hi)) {
+		lo = Common::AlignUp(lo, TRACKER_PAGE_SIZE);
+		hi = Common::AlignDown(hi, TRACKER_PAGE_SIZE);
+		if (lo < hi && hi <= info.data.End()) {
+			image.track_addr     = lo;
+			image.track_addr_end = hi;
+			m_page_manager.UpdatePageWatchers<true>(lo, hi - lo);
+		}
+	}
+	return true;
+}
+
 void TextureCache::InitializeImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	if (image.info.data.Empty()) {
@@ -1582,7 +1914,13 @@ void TextureCache::InitializeImage(ImageId id) {
 		return;
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
-	if (upload) {
+	if (upload && image.sparse.sparse) { // w275
+		NoteContent(image, std::max<uint32_t>(std::min(image.sparse.bound_first, image.sparse.tail_first),
+		                                      std::min<uint32_t>(image.lost_levels, image.sparse.tail_first)));
+	}
+	if (upload && UploadBoundLevels(image)) { // w270
+		image.ClearBufferModified();
+	} else if (upload) {
 		Buffer*  source        = nullptr;
 		uint64_t source_offset = 0;
 		{
@@ -2498,6 +2836,10 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 		const auto reach = desc.whole_chain || desc.type == BindingType::Storage
 		                       ? 0u
 		                       : desc.view_info.base_level + (desc.view_info.min_lod >> 8u);
+		if (reach < image.lost_levels) { // w270: streamed in again
+			image.lost_levels = 0;
+			image.InvalidateCpuWrite(image.info.data.address, image.info.data.size);
+		}
 		(void)image.EnsureSparseLevels(reach);
 	}
 	if (!image.info.data.Empty()) {
@@ -3291,6 +3633,7 @@ bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
 
 void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	const CpuCost::Phase cpu_phase_("Texture::UnmapMemory");
+	WaitUploadWorker(UploadWorkerPushed()); // w272: reads queued from this memory
 	if (!GuestRange {address, size}.Valid()) {
 		EXIT("TextureCache: invalid unmap range\n");
 	}
@@ -3309,6 +3652,22 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 		if (owner == nullptr) {
 			continue;
 		}
+		static uint64_t kept = 0, dropped = 0; // w270 (under m_lock)
+		static auto     told = std::chrono::steady_clock::now();
+		if (const auto now = std::chrono::steady_clock::now(); now - told > std::chrono::seconds(10)) {
+			std::fprintf(stderr, "[unmap-keep] 10 s: textures kept %" PRIu64 ", dropped %" PRIu64 " (not sparse %" PRIu64
+			             ", GPU-written %" PRIu64 ", another kind %" PRIu64 ", all of it unmapped %" PRIu64 ", part of the tail %" PRIu64 ")\n",
+			             kept, dropped, g_unmap_whys[0], g_unmap_whys[1], g_unmap_whys[2], g_unmap_whys[3], g_unmap_whys[4]);
+			g_unmap_whys = {};
+			kept = dropped = 0;
+			told = now;
+		}
+		if (KeepOnUnmap(id, address, size)) {
+			kept++;
+			continue;
+		}
+		dropped++;
+		g_unmap_whys[g_unmap_why]++;
 		FreeImage(id);
 	}
 }
@@ -3363,6 +3722,15 @@ void TextureCache::ReleaseDroppedByGuest(ImageId id) {
 }
 
 void TextureCache::RunGarbageCollector() {
+	if (const auto frame = m_graphics.presented_frames.load(std::memory_order_relaxed);
+	    frame != m_release_again_frame && !m_release_again.empty()) { // w272
+		m_release_again_frame = frame;
+		std::vector<ImageId> again;
+		again.swap(m_release_again);
+		for (const auto id: again) {
+			m_scheduler.DeferRelease([this, id] { ReleaseImage(id); });
+		}
+	}
 	std::scoped_lock lock {m_lock};
 	m_gc_tick++;
 	const uint64_t clock = LruClock();

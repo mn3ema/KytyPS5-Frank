@@ -259,6 +259,7 @@ public:
 	bool ResettleBindlessKey(BindlessTable::Heap& heap, uint32_t key);
 	// Release only: the key is pending again and its image unpinned when nothing else uses it.
 	void ReleaseBindlessKey(BindlessTable::Heap& heap, uint32_t key);
+	void ResolveLostKeys(); // w268
 	// Settles again, within the budget, the keys of a window of each heap whose T# changed since
 	// they were settled; returns how many it resolved.
 	uint32_t RevalidateBindlessKeys(uint32_t budget);

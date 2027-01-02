@@ -3,6 +3,7 @@
 
 #include "common/assert.h"
 #include "common/profiler.h"
+#include "common/cachedGetenv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/syncToggle.h"
@@ -26,6 +27,18 @@ constexpr std::array DescriptorPoolSizes = {
     vk::DescriptorPoolSize {vk::DescriptorType::eStorageImage, 8192},
     vk::DescriptorPoolSize {vk::DescriptorType::eSampler, 8192},
 };
+
+// w281 (KYTY_DESC_POOL_SCALE, default 8): the recycled pools hold that many times more. A frame of a fast camera turn binds ~2,000 sets
+// of ~40 buffers, more than one pool held: every frame switched pools, which forgets the sets noted for reuse, and allocated all
+// of its sets again. A pool of several frames' sets is switched once and then lives on reuse.
+uint32_t PoolScale() {
+	static const uint32_t scale = [] {
+		const char* value = KYTY_ENV("KYTY_DESC_POOL_SCALE");
+		const auto  n     = value != nullptr ? std::strtoul(value, nullptr, 10) : 8ul;
+		return static_cast<uint32_t>(std::clamp(n, 1ul, 32ul));
+	}();
+	return scale;
+}
 
 } // namespace
 
@@ -177,10 +190,16 @@ bool DescriptorHeap::Allocate(vk::DescriptorSetLayout layout, Batch& batch) {
 }
 
 void DescriptorHeap::CreateDescriptorPool() {
+	auto sizes = DescriptorPoolSizes;
+	for (auto& size: sizes) size.descriptorCount *= PoolScale();
 	vk::DescriptorPoolCreateInfo create {};
-	create.maxSets       = DescriptorHeapCount;
-	create.poolSizeCount = static_cast<uint32_t>(DescriptorPoolSizes.size());
-	create.pPoolSizes    = DescriptorPoolSizes.data();
+	create.maxSets       = DescriptorHeapCount * PoolScale();
+	create.poolSizeCount = static_cast<uint32_t>(sizes.size());
+	create.pPoolSizes    = sizes.data();
+	static uint32_t made = 0;
+	if (++made <= 64) {
+		std::fprintf(stderr, "[desc-pool] pool %u made, %u sets\n", made, create.maxSets);
+	}
 	EXIT_IF(m_graphics.device.createDescriptorPool(&create, nullptr, &m_current_pool) !=
 	        vk::Result::eSuccess);
 }

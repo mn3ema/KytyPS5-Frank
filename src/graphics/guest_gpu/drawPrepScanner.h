@@ -46,6 +46,9 @@ private:
 		std::unique_ptr<CommandProcessor> cp;
 		std::unique_ptr<HW::Context>      saved_ctx; // the context-state push
 		bool                              tainted = false;
+		// w285: a register list was taken without the proof that it is clean (w282/w283): the draws behind it are prepared, its
+		// dispatches are not, as before.
+		bool                              guessed = false;
 		bool                              pushed  = false;
 	};
 	QueueState& State(uint32_t queue);

@@ -43,6 +43,11 @@ bool InUnwind() noexcept {
 	return t_in_unwind;
 }
 
+bool ReadOwnMemory(uint64_t address, void* data, size_t size) noexcept {
+	SIZE_T done = 0;
+	return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address), data, size, &done) != FALSE && done == size;
+}
+
 namespace {
 
 const auto g_process_start = std::chrono::steady_clock::now();

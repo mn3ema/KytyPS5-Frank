@@ -2461,6 +2461,7 @@ private:
 	void Run() {
 		KYTY_PROFILER_THREAD("ShaderTranslator");
 		Libs::Graphics::HeapOwnThread(); // w258
+		bool on_efficiency = false;
 		for (;;) {
 			std::shared_ptr<TranslationJob> job;
 			{
@@ -2481,6 +2482,10 @@ private:
 				}
 				job = std::move(m_queue.front());
 				m_queue.pop_front();
+			}
+			if (const bool background = job->work || job->rt_async; background != on_efficiency) { // w276
+				on_efficiency = background;
+				Common::UseEfficiencyCores(background);
 			}
 			if (job->work) {
 				auto work = std::move(job->work); // (its captures may hold the job)
@@ -9269,6 +9274,9 @@ bool PipelineCache::DrawPrepGraphics(
 	if (!DrawPrep::IsGoodPair(DrawPrepVertexIdentity(vertex_regs),
 	                          pixel_active ? pixel_regs.ps_regs.data_addr : 0u)) {
 		DrawPrep::Add(DrawPrep::Counter::SkipUnknownPair);
+		DrawPrep::NoteUnknownPair(DrawPrepVertexIdentity(vertex_regs), pixel_active ? pixel_regs.ps_regs.data_addr : 0u,
+		                          ShaderDeclaredHash(vertex_regs.es_regs.data_addr != 0 ? vertex_regs.es_regs.data_addr : vertex_regs.gs_regs.data_addr),
+		                          pixel_active && pixel_regs.ps_regs.data_addr != 0 ? ShaderDeclaredHash(pixel_regs.ps_regs.data_addr) : 0u);
 		// A pair the GPU thread has not drawn yet, seen here before it gets to the draw: the stage
 		// libraries of its shaders are made on the prefetch workers meanwhile (once per shader),
 		// so the draw's pipeline finds them and only links.

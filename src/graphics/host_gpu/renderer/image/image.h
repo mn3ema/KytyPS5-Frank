@@ -56,6 +56,8 @@ struct ImageBinding {
 class Image final {
 public:
 	Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& info);
+	// w275: a texture the game streamed out and in again: the host image of `gone` with its levels and views, nothing to load.
+	Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& info, Image& gone);
 	~Image();
 	KYTY_CLASS_NO_COPY(Image);
 
@@ -182,6 +184,14 @@ public:
 	uint8_t          latest_reach_level = 0xff;
 	// v438zr (KYTY_TEX_SPARSE): set when the host image is sparse; which levels have memory.
 	SparseImageState sparse;
+	// w270: the guest has unmapped memory of the levels finer than this one; the host image still has what they held.
+	// A view that reaches one of them again makes the image load again (TextureCache::FindTexture).
+	uint8_t          lost_levels = 0;
+	// w275: what its last upload held (TextureCache::NoteContent): 0 = not known. Level `content_first` is the finest it loaded.
+	uint8_t          watch_later    = 0; // w276: 1 = its pages will be watched later (TextureCache::WatchLater), 2 = now
+	uint64_t         content_key    = 0;
+	uint64_t         content_detail = 0;
+	uint8_t          content_first  = 0;
 	// Gives memory to the levels from `first` on that have none. True when levels were added;
 	// with `upload_again` the image is then uploaded again from guest memory (the new levels are
 	// empty). Nothing to do for an image that is not sparse.

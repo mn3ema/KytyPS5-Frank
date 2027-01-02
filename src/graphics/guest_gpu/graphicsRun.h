@@ -166,6 +166,8 @@ private:
 	struct LateLabels {
 		uint64_t               tick = 0;
 		std::vector<LateLabel> labels;
+		uint64_t               protect = 0; // w279: the page protections and upload reads queued before its last label:
+		uint64_t               uploads = 0; // done before the game sees any of them
 	};
 	std::deque<LateLabels> m_late_labels;
 	std::vector<LateLabel> m_late_spare;

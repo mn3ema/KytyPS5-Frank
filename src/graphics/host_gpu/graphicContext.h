@@ -207,7 +207,20 @@ struct GraphicContext {
 	// with the memory bound. KYTY_TEX_SPARSE_WAIT=1: wait at the bind, as v438zr did.
 	void               WaitSparseBinds();
 	std::mutex             sparse_fence_mutex;
-	std::vector<vk::Fence> sparse_fences;
+	// w271: the binds asked for and not given to the queue yet: WaitSparseBinds gives them in one call, and waits.
+	struct SparseBindAsked {
+		vk::Image                                  image = nullptr;
+		std::vector<vk::SparseImageMemoryBind>     levels;
+		vk::SparseMemoryBind                       tail {};
+		bool                                       with_tail = false;
+	};
+	std::vector<SparseBindAsked> sparse_asked; // under sparse_fence_mutex
+	uint64_t                     sparse_serial = 0; // of the last one asked for, under sparse_fence_mutex
+	std::mutex                   sparse_flush_mutex; // held while they are bound: who submits next waits too
+	std::atomic<uint64_t>        sparse_done {0}; // all up to this one are bound
+	// w271: views, image and memory destroyed on a thread of their own; the GPU is done with all of them.
+	void DeleteSparseImageLater(VulkanImage& image, SparseImageState& state, std::vector<vk::ImageView>&& views);
+	static void DrainSparseDeletes();
 	// The sparse features are enabled on the device (set at device creation).
 	bool sparse_images = false;
 	// v438zo [vma-frag]: per memory type, the blocks, what is allocated in them and the free space
@@ -287,6 +300,7 @@ struct SparseImageState {
 	uint32_t                   memory_type_bits = 0;
 	uint64_t                   bound_bytes = 0;
 	uint32_t                   binds       = 0;
+	uint64_t                   last_bind   = 0; // w271: GraphicContext::sparse_serial of its newest bind
 	std::vector<VmaAllocation> allocations;
 };
 

@@ -53,6 +53,40 @@ namespace Libs::Graphics::SyncToggle {
 // w163 (KYTY_FRAMES_AHEAD_RT, sync.cpp): the tick of the last ray trace recorded, and how many there were.
 inline std::atomic<uint64_t> g_rt_trace_tick {0};
 inline std::atomic<uint64_t> g_rt_traces {0};
+// w268 (Mac, 01-01: the GPU hung in the same cutscene 4 times of 4, never with the labels at completion): the game's
+// compute queue builds and walks linked lists in memory the game writes itself (13 dispatches a frame); written again
+// too early, a list had a cycle and the walk never ended. The tick of the last submission of a compute queue:
+// labels and the flip wait for it too. KYTY_LABELS_ASYNC=0: for the ray trace alone, as in w262.
+// w269: waiting for every compute submission cost 5 ms a frame (40.5 -> 35.5 fps in that cutscene): now for the
+// submission with the list builders and walkers alone (1). w273: that hung again, so the default is 2, all of them, as in w268.
+inline std::atomic<uint64_t> g_async_tick {0};
+inline int LabelsAsync() {
+	static const int mode = [] {
+		const char* value = KYTY_ENV("KYTY_LABELS_ASYNC");
+		return value != nullptr && value[0] >= '0' && value[0] <= '2' ? value[0] - '0' : 2;
+	}();
+	return mode;
+}
+// Each dispatch recorded (NoteTickWork): the chain's shaders, in their order.
+inline void NoteListShader(uint64_t shader_hash, uint64_t tick) {
+	static constexpr std::array<uint64_t, 13> chain {
+	    0x45d596b956684928ull, 0xd5ce21b1e5553172ull, 0x18cee445972cd5deull, 0x380b6ffba703cef1ull, 0x24a4b4078153d45full,
+	    0x48ba2226632e8209ull, 0x1ca15ea9516b599eull, 0xa27bb60b3a21db3cull, 0xd9f329a98753dc74ull, 0x7daa4f50a3754d39ull,
+	    0x4e71522e8bee1279ull, 0x7e7bc09f4cadad5dull, 0xc6f8be7be2fe2b58ull};
+	if (LabelsAsync() != 1) return;
+	for (const auto hash: chain) {
+		if (hash == shader_hash) {
+			g_async_tick.store(tick, std::memory_order_relaxed);
+			return;
+		}
+	}
+}
+inline uint64_t LastGuestReadTick() {
+	static const bool with_async = LabelsAsync() != 0;
+	const auto rt    = g_rt_trace_tick.load(std::memory_order_relaxed);
+	const auto async = with_async ? g_async_tick.load(std::memory_order_relaxed) : uint64_t {0};
+	return rt > async ? rt : async;
+}
 
 inline uint32_t PeriodSeconds() {
 	static const uint32_t period = [] {

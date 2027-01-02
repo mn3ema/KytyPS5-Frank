@@ -84,6 +84,25 @@ uint64_t UploadWorkerPushed();
 void     WaitUploadWorker(uint64_t upto);
 // Before the command processor writes guest memory itself: upload reads queued before must not
 // see the bytes it writes (they belong to work recorded earlier).
+bool UploadWorkerIdle();
+// w279 (KYTY_LABEL_SETTLE_LATE, default on; KYTY_AB=labelsettle: in the on windows): the page protections and upload reads a label
+// has to come after are waited for when it is given to the game, not when it is recorded (the GPU-command thread stood still
+// for them at ~1,900 labels a frame).
+static bool LabelsSettleLate() {
+	static const bool on = [] {
+		const char* value = KYTY_ENV("KYTY_LABEL_SETTLE_LATE");
+		return value == nullptr || value[0] != '0';
+	}();
+	static const bool ab = SyncToggle::AbNamed("labelsettle");
+	return on && (!ab || SyncToggle::State().load(std::memory_order_relaxed));
+}
+struct SignalLaterScope {
+	explicit SignalLaterScope(bool later): before(std::exchange(t_signal_later, later)) {}
+	~SignalLaterScope() { t_signal_later = before; }
+	SignalLaterScope(const SignalLaterScope&)            = delete;
+	SignalLaterScope& operator=(const SignalLaterScope&) = delete;
+	bool before;
+};
 static void SettleUploadReads() {
 	const CpuCost::Phase cpu_phase_("SettleUploadReads");
 	DrainProtectionHelper(ProtectDrainReason::GuestWrite);
@@ -599,6 +618,7 @@ bool GuestGpu::TrySendCommand(Common::UniqueFunction<void>&& command) {
 }
 
 namespace {
+static thread_local uint32_t g_stat_queue = 0; // (w268: moved up)
 std::atomic<bool> g_labels_deferred {false};
 } // namespace
 
@@ -668,14 +688,19 @@ void GuestGpu::DeferLabelWrite(uint64_t address, uint64_t value, uint32_t size, 
 	}();
 	static bool after_rt = false;
 	auto&       scheduler = m_renderer.GetCommandScheduler();
+	if (g_stat_queue != 0 && SyncToggle::LabelsAsync() == 2) {
+		SyncToggle::g_async_tick.store(scheduler.CurrentTick(), std::memory_order_relaxed); // w268
+	}
 	if (m_pending_labels.empty()) { // labels reach the game in their order: the way changes only with none on its way
 		after_rt = ab_rt ? SyncToggle::State().load(std::memory_order_relaxed) : with_rt;
 	}
 	if (ab_rt || with_rt) {
 		static uint64_t at_once = 0, traced = 0, full = 0, behind = 0;
 		static auto     told = std::chrono::steady_clock::now();
-		const auto      tick = SyncToggle::g_rt_trace_tick.load(std::memory_order_relaxed);
+		const auto      tick = SyncToggle::LastGuestReadTick();
 		const bool      now  = after_rt && m_pending_labels.empty() && interrupt_event_id < 0 && (tick == 0 || scheduler.IsFree(tick));
+		// w286: always at once then, after the wait below. w279 deferred it while uploads were on their way: while a level loads that is
+		// most of the time, and a WRITE_DATA that a following dispatch reads from guest memory had not been written yet.
 		(now ? at_once : after_rt ? traced : full)++;
 		if (after_rt) {
 			behind += scheduler.CurrentTick() - tick;
@@ -687,7 +712,7 @@ void GuestGpu::DeferLabelWrite(uint64_t address, uint64_t value, uint32_t size, 
 			at_once = traced = full = behind = 0;
 			told = time;
 		}
-		if (after_rt) {
+		if (now && after_rt) { // w278: a label that waits for its submission waits for the submission's reads with it
 			SettleUploadReads();
 		}
 		if (now) {
@@ -700,13 +725,16 @@ void GuestGpu::DeferLabelWrite(uint64_t address, uint64_t value, uint32_t size, 
 	const auto sequence        = ++m_label_sequence;
 	m_pending_labels[address] = {value, size, sequence};
 	if (after_rt) { // w264
-		const auto tick = SyncToggle::g_rt_trace_tick.load(std::memory_order_relaxed);
+		const auto tick    = SyncToggle::LastGuestReadTick();
+		const auto protect = ProtectionIssued(), uploads = UploadWorkerPushed();
 		if (!m_late_labels.empty() && m_late_labels.back().tick == tick) {
+			m_late_labels.back().protect = protect;
+			m_late_labels.back().uploads = uploads;
 			m_late_labels.back().labels.push_back({address, value, sequence, size, interrupt_event_id, interrupt_context_id});
 			return;
 		}
 		m_late_spare.clear();
-		m_late_labels.push_back({tick, std::move(m_late_spare)});
+		m_late_labels.push_back({tick, std::move(m_late_spare), protect, uploads});
 		m_late_spare = {};
 		m_late_labels.back().labels.push_back({address, value, sequence, size, interrupt_event_id, interrupt_context_id});
 		scheduler.DeferLabelOperation([this] { (void)TrySendCommand([this] { DeliverLateLabels(); }); }, tick);
@@ -740,7 +768,12 @@ void GuestGpu::DeliverLateLabels() {
 	EXIT_IF(!IsGpuThread() || m_late_labels.empty());
 	auto batch = std::move(m_late_labels.front());
 	m_late_labels.pop_front();
-	DrainProtectionHelper(ProtectDrainReason::GuestWrite);
+	if (batch.protect != 0) {
+		WaitProtection(batch.protect);
+	}
+	if (batch.uploads != 0) {
+		WaitUploadWorker(batch.uploads);
+	}
 	for (const auto& label: batch.labels) {
 		std::memcpy(reinterpret_cast<void*>(label.address), &label.value, label.size);
 		if (const auto pending = m_pending_labels.find(label.address);
@@ -1045,6 +1078,7 @@ void CommandProcessor::WriteConstRam(uint32_t offset, const uint32_t* src, uint3
 }
 
 void CommandProcessor::DumpConstRam(uint32_t* dst, uint32_t offset, uint32_t dw_num) {
+	SettleUploadReads(); // w284
 	memcpy(dst, m_const_ram + offset / 4, static_cast<size_t>(dw_num) * 4);
 }
 
@@ -1063,7 +1097,6 @@ bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t f
 	return false;
 }
 
-static thread_local uint32_t g_stat_queue = 0;
 // KYTY_QUEUE_STATS=1 (stage 1 of an async-compute thread): per guest queue, the GPU thread's
 // processing time, its dispatches' time split into program lookup (no cache bindings) and the
 // rest, and its label waits split by which queue last wrote the label ([queue-stats], 5 s).
@@ -1389,7 +1422,10 @@ void CommandProcessor::WriteData(uint32_t* dst, const uint32_t* src, uint32_t dw
 	QueueStatsNoteLabelWrite(reinterpret_cast<uint64_t>(write_one_address ? dst : dst + dw_num - 1));
 	LibKernel::GuestWait::NoteEvent(LibKernel::GuestWait::Event::Label); // written just below
 	g_bda_resync_seq.fetch_add(1, std::memory_order_relaxed);
-	SettleUploadReads();
+	const bool settle_late = LabelsSettleLate(); // w280: a write given to the game later (DeferLabelWrite) waits there
+	if (!settle_late) {
+		SettleUploadReads();
+	}
 	if (CpWriteTraced(reinterpret_cast<uint64_t>(dst), static_cast<uint64_t>(dw_num) * 4u)) {
 		std::fprintf(stderr, "[cp-writers] WRITE_DATA dst=0x%012" PRIx64 " dwords=%u first=%08x one_addr=%d\n",
 		             reinterpret_cast<uint64_t>(dst), dw_num, src[0], write_one_address ? 1 : 0);
@@ -1411,6 +1447,9 @@ void CommandProcessor::WriteData(uint32_t* dst, const uint32_t* src, uint32_t dw
 
 	// Labels often share a page with bytes the GPU wrote. A plain write then faults and downloads
 	// the page, draining the GPU; WriteClean writes both copies instead.
+	if (settle_late) {
+		SettleUploadReads();
+	}
 	const CpuCost::Phase write_phase_("WriteData::Write");
 	auto& cache = m_renderer.GetBufferCache();
 	if (write_one_address) {
@@ -2191,6 +2230,9 @@ void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 		{
 			const CpuCost::Phase process_phase_("Thread::Process");
 			complete = gpu->Process(submission);
+		}
+		if (g_stat_queue != 0 && SyncToggle::LabelsAsync() == 2) { // w268
+			SyncToggle::g_async_tick.store(gpu->m_renderer.GetCommandScheduler().CurrentTick(), std::memory_order_relaxed);
 		}
 		{
 			const auto ns = process_timed
@@ -4524,6 +4566,8 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
                                         void* dst_gpu_addr, T value, uint32_t interrupt_selector,
                                         uint32_t interrupt_context_id) {
 	static_assert(sizeof(T) == sizeof(uint32_t) || sizeof(T) == sizeof(uint64_t));
+	const SignalLaterScope signal_later(LabelsSettleLate() && GuestGpu::LabelsAtCompletion() &&
+	                                    (interrupt_selector == 0x00 || interrupt_selector == 0x03)); // w279
 	DrainProtectionHelper(ProtectDrainReason::GuestSignal);
 	SliceDiag::CutSignal(); // v488
 	BookStats::CutSignal(); // v500
@@ -4852,7 +4896,9 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 		DrawPipe::QueueEvent(*this, event_type, event_index);
 		return;
 	}
-	DrainProtectionHelper(ProtectDrainReason::GuestSignal);
+	if (!DrawPipe::DeferrableEvent(event_type) || !LabelsSettleLate()) { // w279: a barrier tells the game nothing
+		DrainProtectionHelper(ProtectDrainReason::GuestSignal);
+	}
 	if (GraphicsRunDebugDumpEnabled()) {
 		LOGF("CommandProcessor::TriggerEvent()\n"
 		     "\t event_type  = 0x%08" PRIx32 "\n"

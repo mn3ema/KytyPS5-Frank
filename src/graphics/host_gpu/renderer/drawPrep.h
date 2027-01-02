@@ -169,6 +169,12 @@ void LogCountersIfDue();
 // prepares only such pairs (it never meets a shader state the draw path has not handled).
 void NoteGoodPair(uint64_t vs_addr, uint64_t ps_addr);
 [[nodiscard]] bool IsGoodPair(uint64_t vs_addr, uint64_t ps_addr);
+// w282 (KYTY_PREP_LOOSE, default on; KYTY_AB=preploose: in the on windows): the scanner also prepares a pair not drawn yet when both
+// shaders have been drawn with others, and goes on with the plain bytes of a register list it cannot prove clean (what it
+// prepares is a guess: the GPU thread compares the inputs and every byte read before it uses it).
+[[nodiscard]] bool Loose();
+// w282, with KYTY_DRAWPREP_STATS=1: the pairs the scanner skips, by shader, every 10 s.
+void NoteUnknownPair(uint64_t vs_addr, uint64_t ps_addr, uint64_t vs_hash, uint64_t ps_hash);
 
 } // namespace Libs::Graphics::DrawPrep
 

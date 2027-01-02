@@ -35,6 +35,9 @@ namespace Libs::Graphics {
 // KYTY_UPLOAD_WORKER: the number of upload reads queued so far (0 when off), and a wait until the
 // reads before that number are done (bufferCache.cpp).
 [[nodiscard]] uint64_t UploadWorkerPushed();
+// w284, GPU-command thread, before it writes [address, address + size) of guest memory itself: upload reads of those bytes queued
+// before are done (they belong to work recorded earlier and must not see the new bytes).
+void                   SettleUploadReadsOf(uint64_t address, uint64_t size);
 void                   WaitUploadWorker(uint64_t upto);
 
 // v445o (KYTY_SYNC_STATS_LOCAL): adds the calling thread's per-sync [floor] counts to the shared

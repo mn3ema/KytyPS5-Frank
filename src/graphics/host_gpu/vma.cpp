@@ -9,6 +9,9 @@
 #endif
 
 #define VMA_IMPLEMENTATION
+#include <vector>
+#include <thread>
+#include <condition_variable>
 #include <vk_mem_alloc.h>
 
 #if defined(__clang__)
@@ -265,6 +268,7 @@ void GraphicContext::DestroyAllocator() {
 			pool = VK_NULL_HANDLE;
 		}
 	}
+	DrainSparseDeletes(); // w271
 	vmaDestroyAllocator(allocator);
 	allocator = nullptr;
 }
@@ -1055,47 +1059,20 @@ bool GraphicContext::BindSparseLevels(VulkanImage& image, SparseImageState& stat
 		tail.size           = state.tail_size;
 		ok                  = allocate(state.tail_size, tail.memory, tail.memoryOffset);
 	}
-	vk::Fence fence = nullptr;
 	if (ok) {
-		vk::SparseImageMemoryBindInfo image_bind {};
-		image_bind.image     = image.image;
-		image_bind.bindCount = static_cast<uint32_t>(binds.size());
-		image_bind.pBinds    = binds.data();
-		vk::SparseImageOpaqueMemoryBindInfo opaque_bind {};
-		opaque_bind.image     = image.image;
-		opaque_bind.bindCount = 1;
-		opaque_bind.pBinds    = &tail;
-		vk::BindSparseInfo bind_info {};
-		bind_info.imageBindCount       = binds.empty() ? 0u : 1u;
-		bind_info.pImageBinds          = &image_bind;
-		bind_info.imageOpaqueBindCount = with_tail ? 1u : 0u;
-		bind_info.pImageOpaqueBinds    = &opaque_bind;
-		const vk::FenceCreateInfo fence_info {};
-		ok = device.createFence(&fence_info, nullptr, &fence) == vk::Result::eSuccess;
-		if (ok) {
-			// The same queue as the submits, under its mutex; the caller goes on only when the
-			// device has bound the memory, so every command recorded after this sees it bound.
-			vk::Result result;
-			{
-				Common::LockGuard lock(queue_mutex);
-				result = queue.bindSparse(1, &bind_info, fence);
-			}
-			static const bool wait_here = [] {
-				const char* value = KYTY_ENV("KYTY_TEX_SPARSE_WAIT");
-				return value != nullptr && value[0] == '1';
-			}();
-			ok = result == vk::Result::eSuccess;
-			if (ok && !wait_here) {
-				std::scoped_lock lock(sparse_fence_mutex);
-				sparse_fences.push_back(fence);
-				fence = nullptr; // WaitSparseBinds waits for it and destroys it
-			} else if (ok) {
-				ok = device.waitForFences(1, &fence, VK_TRUE, UINT64_C(10'000'000'000)) == vk::Result::eSuccess;
-			}
+		// The caller records on; the memory is bound before any later submission (WaitSparseBinds).
+		{
+			std::scoped_lock lock(sparse_fence_mutex);
+			sparse_asked.push_back({image.image, std::move(binds), tail, with_tail});
+			state.last_bind = ++sparse_serial;
 		}
-	}
-	if (fence) {
-		device.destroyFence(fence, nullptr);
+		static const bool batch = [] {
+			const char* value = KYTY_ENV("KYTY_SPARSE_BATCH");
+			return value == nullptr || value[0] != '0';
+		}();
+		if (!batch) {
+			WaitSparseBinds();
+		}
 	}
 	if (!ok) {
 		for (const auto allocation: made) {
@@ -1112,13 +1089,60 @@ bool GraphicContext::BindSparseLevels(VulkanImage& image, SparseImageState& stat
 }
 
 void GraphicContext::WaitSparseBinds() {
-	std::vector<vk::Fence> fences;
+	std::scoped_lock             flush(sparse_flush_mutex);
+	std::vector<SparseBindAsked> asked;
+	uint64_t                     serial = 0;
 	{
 		std::scoped_lock lock(sparse_fence_mutex);
-		if (sparse_fences.empty()) {
+		if (sparse_asked.empty()) {
 			return;
 		}
-		fences.swap(sparse_fences);
+		asked.swap(sparse_asked);
+		serial = sparse_serial;
+	}
+	std::vector<vk::Fence>                           fences(1);
+	std::vector<vk::SparseImageMemoryBindInfo>       image_binds;
+	std::vector<vk::SparseImageOpaqueMemoryBindInfo> opaque_binds;
+	image_binds.reserve(asked.size());
+	opaque_binds.reserve(asked.size());
+	for (const auto& one: asked) {
+		if (!one.levels.empty()) {
+			vk::SparseImageMemoryBindInfo bind {};
+			bind.image     = one.image;
+			bind.bindCount = static_cast<uint32_t>(one.levels.size());
+			bind.pBinds    = one.levels.data();
+			image_binds.push_back(bind);
+		}
+		if (one.with_tail) {
+			vk::SparseImageOpaqueMemoryBindInfo bind {};
+			bind.image     = one.image;
+			bind.bindCount = 1;
+			bind.pBinds    = &one.tail;
+			opaque_binds.push_back(bind);
+		}
+	}
+	vk::BindSparseInfo bind_info {};
+	bind_info.imageBindCount       = static_cast<uint32_t>(image_binds.size());
+	bind_info.pImageBinds          = image_binds.data();
+	bind_info.imageOpaqueBindCount = static_cast<uint32_t>(opaque_binds.size());
+	bind_info.pImageOpaqueBinds    = opaque_binds.data();
+	const vk::FenceCreateInfo fence_info {};
+	if (device.createFence(&fence_info, nullptr, &fences[0]) != vk::Result::eSuccess) {
+		EXIT("sparse texture memory: no fence\n");
+	}
+	{
+		// The same queue as the submits, under its mutex.
+		vk::Result bound;
+		{
+			Common::LockGuard lock(queue_mutex);
+			bound = queue.bindSparse(1, &bind_info, fences[0]);
+		}
+		if (bound != vk::Result::eSuccess) {
+			if (bound == vk::Result::eErrorDeviceLost) {
+				DumpDeviceLossDiagnostics(*this);
+			}
+			EXIT("sparse texture memory could not be bound: %s (%zu images)\n", vk::to_string(bound).c_str(), asked.size());
+		}
 	}
 	// A bind waits behind the queue's work, so a GPU hang ends here as often as in a tick's wait
 	// (MasterSemaphore::Wait). v443e: as there, the hang is reported after 5 s ([gpu-hang]), and the
@@ -1141,18 +1165,105 @@ void GraphicContext::WaitSparseBinds() {
 	for (const auto fence: fences) {
 		device.destroyFence(fence, nullptr);
 	}
+	sparse_done.store(serial, std::memory_order_release);
 }
 
-void GraphicContext::DeleteSparseImage(VulkanImage& image, SparseImageState& state) {
+namespace {
+// w271: what the GPU no longer uses, destroyed beside the GPU-command thread.
+class SparseDeleter {
+public:
+	struct Job {
+		vk::Device                 device;
+		VmaAllocator               allocator = nullptr;
+		vk::Image                  image;
+		std::vector<vk::ImageView> views;
+		std::vector<VmaAllocation> allocations;
+	};
+	static SparseDeleter& Get() {
+		static auto* deleter = new SparseDeleter;
+		return *deleter;
+	}
+	void Add(Job&& job) {
+		{
+			std::scoped_lock lock(m_mutex);
+			m_jobs.push_back(std::move(job));
+		}
+		m_work.notify_one();
+	}
+	void Drain() {
+		std::unique_lock lock(m_mutex);
+		m_idle.wait(lock, [this] { return m_jobs.empty() && !m_busy; });
+	}
+	static void Destroy(Job& job) {
+		for (const auto view: job.views) {
+			if (view) {
+				job.device.destroyImageView(view, nullptr);
+			}
+		}
+		job.device.destroyImage(job.image, nullptr);
+		for (const auto allocation: job.allocations) {
+			vmaFreeMemory(job.allocator, allocation);
+		}
+	}
+
+private:
+	SparseDeleter() {
+		std::thread([this] {
+			for (;;) {
+				std::vector<Job> jobs;
+				{
+					std::unique_lock lock(m_mutex);
+					m_busy = false;
+					if (m_jobs.empty()) {
+						m_idle.notify_all();
+					}
+					m_work.wait(lock, [this] { return !m_jobs.empty(); });
+					jobs.swap(m_jobs);
+					m_busy = true;
+				}
+				for (auto& job: jobs) {
+					Destroy(job);
+				}
+			}
+		}).detach();
+	}
+	std::mutex              m_mutex;
+	std::condition_variable m_work, m_idle;
+	std::vector<Job>        m_jobs;
+	bool                    m_busy = false;
+};
+std::atomic<bool> g_sparse_deleter_used {false};
+} // namespace
+
+void GraphicContext::DrainSparseDeletes() {
+	if (g_sparse_deleter_used.load()) {
+		SparseDeleter::Get().Drain();
+	}
+}
+
+void GraphicContext::DeleteSparseImageLater(VulkanImage& image, SparseImageState& state, std::vector<vk::ImageView>&& views) {
 	EXIT_IF(allocator == nullptr || !state.sparse || image.image == nullptr);
-	WaitSparseBinds(); // no bind of this image may still be on its way
+	if (state.last_bind > sparse_done.load(std::memory_order_acquire)) {
+		WaitSparseBinds();
+	}
 	FaultMapNoteSparseImage(static_cast<VkImage>(image.image), false);
-	device.destroyImage(image.image, nullptr);
-	for (const auto allocation: state.allocations) {
-		vmaFreeMemory(allocator, allocation);
+	SparseDeleter::Job job {device, allocator, image.image, std::move(views), std::move(state.allocations)};
+	static const bool worker = [] {
+		const char* value = KYTY_ENV("KYTY_FREE_TEX_WORKER");
+		return value == nullptr || value[0] != '0';
+	}();
+	if (worker) {
+		g_sparse_deleter_used.store(true);
+		SparseDeleter::Get().Add(std::move(job));
+	} else {
+		SparseDeleter::Destroy(job);
 	}
 	image.image = nullptr;
 	state       = {};
+}
+
+void GraphicContext::DeleteSparseImage(VulkanImage& image, SparseImageState& state) {
+	DeleteSparseImageLater(image, state, {});
 }
 
 std::string GraphicContext::DescribeFragmentation() const {

@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_TEXTURECACHE_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_TEXTURECACHE_H_
 
+#include <deque>
 #include <chrono>
 #include "common/abi.h"
 #include "common/common.h"
@@ -67,6 +68,9 @@ public:
 	[[nodiscard]] ImageId       FindImage(ImageDesc& desc, bool exact_format = false,
 	                                      const ImagePeek::Token* plan_token = nullptr, ImageId plan_id = {});
 	void                        UpdateImage(ImageId id);
+	void                        WatchDueImages() { // w276
+		if (!m_watch_later.empty()) WatchLater();
+	}
 	[[nodiscard]] ImageId       FindImageFromRange(uint64_t address, uint64_t size,
 	                                               bool ensure_valid = true);
 	[[nodiscard]] vk::ImageView FindTexture(ImageId id, const ImageDesc& desc);
@@ -290,6 +294,27 @@ private:
 	BuildTextureTransfer(const Image& image, BindingType binding, TransferDirection direction) const;
 	[[nodiscard]] ImageDownload BuildDownload(const Image& image) const;
 	void UploadImage(Image& image, Buffer& source, uint64_t source_offset);
+	// w275: textures the game dropped, kept a while: turning the camera, it streams the same ones out and in again.
+	static bool            GhostsEnabled();
+	[[nodiscard]] static bool ContentKey(const ImageInfo& info, uint64_t& key);
+	[[nodiscard]] static uint64_t ContentDetail(const ImageInfo& info, uint32_t level); // 0: not all of it is mapped
+	void                   NoteContent(Image& image, uint32_t first);
+	[[nodiscard]] bool     KeepGhost(ImageId id);
+	[[nodiscard]] ImageId  TakeGhost(const ImageInfo& info);
+	void                   DropOldestGhost();
+	std::unordered_multimap<uint64_t, ImageId>     m_ghosts; // by content key
+	std::deque<std::pair<uint64_t, ImageId>>       m_ghost_order;
+	uint64_t                                       m_ghost_bytes = 0;
+	uint64_t m_ghost_kept = 0, m_ghost_back = 0, m_ghost_miss = 0, m_ghost_gone = 0;
+	// w276: most textures streamed in while the camera turns are gone within a second; watching their pages for writes and
+	// giving them up again costs a system call each. One that is still there after 30 frames is watched, and loaded once more
+	// (what the game wrote in between). KYTY_WATCH_LATER=0: watched at once.
+	void WatchLater();
+	std::deque<std::pair<uint64_t, ImageId>> m_watch_later; // frame, image
+	std::vector<ImageId> m_release_again;              // w272, GPU thread: dropped images a visible bindless slot still holds
+	uint64_t             m_release_again_frame = 0;
+	[[nodiscard]] bool UploadBoundLevels(Image& image);                            // w270
+	[[nodiscard]] bool KeepOnUnmap(ImageId id, uint64_t address, uint64_t size);   // w270
 	void DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
 	                       uint64_t destination_size, ImageDownload transfer);
 	void DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset);

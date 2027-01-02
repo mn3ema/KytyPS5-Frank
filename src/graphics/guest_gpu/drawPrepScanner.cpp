@@ -1,6 +1,7 @@
 #include "graphics/guest_gpu/drawPrepScanner.h"
 
 #include "common/profiler.h"
+#include "common/sampler.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/hardwareContext.h"
@@ -12,7 +13,10 @@
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 
+#include "common/cachedGetenv.h"
+
 #include <algorithm>
+#include <cstdio>
 #include <array>
 #include <vector>
 
@@ -97,6 +101,7 @@ void DrawPrepScanner::Run() {
 			m_state->cp->Reset();
 			m_state->pushed  = false;
 			m_state->tainted = false;
+			m_state->guessed = false;
 		} else {
 			Scan(item);
 		}
@@ -160,7 +165,24 @@ bool DrawPrepScanner::ApplyRegisterIndirect(uint32_t header, const uint32_t* bod
 	pairs.resize(static_cast<size_t>(count) * 2u);
 	if (!LibKernel::Memory::TryReadGpuCleanBacking(address, pairs.data(),
 	                                               pairs.size() * sizeof(uint32_t))) {
-		return false;
+		static const bool log = [] { // w282
+			const char* value = KYTY_ENV("KYTY_DRAWPREP_STATS");
+			return value != nullptr && value[0] == '1';
+		}();
+		// w283: register lists of the game's own image (0x9...: its shaders' headers) are no part of the address space with a
+		// backing; a submission with one of them (the first draw of a material) lost every preparation behind it.
+		const bool read = (log || DrawPrep::Loose()) &&
+		                  (LibKernel::Memory::TryReadBacking(address, pairs.data(), pairs.size() * sizeof(uint32_t)) ||
+		                   Common::Sampler::ReadOwnMemory(address, pairs.data(), pairs.size() * sizeof(uint32_t)));
+		if (static uint32_t told = 0; log && told < 400 && (told++ % 10) == 0) {
+			std::fprintf(stderr, "[prep-taint] op %02x 0x%llx pairs %u: backing read %d, gpu-written %d\n", (header >> 8u) & 0xffu,
+			             (unsigned long long)address, count, read ? 1 : 0,
+			             LibKernel::Memory::IsGpuBufferWritten(address, pairs.size() * sizeof(uint32_t)) ? 1 : 0);
+		}
+		if (!read || !DrawPrep::Loose()) {
+			return false;
+		}
+		m_state->guessed = true;
 	}
 	const auto                    local = reinterpret_cast<uint64_t>(pairs.data());
 	const std::array<uint32_t, 4> copy {static_cast<uint32_t>(local), static_cast<uint32_t>(local >> 32u),
@@ -205,7 +227,7 @@ void DrawPrepScanner::ScanDraw(uint64_t seq, uint32_t ordinal, const uint32_t* p
 // A dispatch: the compute inputs RenderExecutor::DispatchDirect / DispatchIndirect build.
 void DrawPrepScanner::ScanDispatch(uint64_t seq, uint32_t ordinal, const uint32_t* packet,
                                    uint32_t opcode) {
-	if (m_state->tainted) {
+	if (m_state->tainted || m_state->guessed) {
 		DrawPrep::Add(DrawPrep::Counter::Tainted);
 		return;
 	}

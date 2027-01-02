@@ -12,6 +12,8 @@
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
 
+#include "common/assert.h"
+#include <immintrin.h>
 #include <algorithm>
 #include <chrono>
 #include <string>
@@ -206,10 +208,17 @@ private:
 	std::atomic_flag& m_lock;
 };
 
-void ValidateRange(uint64_t vaddr, uint64_t size) {
-	if (!GuestRange {vaddr, size}.Valid()) {
-		Fatal("invalid range vaddr=0x%016" PRIx64 ", size=0x%016" PRIx64, vaddr, size);
+bool RangeUsable(uint64_t vaddr, uint64_t size) {
+	if (GuestRange {vaddr, size}.Valid()) {
+		return true;
 	}
+	static std::atomic<uint32_t> told {0};
+	if (told.fetch_add(1, std::memory_order_relaxed) < 8u) {
+		std::fprintf(stderr, "[watch-range] outside guest memory, not watched: 0x%016" PRIx64 "+0x%" PRIx64 " from %s\n", vaddr, size,
+		             Common::HostBacktrace().c_str());
+		std::fflush(stderr);
+	}
+	return false;
 }
 
 std::atomic<uint64_t> g_stale_resolved {0}; // pages, for [page-protect]
@@ -327,7 +336,7 @@ void VerifyNoAccess(uint64_t vaddr, uint64_t size) {
 }
 thread_local const char* t_protect_kind = nullptr; // [page-protect]: the watcher change
 
-bool QueueProtection(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode) noexcept;
+bool QueueProtection(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode, uint64_t* queued_as = nullptr) noexcept;
 
 } // namespace
 
@@ -724,7 +733,9 @@ struct PageManager::Impl {
 		    t_protect_kind != nullptr &&
 		    (std::strcmp(t_protect_kind, "gpu-dirty") == 0 ||
 		     std::strcmp(t_protect_kind, "gpu-clean") == 0);
-		const bool queue_change = Profiler::t_gpu_thread && gpu_ownership_change && region != nullptr &&
+		const bool upload_change = !gpu_ownership_change && t_queue_upload_protect && Profiler::t_gpu_thread && // w278
+		                           t_protect_kind != nullptr && std::strcmp(t_protect_kind, "cpu-clean") == 0;
+		const bool queue_change = Profiler::t_gpu_thread && (gpu_ownership_change || upload_change) && region != nullptr &&
 		                          SyncToggle::ProtectHelperEnabled();
 		const bool queued_release = queue_change && std::strcmp(t_protect_kind, "gpu-clean") == 0 &&
 		                            mode != Common::VirtualMemory::Mode::NoAccess;
@@ -737,7 +748,7 @@ struct PageManager::Impl {
 		if (queued_release) {
 			region->helper_release.SetRange(first, last);
 		}
-		if (queue_change && QueueProtection(vaddr, size, mode)) {
+		if (queue_change && QueueProtection(vaddr, size, mode, upload_change ? &t_queued_upload_protect : nullptr)) {
 			return;
 		}
 		if (queued_release) {
@@ -1077,7 +1088,9 @@ struct PageManager::Impl {
 
 	template <bool track, bool is_read>
 	void UpdatePageWatchers(uint64_t vaddr, uint64_t size) {
-		ValidateRange(vaddr, size);
+		if (!RangeUsable(vaddr, size)) {
+			return; // w274
+		}
 		const auto begin = Common::AlignDown(vaddr, PAGE_SIZE);
 		const auto end   = Common::AlignUp(vaddr + size, PAGE_SIZE);
 		for (auto chunk_begin = begin; chunk_begin < end;) {
@@ -1134,10 +1147,28 @@ public:
 	}
 	KYTY_CLASS_NO_COPY(ProtectHelper);
 
-	bool Enqueue(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode) noexcept {
+	[[nodiscard]] uint64_t Issued() const noexcept { return m_issued_atomic.load(std::memory_order_acquire); }
+	[[nodiscard]] bool     Settled() const noexcept { return m_completed_atomic.load(std::memory_order_acquire) >= Issued(); }
+
+	// w278: any thread but the helper.
+	void Wait(uint64_t upto) noexcept {
+		for (uint32_t spin = 0; spin < 2000u; spin++) {
+			if (m_completed_atomic.load(std::memory_order_acquire) >= upto) return;
+			_mm_pause();
+		}
+		if (m_inline) {
+			Drain(ProtectDrainReason::GuestWrite);
+			return;
+		}
+		std::unique_lock lock(m_mutex);
+		m_done.wait(lock, [this, upto] { return m_completed >= upto; });
+	}
+
+	bool Enqueue(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode, uint64_t* queued_as) noexcept {
 		try {
 			std::lock_guard lock(m_mutex);
 			const uint64_t  seq = m_issued + 1;
+			if (queued_as != nullptr) *queued_as = seq;
 			if (!m_queue.empty()) {
 				auto& previous = m_queue.back();
 				const bool follows_previous = previous.vaddr + previous.size == vaddr;
@@ -1334,14 +1365,37 @@ ProtectHelper* GetProtectHelper() noexcept {
 	}
 }
 
-bool QueueProtection(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode) noexcept {
+bool QueueProtection(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode, uint64_t* queued_as) noexcept {
 	auto* helper = GetProtectHelper();
-	return helper != nullptr && helper->Enqueue(vaddr, size, mode);
+	return helper != nullptr && helper->Enqueue(vaddr, size, mode, queued_as);
 }
 
 } // namespace
 
+thread_local bool     t_signal_later          = false;
+thread_local bool     t_queue_upload_protect  = false;
+thread_local uint64_t t_queued_upload_protect = 0;
+
+void WaitProtection(uint64_t upto) noexcept {
+	if (auto* helper = g_protect_helper.load(std::memory_order_acquire); helper != nullptr) {
+		helper->Wait(upto);
+	}
+}
+
+uint64_t ProtectionIssued() noexcept {
+	auto* helper = g_protect_helper.load(std::memory_order_acquire);
+	return helper != nullptr ? helper->Issued() : 0;
+}
+
+bool ProtectionSettled() noexcept {
+	auto* helper = g_protect_helper.load(std::memory_order_acquire);
+	return helper == nullptr || helper->Settled();
+}
+
 void DrainProtectionHelper(ProtectDrainReason reason) noexcept {
+	if (reason == ProtectDrainReason::GuestSignal && t_signal_later) {
+		return;
+	}
 	if (auto* helper = g_protect_helper.load(std::memory_order_acquire); helper != nullptr) {
 		helper->Drain(reason);
 	}
